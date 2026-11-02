@@ -10,6 +10,7 @@ mod fragment_pool;
 mod fragment_registry;
 mod io_utils;
 mod permission_prompt;
+pub mod session;
 mod ui;
 
 use commands::CommandContext;

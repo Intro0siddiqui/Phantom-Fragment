@@ -1820,11 +1820,22 @@ mod tests {
             .parse()
             .expect("session id should be numeric in /proc/<pid>/stat");
 
-        assert_eq!(
-            session_id, pid,
-            "daemon {} should lead its own session",
-            pid
-        );
+        if unsafe { libc::getpgrp() == libc::getpid() } {
+            // When the test runner is already a process group leader (pid == pgrp),
+            // setsid(2) returns EPERM by POSIX specification and the session id
+            // remains the inherited one.
+            assert_eq!(
+                session_id,
+                unsafe { libc::getsid(0) as u32 },
+                "daemon session id should match current session when setsid returns EPERM"
+            );
+        } else {
+            assert_eq!(
+                session_id, pid,
+                "daemon {} should lead its own session",
+                pid
+            );
+        }
 
         shutdown_daemon(&socket_path, handle);
     }

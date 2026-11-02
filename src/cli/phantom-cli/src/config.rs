@@ -45,6 +45,10 @@ impl PhantomPaths {
         self.base.join("fragment-pools")
     }
 
+    pub fn sessions(&self) -> PathBuf {
+        self.base.join("sessions")
+    }
+
     pub fn bin(&self) -> PathBuf {
         self.base.join("bin")
     }
