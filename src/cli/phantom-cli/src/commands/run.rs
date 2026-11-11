@@ -909,6 +909,9 @@ fn fork_from_daemon(
         env,
         cwd: None,
         hardware_profile: hardware_profile.cloned(),
+        session: None,
+        freeze_after: None,
+        detach: false,
     };
 
     // Send request via socket

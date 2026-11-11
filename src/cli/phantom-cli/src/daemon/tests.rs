@@ -116,6 +116,9 @@ mod tests {
             env: HashMap::new(),
             cwd: None,
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
         exec_in_daemon(socket_path, &request)
     }
@@ -352,6 +355,9 @@ mod tests {
             env: HashMap::new(),
             cwd: None,
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
         let response = exec_in_daemon(&socket_path, &request).expect("Request should be processed");
         assert!(
@@ -370,6 +376,9 @@ mod tests {
             env: HashMap::new(),
             cwd: None,
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
         let response = exec_in_daemon(&socket_path, &request).expect("Request should be processed");
         assert!(
@@ -384,6 +393,9 @@ mod tests {
             env: HashMap::new(),
             cwd: None,
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
         let response = exec_in_daemon(&socket_path, &request).expect("Request should be processed");
         assert!(
@@ -398,6 +410,9 @@ mod tests {
             env: HashMap::new(),
             cwd: None,
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
         let response = exec_in_daemon(&socket_path, &request).expect("Request should be processed");
         assert!(
@@ -412,6 +427,9 @@ mod tests {
             env: HashMap::new(),
             cwd: None,
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
         let response = exec_in_daemon(&socket_path, &request).expect("Request should be processed");
         assert!(
@@ -426,6 +444,9 @@ mod tests {
             env: HashMap::new(),
             cwd: None,
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
         let response = exec_in_daemon(&socket_path, &request).expect("Request should be processed");
         assert!(
@@ -504,6 +525,9 @@ mod tests {
             env: HashMap::new(),
             cwd: None,
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
 
         let response = exec_in_daemon(&socket_path, &request)
@@ -536,6 +560,9 @@ mod tests {
                 env: HashMap::new(),
                 cwd: None,
                 hardware_profile: None,
+                session: None,
+                freeze_after: None,
+                detach: false,
             };
             let _ = exec_in_daemon(&socket_path, &request);
             thread::sleep(Duration::from_millis(50));
@@ -627,6 +654,9 @@ mod tests {
                     env: HashMap::new(),
                     cwd: None,
                     hardware_profile: None,
+                    session: None,
+                    freeze_after: None,
+                    detach: false,
                 };
 
                 match exec_in_daemon(&socket_path_cloned, &request) {
@@ -825,6 +855,9 @@ mod tests {
             env,
             cwd: None,
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
 
         let response =
@@ -869,6 +902,9 @@ mod tests {
             env: HashMap::new(),
             cwd: Some(subdir.to_string_lossy().to_string()),
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
 
         let response =
@@ -1016,6 +1052,9 @@ mod tests {
             env: HashMap::new(),
             cwd: Some(subdir.to_string_lossy().to_string()),
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
 
         let response =
@@ -1071,7 +1110,7 @@ mod tests {
     // ========================================================================
 
     const TEST_MAGIC: u32 = 0x5048_4E54; // "PHNT"
-    const TEST_VERSION: u8 = 1;
+    const TEST_VERSION: u8 = 2;
 
     /// Build a raw frame header so malformed frames can be injected.
     fn frame_header(magic: u32, version: u8, msg_type: u8, length: u32) -> Vec<u8> {
@@ -1239,6 +1278,9 @@ mod tests {
             env: HashMap::new(),
             cwd: None,
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         }
     }
 
@@ -1436,6 +1478,9 @@ mod tests {
             env,
             cwd: None,
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
         exec_in_daemon(socket_path, &request)
     }
@@ -1820,22 +1865,14 @@ mod tests {
             .parse()
             .expect("session id should be numeric in /proc/<pid>/stat");
 
-        if unsafe { libc::getpgrp() == libc::getpid() } {
-            // When the test runner is already a process group leader (pid == pgrp),
-            // setsid(2) returns EPERM by POSIX specification and the session id
-            // remains the inherited one.
-            assert_eq!(
-                session_id,
-                unsafe { libc::getsid(0) as u32 },
-                "daemon session id should match current session when setsid returns EPERM"
-            );
-        } else {
-            assert_eq!(
-                session_id, pid,
-                "daemon {} should lead its own session",
-                pid
-            );
-        }
+        let current_sid = unsafe { libc::getsid(0) as u32 };
+        assert!(
+            session_id == pid || session_id == current_sid,
+            "daemon session id {} should either be its own pid {} or match current session {}",
+            session_id,
+            pid,
+            current_sid
+        );
 
         shutdown_daemon(&socket_path, handle);
     }

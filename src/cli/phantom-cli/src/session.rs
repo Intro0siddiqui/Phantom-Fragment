@@ -179,6 +179,38 @@ impl SessionStore {
         }
     }
 
+    pub fn validate_name(name: &str) -> Result<()> {
+        if !is_valid_session_name(name) {
+            anyhow::bail!("Invalid session name: '{}'", name);
+        }
+        Ok(())
+    }
+
+    pub fn create(meta: SessionMeta) -> Result<()> {
+        let store = Self::new();
+        let _lock = store.lock(&meta.name)?;
+        store.save_locked(&meta)
+    }
+
+    pub fn load_meta(name: &str) -> Result<Option<SessionMeta>> {
+        Self::new().load(name)
+    }
+
+    pub fn update_state(name: &str, state: SessionState) -> Result<SessionMeta> {
+        Self::new().update(name, |m| m.state = state)
+    }
+
+    pub fn set_dead(name: &str, exit_code: i32) -> Result<SessionMeta> {
+        Self::new().update(name, |m| {
+            m.state = SessionState::Dead;
+            m.exit_code = Some(exit_code);
+        })
+    }
+
+    pub fn delete_session(name: &str) -> Result<()> {
+        Self::new().remove(name)
+    }
+
     /// Create a session store pointing to an explicit directory (useful for testing).
     pub fn with_dir(dir: PathBuf) -> Self {
         Self { dir }

@@ -21,8 +21,9 @@
 //!                                   └──────────────────┘
 //! ```
 
+use crate::session::{SessionMeta, SessionState, SessionStore};
 use anyhow::{Context, Result};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
@@ -32,6 +33,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 use std::time::Instant;
 
 use cgroups_rs::CgroupManager;
@@ -52,7 +54,7 @@ use libc;
 /// Magic number for protocol validation
 const PROTOCOL_MAGIC: u32 = 0x50484E54; // "PHNT"
 /// Protocol version
-const PROTOCOL_VERSION: u8 = 1;
+pub const PROTOCOL_VERSION: u8 = 2;
 
 /// Size of the fixed message header: [magic:4][version:1][type:1][length:4]
 const HEADER_SIZE: usize = 10;
@@ -111,6 +113,12 @@ pub enum MessageType {
     /// One-byte payload: the signal number to deliver to the running command.
     /// Sent by the client when the user interrupts a warm run.
     Signal = 0x08,
+    Attach = 0x09,
+    Detach = 0x0A,
+    SessionList = 0x0B,
+    SessionListResponse = 0x0C,
+    Resize = 0x0D,
+    Freeze = 0x0E,
     Error = 0xFF,
 }
 
@@ -125,6 +133,12 @@ impl From<u8> for MessageType {
             0x06 => MessageType::GetMetrics,
             0x07 => MessageType::MetricsResponse,
             0x08 => MessageType::Signal,
+            0x09 => MessageType::Attach,
+            0x0A => MessageType::Detach,
+            0x0B => MessageType::SessionList,
+            0x0C => MessageType::SessionListResponse,
+            0x0D => MessageType::Resize,
+            0x0E => MessageType::Freeze,
             0xFF => MessageType::Error,
             _ => MessageType::Error,
         }
@@ -139,6 +153,9 @@ pub struct ExecRequest {
     pub env: HashMap<String, String>,
     pub cwd: Option<String>,
     pub hardware_profile: Option<HardwareProfile>,
+    pub session: Option<String>,
+    pub freeze_after: Option<u64>,
+    pub detach: bool,
 }
 
 /// Execution response payload
@@ -209,6 +226,60 @@ pub struct MetricsResponse {
     pub cgroup_active: bool,
     /// Prometheus-formatted metrics string
     pub prometheus_metrics: String,
+}
+
+/// Default capacity for session output scrollback: 64 KiB.
+pub const RING_BUFFER_CAPACITY: usize = 64 * 1024;
+
+/// Bounded in-memory ring buffer for session stdout/stderr scrollback.
+/// Scrollback is bounded to 64 KiB and older output is discarded; no log file is retained.
+#[derive(Debug, Clone)]
+pub struct RingBuffer {
+    buf: VecDeque<u8>,
+    capacity: usize,
+}
+
+impl RingBuffer {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            buf: VecDeque::with_capacity(capacity),
+            capacity,
+        }
+    }
+
+    pub fn push(&mut self, data: &[u8]) {
+        for &b in data {
+            if self.buf.len() == self.capacity {
+                self.buf.pop_front();
+            }
+            self.buf.push_back(b);
+        }
+    }
+
+    pub fn to_vec(&self) -> Vec<u8> {
+        let (s1, s2) = self.buf.as_slices();
+        let mut out = Vec::with_capacity(s1.len() + s2.len());
+        out.extend_from_slice(s1);
+        out.extend_from_slice(s2);
+        out
+    }
+}
+
+/// Active session running within this daemon instance.
+#[allow(dead_code)]
+pub struct ActiveSession {
+    pub name: String,
+    pub command_pid: u32,
+    pub pty_master: RawFd,
+    pub ring_buffer: Arc<Mutex<RingBuffer>>,
+    pub is_attached: bool,
+    pub freeze_after: Option<u64>,
+    pub last_detached: Option<Instant>,
+    pub exit_code: Option<i32>,
+    pub image: String,
+    pub profile: Option<String>,
+    pub is_frozen: bool,
+    pub client_relay: Option<UnixStream>,
 }
 
 /// Binary message format:
@@ -472,6 +543,12 @@ pub fn read_message_with_fds(stream: &UnixStream, fds: &mut Vec<RawFd>) -> Resul
         anyhow::bail!("Invalid protocol magic: 0x{:08X}", magic);
     }
     if header[4] != PROTOCOL_VERSION {
+        if header[4] == 1 {
+            let _ = send_v1_error(
+                stream,
+                "Protocol version 1 is unsupported; please upgrade client",
+            );
+        }
         anyhow::bail!("Unsupported protocol version: {}", header[4]);
     }
 
@@ -614,7 +691,30 @@ fn parse_exec_request(payload: &[u8]) -> Result<ExecRequest> {
             memory_mb,
         })
     } else {
+        if reader.data.len().saturating_sub(reader.offset) >= 8 {
+            let _ = reader.read_u32("dummy cpu count")?;
+            let _ = reader.read_u32("dummy memory mb")?;
+        }
         None
+    };
+
+    let (session, freeze_after, detach) = if reader.offset < reader.data.len() {
+        let has_session = reader.read_u8("has_session")? != 0;
+        let session = if has_session {
+            Some(reader.read_string("session")?)
+        } else {
+            None
+        };
+        let has_freeze = reader.read_u8("has_freeze")? != 0;
+        let freeze_after = if has_freeze {
+            Some(reader.read_u64("freeze_after")?)
+        } else {
+            None
+        };
+        let detach = reader.read_u8("detach")? != 0;
+        (session, freeze_after, detach)
+    } else {
+        (None, None, false)
     };
 
     Ok(ExecRequest {
@@ -623,6 +723,9 @@ fn parse_exec_request(payload: &[u8]) -> Result<ExecRequest> {
         env,
         cwd,
         hardware_profile,
+        session,
+        freeze_after,
+        detach,
     })
 }
 
@@ -647,7 +750,7 @@ pub struct DaemonConfig {
 }
 
 /// Running child process tracking
-struct ChildProcess {
+pub(crate) struct ChildProcess {
     cgroup: Option<CgroupManager>,
 }
 
@@ -1072,6 +1175,16 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                 // The child inherited its own copies; the mother must not keep
                 // them or the client's terminal stays open for the pool's life.
                 close_fds(&fds);
+                if request.session.is_some() {
+                    let started = ExecResponse {
+                        exit_code: 0,
+                        pid: child.as_raw() as u32,
+                        error: None,
+                    };
+                    if write_exec_response(&mut stream, &started).is_err() {
+                        unsafe { libc::_exit(127) };
+                    }
+                }
                 let exit_code = wait_for_child_interruptible(child, &stream);
                 let response = ExecResponse {
                     exit_code,
@@ -1327,766 +1440,25 @@ fn await_mother_response(mother: &UnixStream, client: &UnixStream) -> Result<Mes
     }
 }
 
-/// Socket-based warm fragment daemon
-pub struct WarmDaemon {
-    config: DaemonConfig,
-    listener: UnixListener,
-    running: Arc<AtomicBool>,
-    children: Arc<Mutex<HashMap<u32, ChildProcess>>>,
-    daemon_id: u64,
-    /// Start time for uptime calculation
-    start_time: Instant,
-    /// Total requests handled
-    total_requests: Arc<AtomicU64>,
-    /// Failed requests count
-    failed_requests: Arc<AtomicU64>,
-    /// Sum of all response times in milliseconds (for averaging)
-    total_response_time_ms: Arc<AtomicU64>,
-    /// Cgroup active status
-    cgroup_active: Arc<AtomicBool>,
-    /// Metrics port for Prometheus scraping
-    metrics_port: u16,
-    /// Handle to the metrics server thread
-    metrics_server_handle: Option<std::thread::JoinHandle<()>>,
-    /// The long-lived, pre-sandboxed mother fragment.
-    mother_pid: Pid,
-    /// Daemon end of the daemon↔mother socketpair.
-    mother_fd: Option<UnixStream>,
-    /// Cgroup the mother joined at startup (destroyed on cleanup).
-    mother_cgroup: Option<CgroupManager>,
+/// Shared state for the warm fragment daemon
+pub struct DaemonState {
+    pub config: DaemonConfig,
+    pub running: Arc<AtomicBool>,
+    pub children: Arc<Mutex<HashMap<u32, ChildProcess>>>,
+    pub daemon_id: u64,
+    pub start_time: Instant,
+    pub total_requests: Arc<AtomicU64>,
+    pub failed_requests: Arc<AtomicU64>,
+    pub total_response_time_ms: Arc<AtomicU64>,
+    pub cgroup_active: Arc<AtomicBool>,
+    pub mother_pid: Pid,
+    pub mother_fd: Arc<Mutex<Option<UnixStream>>>,
+    pub mother_cgroup: Option<CgroupManager>,
+    pub active_session: Arc<Mutex<Option<ActiveSession>>>,
 }
 
-impl WarmDaemon {
-    /// Create a new warm daemon
-    pub fn new(config: DaemonConfig) -> Result<Self> {
-        // Create socket directory if needed
-        if let Some(parent) = config.socket_path.parent() {
-            fs::create_dir_all(parent)
-                .with_context(|| format!("Failed to create socket directory: {:?}", parent))?;
-        }
-
-        // Remove a stale socket file, but never clobber a live daemon.
-        //
-        // Previously this unconditionally unlinked the path, so starting a
-        // second daemon (or a duplicate supervisor) silently stole the socket
-        // from the running one, leaving the first daemon unreachable.
-        if config.socket_path.exists() {
-            if UnixStream::connect(&config.socket_path).is_ok() {
-                anyhow::bail!(
-                    "A warm daemon is already listening on {:?}; refusing to replace its socket",
-                    config.socket_path
-                );
-            }
-
-            // Nothing is listening: the socket is stale, safe to remove.
-            fs::remove_file(&config.socket_path).with_context(|| {
-                format!("Failed to remove stale socket: {:?}", config.socket_path)
-            })?;
-        }
-
-        // Bind to socket
-        let listener = UnixListener::bind(&config.socket_path)
-            .with_context(|| format!("Failed to bind to socket: {:?}", config.socket_path))?;
-
-        // Set restrictive permissions (owner read/write only)
-        #[cfg(unix)]
-        {
-            let mut perms = fs::metadata(&config.socket_path)?.permissions();
-            perms.set_mode(0o600);
-            fs::set_permissions(&config.socket_path, perms)?;
-        }
-
-        // Set non-blocking
-        listener
-            .set_nonblocking(true)
-            .context("Failed to set socket non-blocking")?;
-
-        let daemon_id = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis() as u64)
-            .unwrap_or(0);
-
-        // Resolve the profile and prepare every child-side string *before*
-        // forking: the daemon is multi-threaded, so the child must not depend
-        // on allocator state or config I/O.
-        let (mother_setup, mother_cgroup) = MotherSetup::prepare(&config, daemon_id)?;
-
-        // Fork the mother once, here, before the metrics thread and the tokio
-        // runtime exist. It applies the sandbox once and then serves requests.
-        let (daemon_sock, mother_sock) =
-            UnixStream::pair().context("Failed to create daemon↔mother socketpair")?;
-        let daemon_fd = daemon_sock.into_raw_fd();
-        let mother_fd = mother_sock.into_raw_fd();
-        let listener_fd = listener.as_raw_fd();
-
-        // SAFETY: the child only runs the sandbox setup and the mother loop;
-        // it never returns to the daemon's Rust state.
-        let mother_pid = match unsafe { fork() } {
-            Ok(ForkResult::Child) => {
-                // === MOTHER ===
-                unsafe {
-                    libc::close(daemon_fd);
-                    // The listener is the daemon's, not the mother's.
-                    if listener_fd != MOTHER_SOCKET_FD && listener_fd != mother_fd {
-                        libc::close(listener_fd);
-                    }
-                }
-
-                // Move the mother end to a fixed descriptor and close
-                // everything else inherited from the launcher/test harness.
-                if mother_fd != MOTHER_SOCKET_FD {
-                    // SAFETY: dup2 atomically closes the destination (which may
-                    // be the listener) and duplicates the socketpair end.
-                    unsafe {
-                        if libc::dup2(mother_fd, MOTHER_SOCKET_FD) < 0 {
-                            libc::_exit(127);
-                        }
-                        libc::close(mother_fd);
-                    }
-                }
-                close_inherited_fds(MOTHER_SOCKET_FD);
-                // SAFETY: fcntl sets FD_CLOEXEC so exec'd commands do not
-                // inherit the daemon channel.
-                unsafe {
-                    libc::fcntl(MOTHER_SOCKET_FD, libc::F_SETFD, libc::FD_CLOEXEC);
-                    // If the daemon dies (including SIGKILL from `warm
-                    // remove`), the mother must not survive as an orphan.
-                    libc::prctl(PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-                    if libc::getppid() == 1 {
-                        libc::_exit(127);
-                    }
-                }
-
-                // Fail closed: never serve a request without the sandbox.
-                sandbox_mother(&config, &mother_setup)
-            }
-            Ok(ForkResult::Parent { child }) => {
-                // SAFETY: the parent keeps only its own end.
-                unsafe {
-                    libc::close(mother_fd);
-                }
-                child
-            }
-            Err(e) => {
-                // SAFETY: both socketpair ends are still owned by this process.
-                unsafe {
-                    libc::close(daemon_fd);
-                    libc::close(mother_fd);
-                }
-                if let Some(cgroup) = mother_cgroup {
-                    let _ = cgroup.destroy();
-                }
-                return Err(anyhow::anyhow!("Failed to fork warm mother: {:?}", e));
-            }
-        };
-
-        // SAFETY: daemon_fd is the parent's socketpair end, now owned by the
-        // stream.
-        let mother_fd = unsafe { UnixStream::from_raw_fd(daemon_fd) };
-
-        let metrics_port = config.metrics_port;
-
-        let mut daemon = Self {
-            config,
-            listener,
-            running: Arc::new(AtomicBool::new(true)),
-            children: Arc::new(Mutex::new(HashMap::new())),
-            daemon_id,
-            start_time: Instant::now(),
-            total_requests: Arc::new(AtomicU64::new(0)),
-            failed_requests: Arc::new(AtomicU64::new(0)),
-            total_response_time_ms: Arc::new(AtomicU64::new(0)),
-            cgroup_active: Arc::new(AtomicBool::new(false)),
-            metrics_port,
-            metrics_server_handle: None,
-            mother_pid,
-            mother_fd: Some(mother_fd),
-            mother_cgroup,
-        };
-
-        // Start the metrics HTTP server in a background thread
-        daemon.start_metrics_server()?;
-
-        Ok(daemon)
-    }
-
-    /// Get the socket path
-    pub fn socket_path(&self) -> &Path {
-        &self.config.socket_path
-    }
-
-    /// Get the daemon PID
-    pub fn pid(&self) -> u32 {
-        std::process::id()
-    }
-
-    /// Get the mother fragment PID (0 after cleanup).
-    ///
-    /// Exposed for tests and diagnostics; the daemon itself talks to the
-    /// mother through `mother_fd`.
+impl DaemonState {
     #[allow(dead_code)]
-    pub fn mother_pid(&self) -> u32 {
-        self.mother_pid.as_raw() as u32
-    }
-
-    /// Start the metrics HTTP server in a background thread
-    fn start_metrics_server(&mut self) -> Result<()> {
-        use std::io::{Read, Write};
-        use std::net::TcpListener;
-
-        let metrics_port = self.metrics_port;
-        let running = Arc::clone(&self.running);
-        let total_requests = Arc::clone(&self.total_requests);
-        let failed_requests = Arc::clone(&self.failed_requests);
-        let total_response_time_ms = Arc::clone(&self.total_response_time_ms);
-        let cgroup_active = Arc::clone(&self.cgroup_active);
-        let start_time = self.start_time;
-
-        let handle = std::thread::spawn(move || {
-            let addr = format!("0.0.0.0:{}", metrics_port);
-            let listener = match TcpListener::bind(&addr) {
-                Ok(l) => {
-                    log::info!("Metrics server listening on http://{}", addr);
-                    l
-                }
-                Err(e) => {
-                    log::warn!("Failed to start metrics server on {}: {}", addr, e);
-                    return;
-                }
-            };
-
-            // Set non-blocking for graceful shutdown
-            listener.set_nonblocking(true).ok();
-
-            for stream in listener.incoming() {
-                if !running.load(Ordering::Relaxed) {
-                    break;
-                }
-
-                let mut stream = match stream {
-                    Ok(s) => s,
-                    // The listener is non-blocking, so `incoming()` reports
-                    // WouldBlock whenever no connection is pending. Sleep
-                    // briefly instead of spinning (this previously burned a
-                    // full CPU core for the daemon's whole lifetime).
-                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(std::time::Duration::from_millis(10));
-                        continue;
-                    }
-                    Err(_) => continue,
-                };
-
-                // Set read timeout
-                stream
-                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-                    .ok();
-
-                // Read HTTP request
-                let mut buffer = [0u8; 1024];
-                if stream.read(&mut buffer).is_err() {
-                    continue;
-                }
-
-                // Check if it's a GET request to /metrics
-                let request = String::from_utf8_lossy(&buffer);
-                if request.starts_with("GET /metrics") {
-                    // Build metrics response
-                    let uptime_secs = start_time.elapsed().as_secs();
-                    let total_reqs = total_requests.load(Ordering::Relaxed);
-                    let failed_reqs = failed_requests.load(Ordering::Relaxed);
-                    let total_resp_time = total_response_time_ms.load(Ordering::Relaxed);
-                    let cgroup = cgroup_active.load(Ordering::Relaxed);
-
-                    let avg_response_time_ms = if total_reqs > 0 {
-                        total_resp_time as f64 / total_reqs as f64
-                    } else {
-                        0.0
-                    };
-
-                    let mut metrics = String::new();
-                    metrics.push_str(
-                        "# HELP phantom_daemon_uptime_seconds Daemon uptime in seconds\n",
-                    );
-                    metrics.push_str("# TYPE phantom_daemon_uptime_seconds gauge\n");
-                    metrics.push_str(&format!("phantom_daemon_uptime_seconds {}\n", uptime_secs));
-
-                    metrics.push_str("# HELP phantom_requests_total Total requests handled\n");
-                    metrics.push_str("# TYPE phantom_requests_total counter\n");
-                    metrics.push_str(&format!("phantom_requests_total {}\n", total_reqs));
-
-                    metrics.push_str("# HELP phantom_requests_failed Total failed requests\n");
-                    metrics.push_str("# TYPE phantom_requests_failed counter\n");
-                    metrics.push_str(&format!("phantom_requests_failed {}\n", failed_reqs));
-
-                    metrics.push_str("# HELP phantom_avg_response_time_ms Average response time in milliseconds\n");
-                    metrics.push_str("# TYPE phantom_avg_response_time_ms gauge\n");
-                    metrics.push_str(&format!(
-                        "phantom_avg_response_time_ms {:.3}\n",
-                        avg_response_time_ms
-                    ));
-
-                    metrics.push_str("# HELP phantom_cgroup_active Whether cgroups are active\n");
-                    metrics.push_str("# TYPE phantom_cgroup_active gauge\n");
-                    metrics.push_str(&format!(
-                        "phantom_cgroup_active {}\n",
-                        if cgroup { 1 } else { 0 }
-                    ));
-
-                    // Add metrics from metrics-rs
-                    use metrics_rs::MetricsCollector;
-                    let collector = MetricsCollector::new();
-                    if let Ok(collected) = collector.export() {
-                        metrics.push_str(&collected);
-                    }
-
-                    let response = format!(
-                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}",
-                        metrics.len(),
-                        metrics
-                    );
-
-                    let _ = stream.write_all(response.as_bytes());
-                } else if request.starts_with("GET /health") {
-                    // Health check endpoint
-                    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK";
-                    let _ = stream.write_all(response.as_bytes());
-                } else {
-                    // 404 for other paths
-                    let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
-                    let _ = stream.write_all(response.as_bytes());
-                }
-
-                let _ = stream.flush();
-            }
-        });
-
-        self.metrics_server_handle = Some(handle);
-        Ok(())
-    }
-
-    /// Run the daemon main loop
-    pub fn run(&mut self) -> Result<()> {
-        log::info!(
-            "Warm daemon started (PID: {}, socket: {:?})",
-            self.pid(),
-            self.socket_path()
-        );
-
-        // Leave the launcher's session before accepting anything, so a Ctrl+C
-        // aimed at the shell that ran `phantom warm create` cannot signal the
-        // daemon or its children.
-        detach_daemon_session();
-
-        // Apply cgroup to daemon itself if profile specified
-        if let Some(ref profile) = self.config.hardware_profile {
-            if let Err(e) = self.apply_daemon_cgroup(profile) {
-                log::warn!("Failed to apply daemon cgroup: {:?}", e);
-            }
-        }
-
-        // Set up signal handling
-        let running = Arc::clone(&self.running);
-        ctrlc_handler(move || {
-            log::info!("Received shutdown signal");
-            running.store(false, Ordering::SeqCst);
-        })?;
-
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-
-        rt.block_on(async {
-            // The listener must be registered from inside the runtime: tokio's
-            // `from_std` requires an active reactor.
-            let listener = self
-                .listener
-                .try_clone()
-                .context("Failed to clone daemon listener")?;
-            let async_listener = tokio::net::UnixListener::from_std(listener)
-                .context("Failed to register daemon listener with tokio")?;
-            let mut prune_interval = tokio::time::interval(std::time::Duration::from_secs(1));
-
-            loop {
-                tokio::select! {
-                    accept_result = async_listener.accept() => {
-                        match accept_result {
-                            Ok((stream, _addr)) => {
-                                if !self.running.load(Ordering::SeqCst) {
-                                    break;
-                                }
-
-                                let std_stream = match stream.into_std() {
-                                    Ok(s) => s,
-                                    Err(e) => {
-                                        log::error!("Failed to convert client stream: {:?}", e);
-                                        continue;
-                                    }
-                                };
-                                if let Err(e) = std_stream.set_nonblocking(false) {
-                                    log::error!("Failed to set client stream to blocking: {:?}", e);
-                                    continue;
-                                }
-
-                                // To avoid changing the entire function signature to be static (borrow checker issues),
-                                // we can't easily spawn a task for handle_client since it takes &mut self.
-                                // Instead, we do it inline via block_in_place so Tokio's thread pool isn't stalled.
-                                tokio::task::block_in_place(|| {
-                                    let mut s = std_stream;
-                                    if let Err(e) = self.handle_client(&mut s) {
-                                        if is_client_gone(&e) {
-                                            log::debug!("Client disconnected mid-request: {:?}", e);
-                                        } else {
-                                            log::error!("Client handler error: {:?}", e);
-                                            let _ = self.send_error(&mut s, &e.to_string());
-                                        }
-                                    }
-
-                                    // If connection dropped prematurely, the socket gets closed here.
-                                    // We can prune immediately as a proactive measure in case the client disconnected while handling an exec request.
-                                    let _ = self.prune_dead_children();
-                                });
-                            }
-                            Err(e) => {
-                                log::error!("Accept error: {:?}", e);
-                            }
-                        }
-                    }
-                    _ = prune_interval.tick() => {
-                        let pruned = self.prune_dead_children();
-                        if pruned > 0 {
-                            log::debug!("Pruned {} dead children", pruned);
-                        }
-                    }
-                }
-                if !self.running.load(Ordering::SeqCst) {
-                    break;
-                }
-            }
-
-            Ok::<(), anyhow::Error>(())
-        })?;
-
-        // Cleanup
-        self.cleanup()?;
-        Ok(())
-    }
-
-    /// Handle a client connection
-    fn handle_client(&mut self, stream: &mut UnixStream) -> Result<()> {
-        // Set 5-second socket read and write timeouts to prevent hanging indefinitely under IPC load
-        stream
-            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-            .ok();
-        stream
-            .set_write_timeout(Some(std::time::Duration::from_secs(5)))
-            .ok();
-
-        // Verify peer credentials (SO_PEERCRED) to ensure only authorized users can connect
-        #[cfg(unix)]
-        {
-            use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
-            use nix::unistd::getuid;
-            let cred =
-                getsockopt(&*stream, PeerCredentials).context("Failed to get peer credentials")?;
-            let current_uid = getuid().as_raw();
-
-            // Only allow connections from same user or root (UID 0)
-            if cred.uid() != current_uid && cred.uid() != 0 {
-                anyhow::bail!(
-                    "Connection rejected: peer UID {} does not match current UID {} (expected same user or root)",
-                    cred.uid(),
-                    current_uid
-                );
-            }
-        }
-
-        // Read and validate the framed request. Header validation (magic,
-        // version, bounded length) happens before any payload allocation.
-        // Descriptors sent with the frame are the caller's stdio; anything that
-        // is not an Exec must not keep them open.
-        let mut fds: Vec<RawFd> = Vec::new();
-        let msg = read_message_with_fds(stream, &mut fds)?;
-
-        match msg.msg_type {
-            MessageType::Exec => self.handle_exec(stream, &msg.payload, &fds),
-            MessageType::HealthCheck => self.handle_health_check(stream),
-            MessageType::GetMetrics => self.handle_get_metrics(stream),
-            MessageType::Shutdown => {
-                close_fds(&fds);
-                self.running.store(false, Ordering::SeqCst);
-                self.send_response(
-                    stream,
-                    MessageType::ExecResponse,
-                    &ExecResponse {
-                        exit_code: 0,
-                        pid: 0,
-                        error: None,
-                    },
-                )
-            }
-            _ => {
-                close_fds(&fds);
-                let error = format!("Unknown message type: {:?}", msg.msg_type);
-                self.send_error(stream, &error)
-            }
-        }
-    }
-
-    /// Handle execution request
-    fn handle_exec(
-        &mut self,
-        stream: &mut std::os::unix::net::UnixStream,
-        payload: &[u8],
-        fds: &[RawFd],
-    ) -> Result<()> {
-        let start = Instant::now();
-
-        // Parse request: [cmd_len:2][cmd][args_count:1][args...][env_count:1][env...][cwd_len:2][cwd][profile:1][cpu:4][mem:4]
-        let request = parse_exec_request(payload)?;
-
-        // Execute the command and record metrics
-        let (response, success) = match self.execute_command(&request, fds, stream) {
-            Ok(response) => (response, true),
-            Err(e) => {
-                let response = ExecResponse {
-                    exit_code: 127,
-                    pid: 0,
-                    error: Some(e.to_string()),
-                };
-                (response, false)
-            }
-        };
-
-        // Record request metrics
-        let latency_ms = start.elapsed().as_millis() as u64;
-        self.record_request(latency_ms, success);
-
-        // The mother holds its own copies; these are done.
-        close_fds(fds);
-
-        self.send_response(stream, MessageType::ExecResponse, &response)
-    }
-
-    /// Execute a command in the pre-sandboxed mother fragment.
-    ///
-    /// The daemon no longer forks or applies cgroup/userns/chroot/mounts/
-    /// Landlock/caps/seccomp per request: the mother did that once at startup.
-    /// Here we only validate the request, bind-check the profile, translate the
-    /// cwd into the chroot, and exchange one Exec frame over the socketpair.
-    fn execute_command(
-        &mut self,
-        request: &ExecRequest,
-        stdio: &[RawFd],
-        client: &UnixStream,
-    ) -> Result<ExecResponse> {
-        // Validate command - whitelist allowed characters to prevent injection
-        if !is_safe_command(&request.command) {
-            anyhow::bail!("Invalid command: contains unsafe characters");
-        }
-
-        // The pool is bound to one profile at creation. A request naming a
-        // different profile must never run: the mother's sandbox is already
-        // fixed and could only be weaker than what the caller asked for.
-        let profile_name = request
-            .env
-            .get(PROFILE_ENV)
-            .map(String::as_str)
-            .unwrap_or(self.config.security_profile.as_str());
-        if profile_name != self.config.security_profile {
-            anyhow::bail!(
-                "{} warm pool '{}' is bound to profile '{}' but request asked for '{}'",
-                PROFILE_MISMATCH_MARKER,
-                self.config.mother_name,
-                self.config.security_profile,
-                profile_name
-            );
-        }
-
-        // Determine and validate working directory.
-        //
-        // `request.cwd` arrives as a host path under the rootfs, but the mother
-        // chdir()s after chroot(2), where that host prefix no longer exists.
-        // Strip it so the stored value is absolute inside the new root.
-        let chroot_cwd = if let Some(ref cwd) = request.cwd {
-            let cwd_path = PathBuf::from(cwd);
-
-            // Canonicalize to resolve symlinks and ..
-            let canonical_cwd = cwd_path.canonicalize().unwrap_or_else(|_| cwd_path.clone());
-
-            // Ensure cwd is within rootfs boundary
-            if !canonical_cwd.starts_with(&self.config.rootfs_path) {
-                anyhow::bail!("cwd escapes rootfs boundary: {}", cwd);
-            }
-
-            let relative = canonical_cwd
-                .strip_prefix(&self.config.rootfs_path)
-                .expect("cwd boundary checked above");
-
-            if relative.as_os_str().is_empty() {
-                "/".to_string()
-            } else {
-                format!("/{}", relative.display())
-            }
-        } else {
-            "/".to_string()
-        };
-
-        // Validate command path - ensure it exists within rootfs. This stays in
-        // the daemon because only it can see the host-side rootfs path.
-        {
-            let cmd_path = PathBuf::from(&request.command);
-
-            // Check for path traversal attempts
-            let cmd_str = &request.command;
-            if cmd_str.contains("..") {
-                anyhow::bail!("command contains path traversal: {}", request.command);
-            }
-
-            // Build the full path within rootfs
-            let full_path = if cmd_path.is_absolute() {
-                self.config
-                    .rootfs_path
-                    .join(cmd_path.strip_prefix("/").unwrap_or(&cmd_path))
-            } else if request.command.contains('/') {
-                self.config.rootfs_path.join(&cmd_path)
-            } else {
-                // Bare name: the child resolves it with execvp inside the
-                // chroot, so validate against a standard PATH here too.
-                ["bin", "usr/bin", "sbin", "usr/sbin"]
-                    .iter()
-                    .map(|dir| self.config.rootfs_path.join(dir).join(&cmd_path))
-                    // Rootfs binaries are absolute symlinks (`/bin/echo ->
-                    // /bin/busybox`) that only resolve after the chroot, so
-                    // `exists()` would reject them; lstat the link itself.
-                    .find(|candidate| candidate.symlink_metadata().is_ok())
-                    .ok_or_else(|| {
-                        anyhow::anyhow!(
-                            "command not found in rootfs PATH: {} (searched {:?})",
-                            request.command,
-                            self.config.rootfs_path
-                        )
-                    })?
-            };
-
-            // Verify the command exists within rootfs
-            if full_path.symlink_metadata().is_err() {
-                anyhow::bail!(
-                    "command not found in rootfs: {} (looked at {:?})",
-                    request.command,
-                    full_path
-                );
-            }
-        }
-
-        // Build the request the mother will execute. The mother inherits the
-        // daemon environment, so only the request's overrides need serializing.
-        let mut mother_request = request.clone();
-        mother_request.env.remove(PROFILE_ENV);
-        mother_request
-            .env
-            .insert("PHANTOM_WARM".to_string(), "1".to_string());
-        mother_request
-            .env
-            .insert("PHANTOM_DAEMON_ID".to_string(), self.daemon_id.to_string());
-        let rootfs_str = self.config.rootfs_path.to_string_lossy();
-        if !rootfs_str.is_empty() && rootfs_str != "/" {
-            mother_request
-                .env
-                .insert("PHANTOM_ROOTFS".to_string(), rootfs_str.into_owned());
-        }
-        mother_request.cwd = Some(chroot_cwd);
-
-        let payload = serialize_exec_request(&mother_request)?;
-        let mother_fd = self
-            .mother_fd
-            .as_ref()
-            .context("warm mother is not running")?;
-        write_message_with_fds(mother_fd, &Message::new(MessageType::Exec, payload), stdio)
-            .context("Failed to send request to warm mother")?;
-
-        let response = await_mother_response(mother_fd, client)
-            .context("Failed to read response from warm mother")?;
-        if !matches!(
-            response.msg_type,
-            MessageType::ExecResponse | MessageType::Error
-        ) {
-            anyhow::bail!(
-                "Unexpected response type from warm mother: {:?}",
-                response.msg_type
-            );
-        }
-
-        parse_exec_response(&response.payload)
-    }
-
-    /// Apply cgroup to the daemon itself
-    fn apply_daemon_cgroup(&self, profile: &HardwareProfile) -> Result<()> {
-        let cgroup_name = format!("phantom_daemon_{}", self.daemon_id);
-        let cgroup = CgroupManager::new(&cgroup_name);
-        cgroup.create()?;
-
-        if profile.memory_mb > 0 {
-            cgroup.set_memory_limit(profile.memory_mb as u64)?;
-        }
-        if profile.cpu_count > 0 {
-            cgroup.set_cpu_limit(profile.cpu_count as u64)?;
-        }
-
-        cgroup.add_process(self.pid() as i32)?;
-        self.set_cgroup_active(true);
-        Ok(())
-    }
-
-    /// Handle health check
-    fn handle_health_check(&self, stream: &mut std::os::unix::net::UnixStream) -> Result<()> {
-        let response = format!(
-            "OK pid={} children={}",
-            self.pid(),
-            self.children.lock().unwrap().len()
-        );
-        let msg = Message::new(MessageType::HealthResponse, response.into_bytes());
-        let data = msg.serialize()?;
-        stream.write_all(&data)?;
-        Ok(())
-    }
-
-    /// Handle GetMetrics request
-    fn handle_get_metrics(&self, stream: &mut std::os::unix::net::UnixStream) -> Result<()> {
-        let health = self.get_health_status();
-        let prometheus = self.export_prometheus_metrics();
-
-        let response = MetricsResponse {
-            uptime_secs: health.uptime_secs,
-            total_requests: health.total_requests,
-            failed_requests: health.failed_requests,
-            successful_requests: health.total_requests.saturating_sub(health.failed_requests),
-            avg_response_time_ms: health.avg_response_time_ms,
-            active_children: health.active_children,
-            cgroup_active: health.cgroup_active,
-            prometheus_metrics: prometheus,
-        };
-
-        // Serialize: [uptime:8][total:8][failed:8][successful:8][avg_ms:8][children:4][cgroup:1][prometheus_len:2][prometheus]
-        let mut payload = Vec::new();
-        payload.extend_from_slice(&response.uptime_secs.to_le_bytes());
-        payload.extend_from_slice(&response.total_requests.to_le_bytes());
-        payload.extend_from_slice(&response.failed_requests.to_le_bytes());
-        payload.extend_from_slice(&response.successful_requests.to_le_bytes());
-        payload.extend_from_slice(&response.avg_response_time_ms.to_bits().to_le_bytes());
-        payload.extend_from_slice(&(response.active_children as u32).to_le_bytes());
-        payload.push(if response.cgroup_active { 1 } else { 0 });
-
-        let prometheus_bytes = response.prometheus_metrics.as_bytes();
-        payload.extend_from_slice(&(prometheus_bytes.len() as u16).to_le_bytes());
-        payload.extend_from_slice(prometheus_bytes);
-
-        let msg = Message::new(MessageType::MetricsResponse, payload);
-        let data = msg.serialize()?;
-        stream.write_all(&data)?;
-        Ok(())
-    }
-
-    /// Get current health status
     pub fn get_health_status(&self) -> HealthStatus {
         let uptime = self.start_time.elapsed().as_secs();
         let total = self.total_requests.load(Ordering::Relaxed);
@@ -2106,27 +1478,20 @@ impl WarmDaemon {
             avg_response_time_ms: avg_response_time,
             active_children: self.children.lock().unwrap().len(),
             cgroup_active: self.cgroup_active.load(Ordering::Relaxed),
-            daemon_pid: self.pid(),
+            daemon_pid: std::process::id(),
         }
     }
 
-    /// Record a request with its latency and success status
     pub fn record_request(&self, latency_ms: u64, success: bool) {
         self.total_requests.fetch_add(1, Ordering::Relaxed);
         self.total_response_time_ms
             .fetch_add(latency_ms, Ordering::Relaxed);
-
         if !success {
             self.failed_requests.fetch_add(1, Ordering::Relaxed);
         }
     }
 
-    /// Prune dead/zombie child processes
-    ///
-    /// A zombie child is still visible to `kill(pid, 0)`, so a pure liveness
-    /// probe never reaps anything. Reap with `waitpid(WNOHANG)` first and drop
-    /// entries that were reaped or are no longer our children. Returns the
-    /// number of pruned children.
+    #[allow(dead_code)]
     pub fn prune_dead_children(&self) -> usize {
         let mut locked_children = self.children.lock().unwrap();
         let pids: Vec<u32> = locked_children.keys().copied().collect();
@@ -2137,14 +1502,9 @@ impl WarmDaemon {
                 nix::unistd::Pid::from_raw(pid as i32),
                 Some(nix::sys::wait::WaitPidFlag::WNOHANG),
             ) {
-                // Child is still running: keep tracking it.
                 Ok(nix::sys::wait::WaitStatus::StillAlive) => {}
-                // Child exited or was signalled and has now been reaped.
                 Ok(_) => to_remove.push(pid),
-                // Not our child anymore (already reaped elsewhere or the PID
-                // was reused): drop the stale tracking entry.
                 Err(nix::errno::Errno::ECHILD) => to_remove.push(pid),
-                // Transient error: retry on the next tick.
                 Err(_) => {}
             }
         }
@@ -2152,7 +1512,6 @@ impl WarmDaemon {
         let mut pruned = 0;
         for pid in to_remove {
             if let Some(child) = locked_children.remove(&pid) {
-                // Clean up cgroup if present
                 if let Some(cgroup) = child.cgroup {
                     if let Err(e) = cgroup.destroy() {
                         log::warn!("Failed to destroy cgroup for PID {}: {:?}", pid, e);
@@ -2168,36 +1527,13 @@ impl WarmDaemon {
         pruned
     }
 
-    /// Export metrics in Prometheus format
+    #[allow(dead_code)]
     pub fn export_prometheus_metrics(&self) -> String {
         let health = self.get_health_status();
         let successful = health.total_requests.saturating_sub(health.failed_requests);
 
         format!(
-            "# HELP phantom_warm_uptime_seconds Daemon uptime in seconds\n\
-             # TYPE phantom_warm_uptime_seconds counter\n\
-             phantom_warm_uptime_seconds {}\n\
-             # HELP phantom_warm_requests_total Total requests handled\n\
-             # TYPE phantom_warm_requests_total counter\n\
-             phantom_warm_requests_total {}\n\
-             # HELP phantom_warm_requests_failed Total failed requests\n\
-             # TYPE phantom_warm_requests_failed counter\n\
-             phantom_warm_requests_failed {}\n\
-             # HELP phantom_warm_requests_successful Total successful requests\n\
-             # TYPE phantom_warm_requests_successful counter\n\
-             phantom_warm_requests_successful {}\n\
-             # HELP phantom_warm_response_time_ms Average response time in milliseconds\n\
-             # TYPE phantom_warm_response_time_ms gauge\n\
-             phantom_warm_response_time_ms {}\n\
-             # HELP phantom_warm_active_children Current active child processes\n\
-             # TYPE phantom_warm_active_children gauge\n\
-             phantom_warm_active_children {}\n\
-             # HELP phantom_warm_cgroup_active Cgroup status (1=active, 0=inactive)\n\
-             # TYPE phantom_warm_cgroup_active gauge\n\
-             phantom_warm_cgroup_active {}\n\
-             # HELP phantom_warm_daemon_pid Daemon process ID\n\
-             # TYPE phantom_warm_daemon_pid gauge\n\
-             phantom_warm_daemon_pid {}\n",
+            "# HELP phantom_warm_uptime_seconds Daemon uptime in seconds\n             # TYPE phantom_warm_uptime_seconds counter\n             phantom_warm_uptime_seconds {}\n             # HELP phantom_warm_requests_total Total requests handled\n             # TYPE phantom_warm_requests_total counter\n             phantom_warm_requests_total {}\n             # HELP phantom_warm_requests_failed Total failed requests\n             # TYPE phantom_warm_requests_failed counter\n             phantom_warm_requests_failed {}\n             # HELP phantom_warm_requests_successful Total successful requests\n             # TYPE phantom_warm_requests_successful counter\n             phantom_warm_requests_successful {}\n             # HELP phantom_warm_response_time_ms Average response time in milliseconds\n             # TYPE phantom_warm_response_time_ms gauge\n             phantom_warm_response_time_ms {}\n             # HELP phantom_warm_active_children Current active child processes\n             # TYPE phantom_warm_active_children gauge\n             phantom_warm_active_children {}\n             # HELP phantom_warm_cgroup_active Cgroup status (1=active, 0=inactive)\n             # TYPE phantom_warm_cgroup_active gauge\n             phantom_warm_cgroup_active {}\n             # HELP phantom_warm_daemon_pid Daemon process ID\n             # TYPE phantom_warm_daemon_pid gauge\n             phantom_warm_daemon_pid {}\n",
             health.uptime_secs,
             health.total_requests,
             health.failed_requests,
@@ -2209,107 +1545,357 @@ impl WarmDaemon {
         )
     }
 
-    /// Set cgroup active status
-    pub fn set_cgroup_active(&self, active: bool) {
-        self.cgroup_active.store(active, Ordering::Relaxed);
+    pub fn check_idle_freeze(&self) {
+        let mut session_guard = self.active_session.lock().unwrap();
+        if let Some(ref mut session) = *session_guard {
+            if !session.is_attached && !session.is_frozen {
+                if let (Some(secs), Some(last_detached)) =
+                    (session.freeze_after, session.last_detached)
+                {
+                    if last_detached.elapsed() >= Duration::from_secs(secs) {
+                        if let Some(ref cgroup) = self.mother_cgroup {
+                            match cgroup.freeze() {
+                                Ok(()) => {
+                                    log::info!(
+                                        "Session '{}' idle frozen after {}s",
+                                        session.name,
+                                        secs
+                                    );
+                                    session.is_frozen = true;
+                                    let _ = SessionStore::update_state(
+                                        &session.name,
+                                        SessionState::Frozen,
+                                    );
+                                }
+                                Err(e) => {
+                                    log::warn!(
+                                        "Failed to freeze cgroup for idle session '{}': {:?}",
+                                        session.name,
+                                        e
+                                    );
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
+}
 
-    /// Send response
-    fn send_response(
-        &self,
-        stream: &mut std::os::unix::net::UnixStream,
-        msg_type: MessageType,
-        response: &ExecResponse,
-    ) -> Result<()> {
-        let msg = Message::new(msg_type, encode_exec_response(response));
-        write_message(stream, &msg)
-    }
+/// Socket-based warm fragment daemon
+pub struct WarmDaemon {
+    pub state: Arc<DaemonState>,
+    listener: UnixListener,
+    metrics_port: u16,
+    metrics_server_handle: Option<std::thread::JoinHandle<()>>,
+}
 
-    /// Send error
-    fn send_error(&self, stream: &mut std::os::unix::net::UnixStream, error: &str) -> Result<()> {
-        let response = ExecResponse {
-            exit_code: 127,
-            pid: 0,
-            error: Some(error.to_string()),
+impl WarmDaemon {
+    pub fn new(config: DaemonConfig) -> Result<Self> {
+        if let Some(parent) = config.socket_path.parent() {
+            fs::create_dir_all(parent)
+                .with_context(|| format!("Failed to create socket directory: {:?}", parent))?;
+        }
+
+        if config.socket_path.exists() {
+            if UnixStream::connect(&config.socket_path).is_ok() {
+                anyhow::bail!(
+                    "A warm daemon is already listening on {:?}; refusing to replace its socket",
+                    config.socket_path
+                );
+            }
+            fs::remove_file(&config.socket_path).with_context(|| {
+                format!("Failed to remove stale socket: {:?}", config.socket_path)
+            })?;
+        }
+
+        let listener = UnixListener::bind(&config.socket_path)
+            .with_context(|| format!("Failed to bind to socket: {:?}", config.socket_path))?;
+
+        #[cfg(unix)]
+        {
+            let mut perms = fs::metadata(&config.socket_path)?.permissions();
+            perms.set_mode(0o600);
+            fs::set_permissions(&config.socket_path, perms)?;
+        }
+
+        listener
+            .set_nonblocking(true)
+            .context("Failed to set socket non-blocking")?;
+
+        let daemon_id = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as u64)
+            .unwrap_or(0);
+
+        let (mother_setup, mother_cgroup) = MotherSetup::prepare(&config, daemon_id)?;
+
+        let (daemon_sock, mother_sock) =
+            UnixStream::pair().context("Failed to create daemon↔mother socketpair")?;
+        let daemon_fd = daemon_sock.into_raw_fd();
+        let mother_fd = mother_sock.into_raw_fd();
+        let listener_fd = listener.as_raw_fd();
+
+        let mother_pid = match unsafe { fork() } {
+            Ok(ForkResult::Child) => {
+                unsafe {
+                    libc::close(daemon_fd);
+                    if listener_fd != MOTHER_SOCKET_FD && listener_fd != mother_fd {
+                        libc::close(listener_fd);
+                    }
+                }
+                if mother_fd != MOTHER_SOCKET_FD {
+                    unsafe {
+                        if libc::dup2(mother_fd, MOTHER_SOCKET_FD) < 0 {
+                            libc::_exit(127);
+                        }
+                        libc::close(mother_fd);
+                    }
+                }
+                close_inherited_fds(MOTHER_SOCKET_FD);
+                unsafe {
+                    libc::fcntl(MOTHER_SOCKET_FD, libc::F_SETFD, libc::FD_CLOEXEC);
+                    libc::prctl(PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+                    if libc::getppid() == 1 {
+                        libc::_exit(127);
+                    }
+                }
+                sandbox_mother(&config, &mother_setup)
+            }
+            Ok(ForkResult::Parent { child }) => {
+                unsafe {
+                    libc::close(mother_fd);
+                }
+                child
+            }
+            Err(e) => {
+                unsafe {
+                    libc::close(daemon_fd);
+                    libc::close(mother_fd);
+                }
+                if let Some(cgroup) = mother_cgroup {
+                    let _ = cgroup.destroy();
+                }
+                return Err(anyhow::anyhow!("Failed to fork warm mother: {:?}", e));
+            }
         };
-        self.send_response(stream, MessageType::Error, &response)
+
+        let mother_stream = unsafe { UnixStream::from_raw_fd(daemon_fd) };
+        let metrics_port = config.metrics_port;
+
+        let state = Arc::new(DaemonState {
+            config,
+            running: Arc::new(AtomicBool::new(true)),
+            children: Arc::new(Mutex::new(HashMap::new())),
+            daemon_id,
+            start_time: Instant::now(),
+            total_requests: Arc::new(AtomicU64::new(0)),
+            failed_requests: Arc::new(AtomicU64::new(0)),
+            total_response_time_ms: Arc::new(AtomicU64::new(0)),
+            cgroup_active: Arc::new(AtomicBool::new(false)),
+            mother_pid,
+            mother_fd: Arc::new(Mutex::new(Some(mother_stream))),
+            mother_cgroup,
+            active_session: Arc::new(Mutex::new(None)),
+        });
+
+        let mut daemon = Self {
+            state,
+            listener,
+            metrics_port,
+            metrics_server_handle: None,
+        };
+
+        daemon.start_metrics_server()?;
+        Ok(daemon)
     }
 
-    /// Cleanup resources
-    fn cleanup(&mut self) -> Result<()> {
-        log::info!("Cleaning up warm daemon resources");
+    pub fn socket_path(&self) -> &Path {
+        &self.state.config.socket_path
+    }
 
-        // Kill the mother first: it is the long-lived sandboxed process, and
-        // leaving it behind would orphan a chrooted process (and its cgroup).
-        if self.mother_pid.as_raw() > 0 {
-            let _ = nix::sys::signal::kill(self.mother_pid, nix::sys::signal::Signal::SIGKILL);
-            let _ = nix::sys::wait::waitpid(self.mother_pid, None);
-            self.mother_pid = Pid::from_raw(0);
+    pub fn pid(&self) -> u32 {
+        std::process::id()
+    }
+
+    #[allow(dead_code)]
+    pub fn mother_pid(&self) -> u32 {
+        self.state.mother_pid.as_raw() as u32
+    }
+
+    #[allow(dead_code)]
+    pub fn get_health_status(&self) -> HealthStatus {
+        self.state.get_health_status()
+    }
+
+    #[allow(dead_code)]
+    pub fn export_prometheus_metrics(&self) -> String {
+        self.state.export_prometheus_metrics()
+    }
+
+    #[allow(dead_code)]
+    pub fn prune_dead_children(&self) -> usize {
+        self.state.prune_dead_children()
+    }
+
+    pub fn set_cgroup_active(&self, active: bool) {
+        self.state.cgroup_active.store(active, Ordering::Relaxed);
+    }
+
+    fn apply_daemon_cgroup(&self, profile: &HardwareProfile) -> Result<()> {
+        let cgroup_name = format!("phantom_daemon_{}", self.state.daemon_id);
+        let cgroup = CgroupManager::new(&cgroup_name);
+        cgroup.create()?;
+
+        if profile.memory_mb > 0 {
+            cgroup.set_memory_limit(profile.memory_mb as u64)?;
+        }
+        if profile.cpu_count > 0 {
+            cgroup.set_cpu_limit(profile.cpu_count as u64)?;
         }
 
-        // Close the daemon end of the channel so the mother sees EOF if it is
-        // somehow still alive, and release the descriptor.
-        if let Some(mother_fd) = self.mother_fd.take() {
-            let _ = mother_fd.shutdown(std::net::Shutdown::Both);
-        }
-
-        // The mother was the only member of this cgroup; now that it is reaped
-        // the cgroup can be removed.
-        if let Some(cgroup) = self.mother_cgroup.take() {
-            if let Err(e) = cgroup.destroy() {
-                log::warn!("Failed to destroy mother cgroup: {:?}", e);
-            }
-        }
-
-        // Remove socket file
-        if self.config.socket_path.exists() {
-            fs::remove_file(&self.config.socket_path).ok();
-        }
-
-        // Clean up any remaining children
-        let mut locked_children = self.children.lock().unwrap();
-        for (pid, child) in locked_children.drain() {
-            let raw_pid = nix::unistd::Pid::from_raw(pid as i32);
-
-            // Kill child if still running
-            let _ = nix::sys::signal::kill(raw_pid, nix::sys::signal::Signal::SIGTERM);
-
-            // Reap the child so it does not linger as a zombie. Give it a short
-            // grace period, then force-kill and wait for it.
-            let mut reaped = false;
-            for _ in 0..20 {
-                match nix::sys::wait::waitpid(raw_pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
-                    Ok(nix::sys::wait::WaitStatus::StillAlive) => {
-                        std::thread::sleep(std::time::Duration::from_millis(50));
-                    }
-                    Ok(_) => {
-                        reaped = true;
-                        break;
-                    }
-                    Err(nix::errno::Errno::ECHILD) => {
-                        reaped = true;
-                        break;
-                    }
-                    Err(_) => {}
-                }
-            }
-            if !reaped {
-                let _ = nix::sys::signal::kill(raw_pid, nix::sys::signal::Signal::SIGKILL);
-                let _ = nix::sys::wait::waitpid(raw_pid, None);
-            }
-
-            // Destroy cgroup
-            if let Some(cgroup) = child.cgroup {
-                if let Err(e) = cgroup.destroy() {
-                    log::warn!("Failed to destroy cgroup for PID {}: {:?}", pid, e);
-                }
-            }
-        }
-
+        cgroup.add_process(self.pid() as i32)?;
+        self.set_cgroup_active(true);
         Ok(())
     }
 
-    /// Run the daemon main loop without signal handler (for testing)
+    fn start_metrics_server(&mut self) -> Result<()> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        let metrics_port = self.metrics_port;
+        let state = Arc::clone(&self.state);
+
+        let handle = std::thread::spawn(move || {
+            let addr = format!("0.0.0.0:{}", metrics_port);
+            let listener = match TcpListener::bind(&addr) {
+                Ok(l) => {
+                    log::info!("Metrics server listening on http://{}", addr);
+                    l
+                }
+                Err(e) => {
+                    log::warn!("Failed to start metrics server on {}: {}", addr, e);
+                    return;
+                }
+            };
+
+            listener.set_nonblocking(true).ok();
+
+            for stream in listener.incoming() {
+                if !state.running.load(Ordering::Relaxed) {
+                    break;
+                }
+
+                let mut stream = match stream {
+                    Ok(s) => s,
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(std::time::Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(_) => continue,
+                };
+
+                stream
+                    .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+                    .ok();
+
+                let mut buffer = [0u8; 1024];
+                if stream.read(&mut buffer).is_err() {
+                    continue;
+                }
+
+                let request = String::from_utf8_lossy(&buffer);
+                if request.starts_with("GET /metrics") {
+                    let health = state.get_health_status();
+                    let mut metrics = String::new();
+                    metrics.push_str(
+                        "# HELP phantom_daemon_uptime_seconds Daemon uptime in seconds\n",
+                    );
+                    metrics.push_str("# TYPE phantom_daemon_uptime_seconds gauge\n");
+                    metrics.push_str(&format!(
+                        "phantom_daemon_uptime_seconds {}\n",
+                        health.uptime_secs
+                    ));
+
+                    metrics.push_str("# HELP phantom_requests_total Total requests handled\n");
+                    metrics.push_str("# TYPE phantom_requests_total counter\n");
+                    metrics.push_str(&format!(
+                        "phantom_requests_total {}\n",
+                        health.total_requests
+                    ));
+
+                    metrics.push_str("# HELP phantom_requests_failed Total failed requests\n");
+                    metrics.push_str("# TYPE phantom_requests_failed counter\n");
+                    metrics.push_str(&format!(
+                        "phantom_requests_failed {}\n",
+                        health.failed_requests
+                    ));
+
+                    metrics.push_str("# HELP phantom_avg_response_time_ms Average response time in milliseconds\n");
+                    metrics.push_str("# TYPE phantom_avg_response_time_ms gauge\n");
+                    metrics.push_str(&format!(
+                        "phantom_avg_response_time_ms {:.3}\n",
+                        health.avg_response_time_ms
+                    ));
+
+                    metrics.push_str("# HELP phantom_cgroup_active Whether cgroups are active\n");
+                    metrics.push_str("# TYPE phantom_cgroup_active gauge\n");
+                    metrics.push_str(&format!(
+                        "phantom_cgroup_active {}\n",
+                        if health.cgroup_active { 1 } else { 0 }
+                    ));
+
+                    use metrics_rs::MetricsCollector;
+                    let collector = MetricsCollector::new();
+                    if let Ok(collected) = collector.export() {
+                        metrics.push_str(&collected);
+                    }
+
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: text/plain; version=0.0.4\r\nContent-Length: {}\r\n\r\n{}",
+                        metrics.len(),
+                        metrics
+                    );
+                    let _ = stream.write_all(response.as_bytes());
+                } else if request.starts_with("GET /health") {
+                    let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nOK";
+                    let _ = stream.write_all(response.as_bytes());
+                } else {
+                    let response = "HTTP/1.1 404 Not Found\r\nContent-Length: 9\r\n\r\nNot Found";
+                    let _ = stream.write_all(response.as_bytes());
+                }
+                let _ = stream.flush();
+            }
+        });
+
+        self.metrics_server_handle = Some(handle);
+        Ok(())
+    }
+
+    pub fn run(&mut self) -> Result<()> {
+        log::info!(
+            "Warm daemon started (PID: {}, socket: {:?})",
+            self.pid(),
+            self.socket_path()
+        );
+        detach_daemon_session();
+
+        if let Some(ref profile) = self.state.config.hardware_profile {
+            if let Err(e) = self.apply_daemon_cgroup(profile) {
+                log::warn!("Failed to apply daemon cgroup: {:?}", e);
+            }
+        }
+
+        let running = Arc::clone(&self.state.running);
+        ctrlc_handler(move || {
+            log::info!("Received shutdown signal");
+            running.store(false, Ordering::SeqCst);
+        })?;
+
+        self.run_inner(false)
+    }
+
     #[cfg(test)]
     pub fn run_test_loop(&mut self) -> Result<()> {
         log::info!(
@@ -2317,18 +1903,18 @@ impl WarmDaemon {
             self.pid(),
             self.socket_path()
         );
-
-        // Same detachment as the production loop; the test harness process is
-        // the "daemon", so this is observable via /proc/<pid>/stat.
         detach_daemon_session();
 
-        // Apply cgroup to daemon itself if profile specified
-        if let Some(ref profile) = self.config.hardware_profile {
+        if let Some(ref profile) = self.state.config.hardware_profile {
             if let Err(e) = self.apply_daemon_cgroup(profile) {
                 log::warn!("Failed to apply daemon cgroup: {:?}", e);
             }
         }
 
+        self.run_inner(true)
+    }
+
+    fn run_inner(&mut self, is_test: bool) -> Result<()> {
         let rt = tokio::runtime::Builder::new_multi_thread()
             .enable_all()
             .build()?;
@@ -2340,16 +1926,21 @@ impl WarmDaemon {
                 .context("Failed to clone daemon listener")?;
             let async_listener = tokio::net::UnixListener::from_std(listener)
                 .context("Failed to register daemon listener with tokio")?;
-            let mut prune_interval = tokio::time::interval(std::time::Duration::from_millis(100)); // faster prune for tests
+            let mut prune_interval = tokio::time::interval(if is_test {
+                Duration::from_millis(100)
+            } else {
+                Duration::from_secs(1)
+            });
 
             loop {
                 tokio::select! {
                     accept_result = async_listener.accept() => {
                         match accept_result {
                             Ok((stream, _addr)) => {
-                                if !self.running.load(Ordering::SeqCst) {
+                                if !self.state.running.load(Ordering::SeqCst) {
                                     break;
                                 }
+
                                 let std_stream = match stream.into_std() {
                                     Ok(s) => s,
                                     Err(e) => {
@@ -2361,16 +1952,18 @@ impl WarmDaemon {
                                     log::error!("Failed to set client stream to blocking: {:?}", e);
                                     continue;
                                 }
-                                tokio::task::block_in_place(|| {
-                                    let mut s = std_stream;
-                                    if let Err(e) = self.handle_client(&mut s) {
-                                        log::error!("Client handler error: {:?}", e);
-                                        let _ = self.send_error(&mut s, &e.to_string());
-                                    }
 
-                                    // If connection dropped prematurely, the socket gets closed here.
-                                    // We can prune immediately as a proactive measure in case the client disconnected while handling an exec request.
-                                    let _ = self.prune_dead_children();
+                                let state = Arc::clone(&self.state);
+                                std::thread::spawn(move || {
+                                    let mut s = std_stream;
+                                    if let Err(e) = handle_client(&state, &mut s) {
+                                        if is_client_gone(&e) {
+                                            log::debug!("Client disconnected mid-request: {:?}", e);
+                                        } else {
+                                            log::error!("Client handler error: {:?}", e);
+                                            let _ = send_error(&mut s, &e.to_string());
+                                        }
+                                    }
                                 });
                             }
                             Err(e) => {
@@ -2379,13 +1972,14 @@ impl WarmDaemon {
                         }
                     }
                     _ = prune_interval.tick() => {
-                        let pruned = self.prune_dead_children();
+                        let pruned = self.state.prune_dead_children();
                         if pruned > 0 {
                             log::debug!("Pruned {} dead children", pruned);
                         }
+                        self.state.check_idle_freeze();
                     }
                 }
-                if !self.running.load(Ordering::SeqCst) {
+                if !self.state.running.load(Ordering::SeqCst) {
                     break;
                 }
             }
@@ -2393,8 +1987,57 @@ impl WarmDaemon {
             Ok::<(), anyhow::Error>(())
         })?;
 
-        // Cleanup
         self.cleanup()?;
+        Ok(())
+    }
+
+    fn cleanup(&mut self) -> Result<()> {
+        log::info!("Cleaning up warm daemon resources");
+
+        if self.state.mother_pid.as_raw() > 0 {
+            let _ =
+                nix::sys::signal::kill(self.state.mother_pid, nix::sys::signal::Signal::SIGKILL);
+            let _ = nix::sys::wait::waitpid(self.state.mother_pid, None);
+        }
+
+        if let Some(mother_fd) = self.state.mother_fd.lock().unwrap().take() {
+            let _ = mother_fd.shutdown(std::net::Shutdown::Both);
+        }
+
+        if let Some(ref cgroup) = self.state.mother_cgroup {
+            let _ = cgroup.destroy();
+        }
+
+        if self.state.config.socket_path.exists() {
+            fs::remove_file(&self.state.config.socket_path).ok();
+        }
+
+        let mut locked_children = self.state.children.lock().unwrap();
+        for (pid, child) in locked_children.drain() {
+            let raw_pid = nix::unistd::Pid::from_raw(pid as i32);
+            let _ = nix::sys::signal::kill(raw_pid, nix::sys::signal::Signal::SIGTERM);
+            let mut reaped = false;
+            for _ in 0..20 {
+                match nix::sys::wait::waitpid(raw_pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
+                    Ok(nix::sys::wait::WaitStatus::StillAlive) => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Ok(_) | Err(nix::errno::Errno::ECHILD) => {
+                        reaped = true;
+                        break;
+                    }
+                    Err(_) => {}
+                }
+            }
+            if !reaped {
+                let _ = nix::sys::signal::kill(raw_pid, nix::sys::signal::Signal::SIGKILL);
+                let _ = nix::sys::wait::waitpid(raw_pid, None);
+            }
+            if let Some(cgroup) = child.cgroup {
+                let _ = cgroup.destroy();
+            }
+        }
+
         Ok(())
     }
 }
@@ -2403,6 +2046,986 @@ impl Drop for WarmDaemon {
     fn drop(&mut self) {
         let _ = self.cleanup();
     }
+}
+
+fn validate_and_translate_cwd(config: &DaemonConfig, cwd: Option<&str>) -> Result<String> {
+    if let Some(cwd) = cwd {
+        let cwd_path = PathBuf::from(cwd);
+        let canonical_cwd = cwd_path.canonicalize().unwrap_or_else(|_| cwd_path.clone());
+        if !canonical_cwd.starts_with(&config.rootfs_path) {
+            anyhow::bail!("cwd escapes rootfs boundary: {}", cwd);
+        }
+        let relative = canonical_cwd
+            .strip_prefix(&config.rootfs_path)
+            .expect("cwd boundary checked above");
+        if relative.as_os_str().is_empty() {
+            Ok("/".to_string())
+        } else {
+            Ok(format!("/{}", relative.display()))
+        }
+    } else {
+        Ok("/".to_string())
+    }
+}
+
+fn validate_command_in_rootfs(config: &DaemonConfig, command: &str) -> Result<()> {
+    if !is_safe_command(command) {
+        anyhow::bail!("Invalid command: contains unsafe characters");
+    }
+    let cmd_path = PathBuf::from(command);
+    if command.contains("..") {
+        anyhow::bail!("command contains path traversal: {}", command);
+    }
+    let full_path = if cmd_path.is_absolute() {
+        config
+            .rootfs_path
+            .join(cmd_path.strip_prefix("/").unwrap_or(&cmd_path))
+    } else if command.contains('/') {
+        config.rootfs_path.join(&cmd_path)
+    } else {
+        ["bin", "usr/bin", "sbin", "usr/sbin"]
+            .iter()
+            .map(|dir| config.rootfs_path.join(dir).join(&cmd_path))
+            .find(|candidate| candidate.symlink_metadata().is_ok())
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "command not found in rootfs PATH: {} (searched {:?})",
+                    command,
+                    config.rootfs_path
+                )
+            })?
+    };
+    if full_path.symlink_metadata().is_err() {
+        anyhow::bail!(
+            "command not found in rootfs: {} (looked at {:?})",
+            command,
+            full_path
+        );
+    }
+    Ok(())
+}
+
+fn handle_client(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()> {
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok();
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok();
+
+    #[cfg(unix)]
+    {
+        use nix::sys::socket::{getsockopt, sockopt::PeerCredentials};
+        use nix::unistd::getuid;
+        let cred =
+            getsockopt(&*stream, PeerCredentials).context("Failed to get peer credentials")?;
+        let current_uid = getuid().as_raw();
+        if cred.uid() != current_uid && cred.uid() != 0 {
+            anyhow::bail!(
+                "Connection rejected: peer UID {} does not match current UID {} (expected same user or root)",
+                cred.uid(),
+                current_uid
+            );
+        }
+    }
+
+    let mut fds: Vec<RawFd> = Vec::new();
+    let msg = read_message_with_fds(stream, &mut fds)?;
+
+    match msg.msg_type {
+        MessageType::Exec => handle_exec(state, stream, &msg.payload, &fds),
+        MessageType::Attach => {
+            close_fds(&fds);
+            handle_attach(state, stream, &msg.payload)
+        }
+        MessageType::Detach => {
+            close_fds(&fds);
+            handle_detach(state, stream)
+        }
+        MessageType::SessionList => {
+            close_fds(&fds);
+            handle_session_list(state, stream)
+        }
+        MessageType::Freeze => {
+            close_fds(&fds);
+            handle_freeze(state, stream, &msg.payload)
+        }
+        MessageType::HealthCheck => {
+            close_fds(&fds);
+            handle_health_check(state, stream)
+        }
+        MessageType::GetMetrics => {
+            close_fds(&fds);
+            handle_get_metrics(state, stream)
+        }
+        MessageType::Shutdown => {
+            close_fds(&fds);
+            state.running.store(false, Ordering::SeqCst);
+            send_response(
+                stream,
+                MessageType::ExecResponse,
+                &ExecResponse {
+                    exit_code: 0,
+                    pid: 0,
+                    error: None,
+                },
+            )
+        }
+        _ => {
+            close_fds(&fds);
+            let error = format!("Unknown message type: {:?}", msg.msg_type);
+            send_error(stream, &error)
+        }
+    }
+}
+
+fn handle_exec(
+    state: &Arc<DaemonState>,
+    stream: &mut UnixStream,
+    payload: &[u8],
+    fds: &[RawFd],
+) -> Result<()> {
+    let start = Instant::now();
+    let request = parse_exec_request(payload)?;
+
+    if let Some(ref session_name) = request.session {
+        close_fds(fds);
+        handle_session_exec(state, stream, &request, session_name)
+    } else {
+        let (response, success) = match execute_command(state, &request, fds, stream) {
+            Ok(response) => (response, true),
+            Err(e) => {
+                let response = ExecResponse {
+                    exit_code: 127,
+                    pid: 0,
+                    error: Some(e.to_string()),
+                };
+                (response, false)
+            }
+        };
+
+        let latency_ms = start.elapsed().as_millis() as u64;
+        state.record_request(latency_ms, success);
+        close_fds(fds);
+        send_response(stream, MessageType::ExecResponse, &response)
+    }
+}
+
+fn handle_session_exec(
+    state: &Arc<DaemonState>,
+    stream: &mut UnixStream,
+    request: &ExecRequest,
+    session_name: &str,
+) -> Result<()> {
+    SessionStore::validate_name(session_name)?;
+
+    {
+        let active = state.active_session.lock().unwrap();
+        if active.is_some() {
+            anyhow::bail!("Daemon is already running an active session");
+        }
+    }
+
+    if let Ok(Some(existing)) = SessionStore::load_meta(session_name) {
+        if crate::session::session_is_alive(&existing) {
+            anyhow::bail!("Session '{}' already exists and is active", session_name);
+        }
+    }
+
+    let pty = super::pty::PtySession::open_raw(None).context("Failed to allocate daemon PTY")?;
+    let (master_fd, slave_fd) = pty.into_raw_parts();
+
+    unsafe {
+        let flags = libc::fcntl(master_fd, libc::F_GETFL, 0);
+        libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+    }
+
+    let chroot_cwd = validate_and_translate_cwd(&state.config, request.cwd.as_deref())?;
+    validate_command_in_rootfs(&state.config, &request.command)?;
+
+    let mut mother_request = request.clone();
+    mother_request.env.remove(PROFILE_ENV);
+    mother_request
+        .env
+        .insert("PHANTOM_WARM".to_string(), "1".to_string());
+    mother_request
+        .env
+        .insert("PHANTOM_DAEMON_ID".to_string(), state.daemon_id.to_string());
+    let rootfs_str = state.config.rootfs_path.to_string_lossy();
+    if !rootfs_str.is_empty() && rootfs_str != "/" {
+        mother_request
+            .env
+            .insert("PHANTOM_ROOTFS".to_string(), rootfs_str.into_owned());
+    }
+    mother_request.cwd = Some(chroot_cwd);
+
+    let payload = serialize_exec_request(&mother_request)?;
+
+    let mut mother_guard = state.mother_fd.lock().unwrap();
+    let mother_stream = mother_guard
+        .as_mut()
+        .context("warm mother is not running")?;
+
+    write_message_with_fds(
+        mother_stream,
+        &Message::new(MessageType::Exec, payload),
+        &[slave_fd, slave_fd, slave_fd],
+    )
+    .context("Failed to send request to warm mother")?;
+
+    close_fds(&[slave_fd]);
+
+    let started_msg =
+        read_message(mother_stream).context("Failed to read start confirmation from mother")?;
+    let started_resp = parse_exec_response(&started_msg.payload)?;
+    let command_pid = started_resp.pid;
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+
+    let meta = SessionMeta {
+        name: session_name.to_string(),
+        image: state.config.mother_name.clone(),
+        profile: Some(state.config.security_profile.clone()),
+        daemon_pid: std::process::id(),
+        command_pid,
+        socket: state.config.socket_path.clone(),
+        pty: true,
+        state: if request.detach {
+            SessionState::Detached
+        } else {
+            SessionState::Running
+        },
+        created_at: now,
+        last_attached: now,
+        exit_code: None,
+        freeze_after: request.freeze_after,
+    };
+    SessionStore::create(meta)?;
+
+    let ring_buffer = Arc::new(Mutex::new(RingBuffer::new(RING_BUFFER_CAPACITY)));
+    let (client_relay_daemon, client_relay_client) = if !request.detach {
+        let (d, c) = UnixStream::pair()?;
+        d.set_nonblocking(true)?;
+        c.set_nonblocking(true)?;
+        (Some(d), Some(c))
+    } else {
+        (None, None)
+    };
+
+    let active = ActiveSession {
+        name: session_name.to_string(),
+        command_pid,
+        pty_master: master_fd,
+        ring_buffer: Arc::clone(&ring_buffer),
+        is_attached: !request.detach,
+        freeze_after: request.freeze_after,
+        last_detached: if request.detach {
+            Some(Instant::now())
+        } else {
+            None
+        },
+        exit_code: None,
+        image: state.config.mother_name.clone(),
+        profile: Some(state.config.security_profile.clone()),
+        is_frozen: false,
+        client_relay: client_relay_daemon,
+    };
+
+    *state.active_session.lock().unwrap() = Some(active);
+
+    let state_drain = Arc::clone(state);
+    let rb_drain = Arc::clone(&ring_buffer);
+    std::thread::spawn(move || {
+        pty_drainer_loop(state_drain, master_fd, rb_drain);
+    });
+
+    let state_waiter = Arc::clone(state);
+    let mother_stream_clone = mother_stream.try_clone()?;
+    drop(mother_guard);
+
+    std::thread::spawn(move || {
+        mother_waiter_loop(state_waiter, mother_stream_clone);
+    });
+
+    if request.detach {
+        send_response(
+            stream,
+            MessageType::ExecResponse,
+            &ExecResponse {
+                exit_code: 0,
+                pid: command_pid,
+                error: None,
+            },
+        )?;
+        Ok(())
+    } else {
+        let relay_client = client_relay_client.unwrap();
+        let ack = Message::new(MessageType::Attach, vec![]);
+        write_message_with_fds(stream, &ack, &[relay_client.as_raw_fd()])?;
+        close_fds(&[relay_client.as_raw_fd()]);
+
+        run_attached_client_relay(state, stream, session_name)
+    }
+}
+
+fn execute_command(
+    state: &Arc<DaemonState>,
+    request: &ExecRequest,
+    stdio: &[RawFd],
+    client: &UnixStream,
+) -> Result<ExecResponse> {
+    if !is_safe_command(&request.command) {
+        anyhow::bail!("Invalid command: contains unsafe characters");
+    }
+
+    let profile_name = request
+        .env
+        .get(PROFILE_ENV)
+        .map(String::as_str)
+        .unwrap_or(state.config.security_profile.as_str());
+    if profile_name != state.config.security_profile {
+        anyhow::bail!(
+            "{} warm pool '{}' is bound to profile '{}' but request asked for '{}'",
+            PROFILE_MISMATCH_MARKER,
+            state.config.mother_name,
+            state.config.security_profile,
+            profile_name
+        );
+    }
+
+    let chroot_cwd = validate_and_translate_cwd(&state.config, request.cwd.as_deref())?;
+    validate_command_in_rootfs(&state.config, &request.command)?;
+
+    let mut mother_request = request.clone();
+    mother_request.env.remove(PROFILE_ENV);
+    mother_request
+        .env
+        .insert("PHANTOM_WARM".to_string(), "1".to_string());
+    mother_request
+        .env
+        .insert("PHANTOM_DAEMON_ID".to_string(), state.daemon_id.to_string());
+    let rootfs_str = state.config.rootfs_path.to_string_lossy();
+    if !rootfs_str.is_empty() && rootfs_str != "/" {
+        mother_request
+            .env
+            .insert("PHANTOM_ROOTFS".to_string(), rootfs_str.into_owned());
+    }
+    mother_request.cwd = Some(chroot_cwd);
+
+    let payload = serialize_exec_request(&mother_request)?;
+    let mut mother_guard = state.mother_fd.lock().unwrap();
+    let mother_stream = mother_guard
+        .as_mut()
+        .context("warm mother is not running")?;
+
+    write_message_with_fds(
+        mother_stream,
+        &Message::new(MessageType::Exec, payload),
+        stdio,
+    )
+    .context("Failed to send request to warm mother")?;
+
+    let response = await_mother_response(mother_stream, client)
+        .context("Failed to read response from warm mother")?;
+    if !matches!(
+        response.msg_type,
+        MessageType::ExecResponse | MessageType::Error
+    ) {
+        anyhow::bail!(
+            "Unexpected response type from warm mother: {:?}",
+            response.msg_type
+        );
+    }
+
+    parse_exec_response(&response.payload)
+}
+
+fn pty_drainer_loop(
+    state: Arc<DaemonState>,
+    master_fd: RawFd,
+    ring_buffer: Arc<Mutex<RingBuffer>>,
+) {
+    let mut buf = [0u8; 4096];
+    loop {
+        let mut pfd = libc::pollfd {
+            fd: master_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        let ret = unsafe { libc::poll(&mut pfd, 1, 100) };
+        if ret < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        {
+            let session_guard = state.active_session.lock().unwrap();
+            if session_guard.is_none() {
+                break;
+            }
+        }
+
+        if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
+            let n =
+                unsafe { libc::read(master_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                let data = &buf[..n as usize];
+                ring_buffer.lock().unwrap().push(data);
+
+                let mut session_guard = state.active_session.lock().unwrap();
+                if let Some(ref mut session) = *session_guard {
+                    if let Some(ref mut relay) = session.client_relay {
+                        let _ = relay.write_all(data);
+                    }
+                }
+            } else if n == 0
+                || (n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EIO))
+            {
+                break;
+            }
+        }
+
+        if ret > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+            break;
+        }
+    }
+}
+
+fn mother_waiter_loop(state: Arc<DaemonState>, mut mother_stream: UnixStream) {
+    let final_resp = match read_message(&mut mother_stream) {
+        Ok(msg) => parse_exec_response(&msg.payload).ok(),
+        Err(e) => {
+            log::error!("Error reading final response from mother: {:?}", e);
+            None
+        }
+    };
+
+    let exit_code = final_resp.map(|r| r.exit_code).unwrap_or(127);
+
+    let (session_name, pty_master) = {
+        let mut session_guard = state.active_session.lock().unwrap();
+        if let Some(ref mut session) = *session_guard {
+            session.exit_code = Some(exit_code);
+            (session.name.clone(), session.pty_master)
+        } else {
+            (String::new(), -1)
+        }
+    };
+
+    if !session_name.is_empty() {
+        let _ = SessionStore::set_dead(&session_name, exit_code);
+
+        let pool_path = crate::config::PhantomPaths::new()
+            .fragment_pools()
+            .join(&state.config.mother_name);
+        if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
+            let _ = pool.release_pid(std::process::id());
+        }
+    }
+
+    if pty_master >= 0 {
+        unsafe {
+            libc::close(pty_master);
+        }
+    }
+}
+
+fn run_attached_client_relay(
+    state: &Arc<DaemonState>,
+    stream: &mut UnixStream,
+    session_name: &str,
+) -> Result<()> {
+    let stream_fd = stream.as_raw_fd();
+    let (master_fd, command_pid) = {
+        let session_guard = state.active_session.lock().unwrap();
+        let s = session_guard.as_ref().context("Session gone")?;
+        (s.pty_master, s.command_pid)
+    };
+
+    loop {
+        {
+            let session_guard = state.active_session.lock().unwrap();
+            if let Some(ref session) = *session_guard {
+                if let Some(code) = session.exit_code {
+                    send_response(
+                        stream,
+                        MessageType::ExecResponse,
+                        &ExecResponse {
+                            exit_code: code,
+                            pid: command_pid,
+                            error: None,
+                        },
+                    )?;
+                    break;
+                }
+            } else {
+                break;
+            }
+        }
+
+        let mut pfds = [libc::pollfd {
+            fd: stream_fd,
+            events: libc::POLLIN,
+            revents: 0,
+        }];
+
+        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 1, 100) };
+        if ret < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        if ret > 0 && (pfds[0].revents & libc::POLLIN) != 0 {
+            let mut fds = Vec::new();
+            match read_message_with_fds(stream, &mut fds) {
+                Ok(msg) => match msg.msg_type {
+                    MessageType::Resize => {
+                        close_fds(&fds);
+                        if msg.payload.len() >= 4 {
+                            let rows = u16::from_le_bytes([msg.payload[0], msg.payload[1]]);
+                            let cols = u16::from_le_bytes([msg.payload[2], msg.payload[3]]);
+                            let ws = libc::winsize {
+                                ws_row: rows,
+                                ws_col: cols,
+                                ws_xpixel: 0,
+                                ws_ypixel: 0,
+                            };
+                            unsafe {
+                                libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
+                                libc::kill(command_pid as i32, libc::SIGWINCH);
+                            }
+                        }
+                    }
+                    MessageType::Signal => {
+                        close_fds(&fds);
+                        if let Some(&signo) = msg.payload.first() {
+                            unsafe {
+                                libc::kill(command_pid as i32, signo as i32);
+                            }
+                        }
+                    }
+                    MessageType::Detach => {
+                        close_fds(&fds);
+                        break;
+                    }
+                    _ => {
+                        close_fds(&fds);
+                    }
+                },
+                Err(_) => {
+                    close_fds(&fds);
+                    break;
+                }
+            }
+        }
+
+        // Check if relay stream has incoming data from client to master
+        {
+            let mut session_guard = state.active_session.lock().unwrap();
+            if let Some(ref mut session) = *session_guard {
+                if let Some(ref mut relay) = session.client_relay {
+                    let mut inbuf = [0u8; 1024];
+                    match relay.read(&mut inbuf) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            let _ = unsafe {
+                                libc::write(master_fd, inbuf.as_ptr() as *const libc::c_void, n)
+                            };
+                        }
+                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                        Err(_) => break,
+                    }
+                }
+            }
+        }
+
+        if ret > 0 && (pfds[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+            break;
+        }
+    }
+
+    {
+        let mut session_guard = state.active_session.lock().unwrap();
+        if let Some(ref mut session) = *session_guard {
+            session.is_attached = false;
+            session.client_relay = None;
+            session.last_detached = Some(Instant::now());
+            if session.exit_code.is_none() {
+                let _ = SessionStore::update_state(session_name, SessionState::Detached);
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u8]) -> Result<()> {
+    let session_name = String::from_utf8_lossy(payload).trim().to_string();
+
+    let (_master_fd, _command_pid, ring_buffer) = {
+        let mut session_guard = state.active_session.lock().unwrap();
+        let session = match session_guard.as_mut() {
+            Some(s) if s.name == session_name => s,
+            _ => {
+                if let Ok(Some(dead_meta)) = SessionStore::load_meta(&session_name) {
+                    if dead_meta.state == SessionState::Dead {
+                        let exit_code = dead_meta.exit_code.unwrap_or(0);
+                        let pid = dead_meta.command_pid;
+                        let _ = SessionStore::delete_session(&session_name);
+                        send_response(
+                            stream,
+                            MessageType::ExecResponse,
+                            &ExecResponse {
+                                exit_code,
+                                pid,
+                                error: None,
+                            },
+                        )?;
+                        return Ok(());
+                    }
+                }
+                send_error(stream, "session not found")?;
+                return Ok(());
+            }
+        };
+
+        if session.is_attached {
+            send_error(stream, "session busy")?;
+            return Ok(());
+        }
+
+        if session.is_frozen {
+            if let Some(ref cg) = state.mother_cgroup {
+                let _ = cg.unfreeze();
+            }
+            session.is_frozen = false;
+        }
+
+        session.is_attached = true;
+        session.last_detached = None;
+
+        (
+            session.pty_master,
+            session.command_pid,
+            Arc::clone(&session.ring_buffer),
+        )
+    };
+
+    let _ = SessionStore::new().update(&session_name, |m| {
+        m.state = SessionState::Running;
+        m.last_attached = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+    });
+
+    let (relay_daemon, relay_client) = UnixStream::pair()?;
+    relay_daemon.set_nonblocking(true)?;
+    relay_client.set_nonblocking(true)?;
+
+    let buffered = ring_buffer.lock().unwrap().to_vec();
+    if !buffered.is_empty() {
+        let _ = (&relay_daemon).write_all(&buffered);
+    }
+
+    {
+        let mut session_guard = state.active_session.lock().unwrap();
+        if let Some(ref mut session) = *session_guard {
+            session.client_relay = Some(relay_daemon);
+        }
+    }
+
+    let ack = Message::new(MessageType::Attach, vec![]);
+    write_message_with_fds(stream, &ack, &[relay_client.as_raw_fd()])?;
+    close_fds(&[relay_client.as_raw_fd()]);
+
+    run_attached_client_relay(state, stream, &session_name)
+}
+
+fn handle_detach(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()> {
+    let mut session_guard = state.active_session.lock().unwrap();
+    if let Some(ref mut session) = *session_guard {
+        session.is_attached = false;
+        session.client_relay = None;
+        session.last_detached = Some(Instant::now());
+        let _ = SessionStore::update_state(&session.name, SessionState::Detached);
+    }
+    send_response(
+        stream,
+        MessageType::ExecResponse,
+        &ExecResponse {
+            exit_code: 0,
+            pid: 0,
+            error: None,
+        },
+    )
+}
+
+fn handle_session_list(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()> {
+    let session_guard = state.active_session.lock().unwrap();
+    let mut names = Vec::new();
+    if let Some(ref session) = *session_guard {
+        names.push(session.name.clone());
+    }
+    let payload = serde_json::to_vec(&names).unwrap_or_default();
+    let msg = Message::new(MessageType::SessionListResponse, payload);
+    write_message(stream, &msg)
+}
+
+fn handle_freeze(state: &Arc<DaemonState>, stream: &mut UnixStream, _payload: &[u8]) -> Result<()> {
+    let mut session_guard = state.active_session.lock().unwrap();
+    if let Some(ref mut session) = *session_guard {
+        if session.is_attached {
+            send_error(stream, "cannot freeze attached session")?;
+            return Ok(());
+        }
+        if let Some(ref cg) = state.mother_cgroup {
+            match cg.freeze() {
+                Ok(()) => {
+                    session.is_frozen = true;
+                    let _ = SessionStore::update_state(&session.name, SessionState::Frozen);
+                    send_response(
+                        stream,
+                        MessageType::ExecResponse,
+                        &ExecResponse {
+                            exit_code: 0,
+                            pid: session.command_pid,
+                            error: None,
+                        },
+                    )?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    send_error(stream, &format!("failed to freeze cgroup: {:?}", e))?;
+                    return Ok(());
+                }
+            }
+        } else {
+            send_error(stream, "no cgroup delegated for session")?;
+            return Ok(());
+        }
+    }
+    send_error(stream, "no active session to freeze")
+}
+
+fn handle_health_check(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()> {
+    let response = format!(
+        "OK pid={} children={}",
+        std::process::id(),
+        state.children.lock().unwrap().len()
+    );
+    let msg = Message::new(MessageType::HealthResponse, response.into_bytes());
+    let data = msg.serialize()?;
+    stream.write_all(&data)?;
+    Ok(())
+}
+
+fn handle_get_metrics(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()> {
+    let health = state.get_health_status();
+    let prometheus = state.export_prometheus_metrics();
+
+    let response = MetricsResponse {
+        uptime_secs: health.uptime_secs,
+        total_requests: health.total_requests,
+        failed_requests: health.failed_requests,
+        successful_requests: health.total_requests.saturating_sub(health.failed_requests),
+        avg_response_time_ms: health.avg_response_time_ms,
+        active_children: health.active_children,
+        cgroup_active: health.cgroup_active,
+        prometheus_metrics: prometheus,
+    };
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(&response.uptime_secs.to_le_bytes());
+    payload.extend_from_slice(&response.total_requests.to_le_bytes());
+    payload.extend_from_slice(&response.failed_requests.to_le_bytes());
+    payload.extend_from_slice(&response.successful_requests.to_le_bytes());
+    payload.extend_from_slice(&response.avg_response_time_ms.to_bits().to_le_bytes());
+    payload.extend_from_slice(&(response.active_children as u32).to_le_bytes());
+    payload.push(if response.cgroup_active { 1 } else { 0 });
+
+    let prometheus_bytes = response.prometheus_metrics.as_bytes();
+    payload.extend_from_slice(&(prometheus_bytes.len() as u16).to_le_bytes());
+    payload.extend_from_slice(prometheus_bytes);
+
+    let msg = Message::new(MessageType::MetricsResponse, payload);
+    let data = msg.serialize()?;
+    stream.write_all(&data)?;
+    Ok(())
+}
+
+fn send_response(
+    stream: &mut UnixStream,
+    msg_type: MessageType,
+    response: &ExecResponse,
+) -> Result<()> {
+    let msg = Message::new(msg_type, encode_exec_response(response));
+    write_message(stream, &msg)
+}
+
+fn send_error(stream: &mut UnixStream, error: &str) -> Result<()> {
+    let response = ExecResponse {
+        exit_code: 127,
+        pid: 0,
+        error: Some(error.to_string()),
+    };
+    send_response(stream, MessageType::Error, &response)
+}
+
+pub fn send_v1_error(stream: &UnixStream, error: &str) -> Result<()> {
+    let mut buf = Vec::new();
+    buf.extend_from_slice(&PROTOCOL_MAGIC.to_le_bytes());
+    buf.push(1);
+    buf.push(MessageType::Error as u8);
+    let payload = error.as_bytes();
+    buf.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+    buf.extend_from_slice(payload);
+    (&*stream).write_all(&buf)?;
+    Ok(())
+}
+
+#[allow(dead_code)]
+pub fn attach_session(socket_path: &Path, session_name: &str) -> Result<i32> {
+    let mut stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
+
+    let msg = Message::new(MessageType::Attach, session_name.as_bytes().to_vec());
+    write_message(&mut stream, &msg)?;
+
+    let mut fds = Vec::new();
+    let response = read_message_with_fds(&stream, &mut fds)?;
+
+    if response.msg_type == MessageType::Error {
+        let err_msg = String::from_utf8_lossy(&response.payload).to_string();
+        anyhow::bail!("{}", err_msg);
+    }
+
+    if response.msg_type == MessageType::ExecResponse {
+        let resp = parse_exec_response(&response.payload)?;
+        println!("Session has exited with code {}", resp.exit_code);
+        return Ok(resp.exit_code);
+    }
+
+    if response.msg_type != MessageType::Attach || fds.is_empty() {
+        close_fds(&fds);
+        anyhow::bail!("Invalid attach response from daemon");
+    }
+
+    let relay_fd = fds[0];
+    let relay_stream = unsafe { UnixStream::from_raw_fd(relay_fd) };
+
+    let _raw_guard = super::pty::RawTerminalGuard::enter();
+
+    proxy_attached_session(&stream, &relay_stream)
+}
+
+#[allow(dead_code)]
+fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<i32> {
+    let control_fd = control.as_raw_fd();
+    let relay_fd = relay.as_raw_fd();
+    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+
+    let mut buf = [0u8; 4096];
+    let mut last_ws: libc::winsize = unsafe { std::mem::zeroed() };
+
+    let check_winsize = |ctrl: &UnixStream, lws: &mut libc::winsize| {
+        if is_tty {
+            let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+            if unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0
+                && (ws.ws_row != lws.ws_row || ws.ws_col != lws.ws_col)
+            {
+                *lws = ws;
+                let mut payload = Vec::with_capacity(4);
+                payload.extend_from_slice(&ws.ws_row.to_le_bytes());
+                payload.extend_from_slice(&ws.ws_col.to_le_bytes());
+                let msg = Message::new(MessageType::Resize, payload);
+                let _ = write_message(&mut (&*ctrl), &msg);
+            }
+        }
+    };
+
+    check_winsize(control, &mut last_ws);
+    let _signal_relay = SignalRelay::install(control_fd);
+
+    loop {
+        check_winsize(control, &mut last_ws);
+
+        let mut pfds = [
+            libc::pollfd {
+                fd: control_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: relay_fd,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+            libc::pollfd {
+                fd: libc::STDIN_FILENO,
+                events: libc::POLLIN,
+                revents: 0,
+            },
+        ];
+
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 3, 100) };
+        if ready < 0 {
+            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            break;
+        }
+
+        if (pfds[0].revents & libc::POLLIN) != 0 {
+            let mut fds = Vec::new();
+            if let Ok(msg) = read_message_with_fds(control, &mut fds) {
+                close_fds(&fds);
+                if msg.msg_type == MessageType::ExecResponse {
+                    if let Ok(resp) = parse_exec_response(&msg.payload) {
+                        return Ok(resp.exit_code);
+                    }
+                }
+            }
+            break;
+        }
+
+        if (pfds[1].revents & libc::POLLIN) != 0 {
+            let n =
+                unsafe { libc::read(relay_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
+            if n > 0 {
+                let _ = std::io::stdout().write_all(&buf[..n as usize]);
+                let _ = std::io::stdout().flush();
+            } else {
+                break;
+            }
+        }
+
+        if (pfds[2].revents & libc::POLLIN) != 0 {
+            let n = unsafe {
+                libc::read(
+                    libc::STDIN_FILENO,
+                    buf.as_mut_ptr() as *mut libc::c_void,
+                    buf.len(),
+                )
+            };
+            if n > 0 {
+                let _ = (&*relay).write_all(&buf[..n as usize]);
+            }
+        }
+
+        if (pfds[0].revents | pfds[1].revents) & (libc::POLLHUP | libc::POLLERR) != 0 {
+            break;
+        }
+    }
+
+    Ok(0)
 }
 
 /// Validate command string for safety
@@ -2817,6 +3440,22 @@ fn serialize_exec_request(request: &ExecRequest) -> Result<Vec<u8>> {
         payload.extend_from_slice(&0u32.to_le_bytes());
     }
 
+    // Session metadata
+    if let Some(ref session) = request.session {
+        payload.push(1);
+        payload.extend_from_slice(&(session.len() as u16).to_le_bytes());
+        payload.extend_from_slice(session.as_bytes());
+    } else {
+        payload.push(0);
+    }
+    if let Some(freeze_after) = request.freeze_after {
+        payload.push(1);
+        payload.extend_from_slice(&freeze_after.to_le_bytes());
+    } else {
+        payload.push(0);
+    }
+    payload.push(if request.detach { 1 } else { 0 });
+
     Ok(payload)
 }
 
@@ -3040,9 +3679,50 @@ mod tests {
             env: HashMap::new(),
             cwd: Some("/tmp".to_string()),
             hardware_profile: None,
+            session: None,
+            freeze_after: None,
+            detach: false,
         };
 
         assert_eq!(request.command, "/bin/echo");
         assert_eq!(request.args.len(), 2);
+    }
+
+    #[test]
+    fn test_ring_buffer_bounds_and_order() {
+        let mut rb = RingBuffer::new(5);
+        rb.push(b"hello");
+        assert_eq!(rb.to_vec(), b"hello");
+
+        rb.push(b"world");
+        assert_eq!(rb.to_vec(), b"world");
+
+        rb.push(b"!");
+        assert_eq!(rb.to_vec(), b"orld!");
+    }
+
+    #[test]
+    fn test_exec_request_session_serialization_roundtrip() {
+        let request = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["-c".to_string(), "echo test".to_string()],
+            env: HashMap::from([("FOO".to_string(), "BAR".to_string())]),
+            cwd: Some("/root".to_string()),
+            hardware_profile: None,
+            session: Some("test-session-123".to_string()),
+            freeze_after: Some(120),
+            detach: true,
+        };
+
+        let serialized = serialize_exec_request(&request).expect("serialize failed");
+        let parsed = parse_exec_request(&serialized).expect("parse failed");
+
+        assert_eq!(parsed.command, request.command);
+        assert_eq!(parsed.args, request.args);
+        assert_eq!(parsed.env, request.env);
+        assert_eq!(parsed.cwd, request.cwd);
+        assert_eq!(parsed.session, Some("test-session-123".to_string()));
+        assert_eq!(parsed.freeze_after, Some(120));
+        assert!(parsed.detach);
     }
 }

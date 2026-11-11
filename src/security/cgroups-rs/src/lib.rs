@@ -112,6 +112,48 @@ impl CgroupManager {
         Ok(())
     }
 
+    /// Freeze all processes in this cgroup via cgroups v2 cgroup.freeze.
+    pub fn freeze(&self) -> Result<(), CgroupError> {
+        let path = self.full_path.join("cgroup.freeze");
+        if !path.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "cgroup.freeze not found (cgroup v2 freezer missing or not delegated)",
+            )
+            .into());
+        }
+        let mut file = File::options().write(true).open(path)?;
+        write!(file, "1")?;
+        Ok(())
+    }
+
+    /// Thaw/unfreeze all processes in this cgroup.
+    pub fn unfreeze(&self) -> Result<(), CgroupError> {
+        let path = self.full_path.join("cgroup.freeze");
+        if !path.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "cgroup.freeze not found (cgroup v2 freezer missing or not delegated)",
+            )
+            .into());
+        }
+        let mut file = File::options().write(true).open(path)?;
+        write!(file, "0")?;
+        Ok(())
+    }
+
+    /// Check if this cgroup is currently frozen.
+    pub fn is_frozen(&self) -> Result<bool, CgroupError> {
+        let path = self.full_path.join("cgroup.freeze");
+        if !path.exists() {
+            return Ok(false);
+        }
+        let mut file = File::open(path)?;
+        let mut content = String::new();
+        file.read_to_string(&mut content)?;
+        Ok(content.trim() == "1")
+    }
+
     pub fn get_oom_count(&self) -> Result<u64, CgroupError> {
         let path = self.full_path.join("memory.events");
         let mut file = File::open(path)?;

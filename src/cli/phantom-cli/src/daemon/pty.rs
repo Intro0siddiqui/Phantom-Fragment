@@ -92,6 +92,49 @@ impl PtySession {
         })
     }
 
+    /// Allocate a raw pseudo-terminal pair without requiring the current process
+    /// to have a controlling terminal on stdin.
+    pub fn open_raw(ws: Option<libc::winsize>) -> Option<Self> {
+        let ws = ws.unwrap_or_else(|| unsafe { std::mem::zeroed() });
+        let mut master: RawFd = -1;
+        let mut slave: RawFd = -1;
+        let rc = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut slave,
+                std::ptr::null_mut(),
+                std::ptr::null(),
+                &ws,
+            )
+        };
+        if rc != 0 {
+            return None;
+        }
+
+        Some(Self {
+            master,
+            slave,
+            saved: unsafe { std::mem::zeroed() },
+            raw: false,
+            last_ws: ws,
+        })
+    }
+
+    /// Master descriptor.
+    #[allow(dead_code)]
+    pub fn master_fd(&self) -> RawFd {
+        self.master
+    }
+
+    /// Disarm the RAII close and return the (master, slave) descriptors.
+    pub fn into_raw_parts(mut self) -> (RawFd, RawFd) {
+        let master = self.master;
+        let slave = self.slave;
+        self.master = -1;
+        self.slave = -1;
+        (master, slave)
+    }
+
     /// Descriptor to hand to the command (stdin, stdout and stderr).
     pub fn slave_fd(&self) -> RawFd {
         self.slave
@@ -346,5 +389,44 @@ fn write_all(fd: RawFd, mut data: &[u8]) {
             return;
         }
         data = &data[n as usize..];
+    }
+}
+
+/// RAII guard that puts the caller terminal into raw mode and restores it on drop.
+#[allow(dead_code)]
+pub struct RawTerminalGuard {
+    saved: libc::termios,
+    active: bool,
+}
+
+impl RawTerminalGuard {
+    pub fn enter() -> Option<Self> {
+        if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
+            return None;
+        }
+        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
+        unsafe {
+            if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) == 0 {
+                let mut raw = saved;
+                libc::cfmakeraw(&mut raw);
+                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) == 0 {
+                    return Some(Self {
+                        saved,
+                        active: true,
+                    });
+                }
+            }
+        }
+        None
+    }
+}
+
+impl Drop for RawTerminalGuard {
+    fn drop(&mut self) {
+        if self.active {
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved);
+            }
+        }
     }
 }
