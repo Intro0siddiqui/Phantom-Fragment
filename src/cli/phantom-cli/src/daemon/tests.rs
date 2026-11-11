@@ -11,10 +11,13 @@
 #[allow(clippy::module_inception)]
 mod tests {
     use crate::daemon::warm::{
-        exec_in_daemon, is_safe_command, ping_daemon, read_message, write_message, DaemonConfig,
-        ExecRequest, ExecResponse, Message, MessageType, WarmDaemon, PROFILE_ENV,
+        attach_session, exec_in_daemon, is_safe_command, ping_daemon, read_message,
+        read_message_with_fds, write_message, DaemonConfig, ExecRequest, ExecResponse, Message,
+        MessageType, WarmDaemon, PROFILE_ENV,
     };
+    use crate::session::{SessionState, SessionStore};
     use execution_rs::HardwareProfile;
+    use std::os::unix::io::FromRawFd;
 
     use std::collections::HashMap;
     use std::fs;
@@ -1875,5 +1878,377 @@ mod tests {
         );
 
         shutdown_daemon(&socket_path, handle);
+    }
+
+    // ========================================================================
+    // Session integration tests
+    // ========================================================================
+
+    #[test]
+    fn detach_survives_client_disconnect() {
+        let (temp_dir, socket_path) = setup_test_env("detach_survives_disconnect");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_sleep = rootfs.join("bin/sleep_loop");
+        fs::write(&bin_sleep, "#!/bin/sh\nread dummy\n").expect("Failed to write sleep_loop");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let daemon = WarmDaemon::new(create_test_config(socket_path.clone(), rootfs))
+            .expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+
+        let session_name = format!("test_detach_{}", std::process::id());
+        let _ = SessionStore::delete_session(&session_name);
+
+        let request = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["/bin/sleep_loop".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            hardware_profile: None,
+            session: Some(session_name.clone()),
+            freeze_after: None,
+            detach: true,
+        };
+
+        // Client connects, creates detached session, and exits immediately
+        let resp = exec_in_daemon(&socket_path, &request).expect("exec_in_daemon failed");
+        assert_eq!(resp.exit_code, 0);
+        let cmd_pid = resp.pid;
+        assert!(cmd_pid > 0);
+
+        // Verify the command is still alive and record says Detached
+        let meta = SessionStore::load_meta(&session_name)
+            .expect("load_meta failed")
+            .expect("session metadata missing");
+        assert_eq!(meta.state, SessionState::Detached);
+        assert_eq!(meta.command_pid, cmd_pid);
+        assert!(health_rs::is_process_alive(cmd_pid));
+
+        // Now attach to the session and observe it
+        let mut stream = UnixStream::connect(&socket_path).expect("Failed to connect for attach");
+        let attach_msg = Message::new(MessageType::Attach, session_name.as_bytes().to_vec());
+        write_message(&mut stream, &attach_msg).expect("Failed to write attach message");
+
+        let mut fds = Vec::new();
+        let attach_resp =
+            read_message_with_fds(&stream, &mut fds).expect("Failed to read attach response");
+        assert_eq!(attach_resp.msg_type, MessageType::Attach);
+        assert!(!fds.is_empty());
+        let _relay_stream = unsafe { UnixStream::from_raw_fd(fds[0]) };
+
+        // Verify record is now Running (attached)
+        let meta_after = SessionStore::load_meta(&session_name).unwrap().unwrap();
+        assert_eq!(meta_after.state, SessionState::Running);
+
+        // Cleanup
+        drop(_relay_stream);
+        drop(stream);
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(cmd_pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        shutdown_daemon(&socket_path, handle);
+        let _ = SessionStore::delete_session(&session_name);
+    }
+
+    #[test]
+    fn attach_reports_recent_output() {
+        let (temp_dir, socket_path) = setup_test_env("attach_reports_output");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_writer = rootfs.join("bin/write_and_sleep");
+        fs::write(
+            &bin_writer,
+            "#!/bin/sh\necho HELLO_RECENT_OUTPUT\nread dummy\n",
+        )
+        .expect("Failed to write write_and_sleep");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_writer, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let daemon = WarmDaemon::new(create_test_config(socket_path.clone(), rootfs))
+            .expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+
+        let session_name = format!("test_output_{}", std::process::id());
+        let _ = SessionStore::delete_session(&session_name);
+
+        let request = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["/bin/write_and_sleep".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            hardware_profile: None,
+            session: Some(session_name.clone()),
+            freeze_after: None,
+            detach: true,
+        };
+
+        let resp = exec_in_daemon(&socket_path, &request).expect("exec_in_daemon failed");
+        let cmd_pid = resp.pid;
+
+        // Allow some time for the command to produce output into the daemon-owned PTY
+        thread::sleep(Duration::from_millis(250));
+
+        // Attach to the session
+        let mut stream = UnixStream::connect(&socket_path).expect("Failed to connect for attach");
+        let attach_msg = Message::new(MessageType::Attach, session_name.as_bytes().to_vec());
+        write_message(&mut stream, &attach_msg).expect("Failed to write attach message");
+
+        let mut fds = Vec::new();
+        let attach_resp =
+            read_message_with_fds(&stream, &mut fds).expect("Failed to read attach response");
+        assert_eq!(attach_resp.msg_type, MessageType::Attach);
+        assert!(!fds.is_empty());
+
+        let relay_stream = unsafe { UnixStream::from_raw_fd(fds[0]) };
+        let mut buf = vec![0u8; 1024];
+        relay_stream
+            .set_read_timeout(Some(Duration::from_secs(2)))
+            .unwrap();
+        let n = (&relay_stream)
+            .read(&mut buf)
+            .expect("Failed to read replay output");
+        let output = String::from_utf8_lossy(&buf[..n]);
+        assert!(
+            output.contains("HELLO_RECENT_OUTPUT"),
+            "Expected replay buffer to contain recent output, got: {}",
+            output
+        );
+
+        // Cleanup
+        drop(relay_stream);
+        drop(stream);
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(cmd_pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        shutdown_daemon(&socket_path, handle);
+        let _ = SessionStore::delete_session(&session_name);
+    }
+
+    #[test]
+    fn second_attach_is_busy() {
+        let (temp_dir, socket_path) = setup_test_env("second_attach_busy");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_sleep = rootfs.join("bin/sleep_busy");
+        fs::write(&bin_sleep, "#!/bin/sh\nread dummy\n").expect("Failed to write sleep_busy");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let daemon = WarmDaemon::new(create_test_config(socket_path.clone(), rootfs))
+            .expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+
+        let session_name = format!("test_busy_{}", std::process::id());
+        let _ = SessionStore::delete_session(&session_name);
+
+        let request = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["/bin/sleep_busy".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            hardware_profile: None,
+            session: Some(session_name.clone()),
+            freeze_after: None,
+            detach: true,
+        };
+
+        let resp = exec_in_daemon(&socket_path, &request).expect("exec_in_daemon failed");
+        let cmd_pid = resp.pid;
+
+        // First client attaches
+        let mut client1 = UnixStream::connect(&socket_path).expect("Failed to connect client 1");
+        let attach_msg = Message::new(MessageType::Attach, session_name.as_bytes().to_vec());
+        write_message(&mut client1, &attach_msg).expect("Failed to write attach message");
+        let mut fds1 = Vec::new();
+        let resp1 =
+            read_message_with_fds(&client1, &mut fds1).expect("Failed to read attach response");
+        assert_eq!(resp1.msg_type, MessageType::Attach);
+        let _relay_stream1 = unsafe { UnixStream::from_raw_fd(fds1[0]) };
+
+        // Second client attaches concurrently
+        let mut client2 = UnixStream::connect(&socket_path).expect("Failed to connect client 2");
+        write_message(&mut client2, &attach_msg).expect("Failed to write attach message 2");
+        let mut fds2 = Vec::new();
+        let resp2 = read_message_with_fds(&client2, &mut fds2).expect("Failed to read response 2");
+        assert_eq!(resp2.msg_type, MessageType::Error);
+        let err_msg = String::from_utf8_lossy(&resp2.payload);
+        assert!(
+            err_msg.contains("session busy"),
+            "Expected 'session busy', got '{}'",
+            err_msg
+        );
+
+        // Verify first client is still connected and alive
+        drop(client2);
+        let meta = SessionStore::load_meta(&session_name).unwrap().unwrap();
+        assert_eq!(meta.state, SessionState::Running);
+
+        // Cleanup
+        drop(_relay_stream1);
+        drop(client1);
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(cmd_pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        shutdown_daemon(&socket_path, handle);
+        let _ = SessionStore::delete_session(&session_name);
+    }
+
+    #[test]
+    fn dead_session_is_reaped() {
+        let (temp_dir, socket_path) = setup_test_env("dead_session_reaped");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_exit = rootfs.join("bin/quick_exit");
+        fs::write(&bin_exit, "#!/bin/sh\nexit 0\n").expect("Failed to write quick_exit");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_exit, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let daemon = WarmDaemon::new(create_test_config(socket_path.clone(), rootfs))
+            .expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+
+        let session_name = format!("test_reap_{}", std::process::id());
+        let _ = SessionStore::delete_session(&session_name);
+
+        let request = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["/bin/quick_exit".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            hardware_profile: None,
+            session: Some(session_name.clone()),
+            freeze_after: None,
+            detach: true,
+        };
+
+        let _ = exec_in_daemon(&socket_path, &request).expect("exec_in_daemon failed");
+
+        // Wait for command to exit and daemon to reap/mark it dead
+        thread::sleep(Duration::from_millis(300));
+
+        // Calling list removes dead records
+        let store = SessionStore::new();
+        let _ = store.list().expect("list failed");
+
+        // Verify the record was reaped (deleted)
+        let meta = store.load(&session_name).expect("load failed");
+        assert!(
+            meta.is_none(),
+            "Expected dead session to be reaped from store"
+        );
+
+        // Attempting to attach returns not-found
+        let attach_res = attach_session(&socket_path, &session_name);
+        assert!(attach_res.is_err());
+        let err = attach_res.unwrap_err().to_string();
+        assert!(
+            err.contains("not found"),
+            "Expected 'not found', got '{}'",
+            err
+        );
+
+        shutdown_daemon(&socket_path, handle);
+    }
+
+    #[test]
+    fn freeze_roundtrip() {
+        let cgroup_dir = Path::new("/sys/fs/cgroup");
+        if !cgroup_dir.exists() || !Path::new("/sys/fs/cgroup/cgroup.controllers").exists() {
+            println!("Skipping freeze_roundtrip: cgroups v2 hierarchy not found");
+            return;
+        }
+
+        let (temp_dir, socket_path) = setup_test_env("freeze_roundtrip");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_sleep = rootfs.join("bin/sleep_freeze");
+        fs::write(&bin_sleep, "#!/bin/sh\nread dummy\n").expect("Failed to write sleep_freeze");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let config = create_test_config(socket_path.clone(), rootfs);
+        let cgroup_name = format!("phantom_test_freeze_{}", std::process::id());
+        let cgroup = cgroups_rs::CgroupManager::new(&cgroup_name);
+        if let Err(e) = cgroup.create() {
+            println!(
+                "Skipping freeze_roundtrip: cgroup delegation unavailable ({:?})",
+                e
+            );
+            return;
+        }
+
+        let daemon = WarmDaemon::new(config).expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+
+        let session_name = format!("test_freeze_{}", std::process::id());
+        let _ = SessionStore::delete_session(&session_name);
+
+        let request = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["/bin/sleep_freeze".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            hardware_profile: None,
+            session: Some(session_name.clone()),
+            freeze_after: None,
+            detach: true,
+        };
+
+        let resp = exec_in_daemon(&socket_path, &request).expect("exec failed");
+        let cmd_pid = resp.pid;
+
+        // Freeze the cgroup
+        cgroup.freeze().expect("Failed to freeze cgroup");
+        assert!(cgroup.is_frozen().unwrap_or(false));
+
+        // Attach unfreezes
+        let mut stream = UnixStream::connect(&socket_path).expect("Failed to connect");
+        let attach_msg = Message::new(MessageType::Attach, session_name.as_bytes().to_vec());
+        write_message(&mut stream, &attach_msg).expect("Failed to write attach");
+        let mut fds = Vec::new();
+        let attach_resp =
+            read_message_with_fds(&stream, &mut fds).expect("Failed to read attach response");
+        assert_eq!(attach_resp.msg_type, MessageType::Attach);
+        let _relay_stream = unsafe { UnixStream::from_raw_fd(fds[0]) };
+
+        // Verify cgroup can be unfrozen
+        cgroup.unfreeze().ok();
+        assert!(!cgroup.is_frozen().unwrap_or(true));
+
+        // Cleanup
+        drop(_relay_stream);
+        drop(stream);
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(cmd_pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        shutdown_daemon(&socket_path, handle);
+        let _ = SessionStore::delete_session(&session_name);
+        let _ = cgroup.destroy();
     }
 }

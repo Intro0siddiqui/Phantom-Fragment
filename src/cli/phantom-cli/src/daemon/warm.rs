@@ -2365,7 +2365,7 @@ fn handle_session_exec(
         let relay_client = client_relay_client.unwrap();
         let ack = Message::new(MessageType::Attach, vec![]);
         write_message_with_fds(stream, &ack, &[relay_client.as_raw_fd()])?;
-        close_fds(&[relay_client.as_raw_fd()]);
+        drop(relay_client);
 
         run_attached_client_relay(state, stream, session_name)
     }
@@ -2548,6 +2548,9 @@ fn run_attached_client_relay(
     };
 
     loop {
+        if !state.running.load(Ordering::SeqCst) {
+            break;
+        }
         {
             let session_guard = state.active_session.lock().unwrap();
             if let Some(ref session) = *session_guard {
@@ -2672,13 +2675,14 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
     let (_master_fd, _command_pid, ring_buffer) = {
         let mut session_guard = state.active_session.lock().unwrap();
         let session = match session_guard.as_mut() {
-            Some(s) if s.name == session_name => s,
+            Some(s) if s.name == session_name && s.exit_code.is_none() => s,
             _ => {
                 if let Ok(Some(dead_meta)) = SessionStore::load_meta(&session_name) {
-                    if dead_meta.state == SessionState::Dead {
+                    if dead_meta.state == SessionState::Dead || dead_meta.exit_code.is_some() {
                         let exit_code = dead_meta.exit_code.unwrap_or(0);
                         let pid = dead_meta.command_pid;
                         let _ = SessionStore::delete_session(&session_name);
+                        *session_guard = None;
                         send_response(
                             stream,
                             MessageType::ExecResponse,
@@ -2691,6 +2695,7 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
                         return Ok(());
                     }
                 }
+                *session_guard = None;
                 send_error(stream, "session not found")?;
                 return Ok(());
             }
@@ -2744,7 +2749,7 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
 
     let ack = Message::new(MessageType::Attach, vec![]);
     write_message_with_fds(stream, &ack, &[relay_client.as_raw_fd()])?;
-    close_fds(&[relay_client.as_raw_fd()]);
+    drop(relay_client);
 
     run_attached_client_relay(state, stream, &session_name)
 }
@@ -2891,7 +2896,7 @@ pub fn send_v1_error(stream: &UnixStream, error: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Result<i32> {
+pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Result<ExecResponse> {
     let payload = serialize_exec_request(request)?;
     let mut stream = UnixStream::connect(socket_path)
         .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
@@ -2913,7 +2918,7 @@ pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Resu
             if let Some(err) = resp.error {
                 anyhow::bail!("{}", err);
             }
-            return Ok(resp.exit_code);
+            return Ok(resp);
         }
         anyhow::bail!("Unexpected response from daemon: {:?}", response.msg_type);
     } else {
@@ -2928,7 +2933,11 @@ pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Resu
         if let Some(ref name) = request.session {
             let _ = crate::session::SessionStore::delete_session(name);
         }
-        Ok(code)
+        Ok(ExecResponse {
+            exit_code: code,
+            pid: 0,
+            error: None,
+        })
     }
 }
 
@@ -3336,12 +3345,7 @@ impl Drop for SignalRelay {
 
 pub fn exec_in_daemon(socket_path: &Path, request: &ExecRequest) -> Result<ExecResponse> {
     if request.session.is_some() {
-        let code = exec_session_in_daemon(socket_path, request)?;
-        return Ok(ExecResponse {
-            exit_code: code,
-            pid: 0,
-            error: None,
-        });
+        return exec_session_in_daemon(socket_path, request);
     }
 
     // Reject requests whose length-prefixed fields cannot be represented by the

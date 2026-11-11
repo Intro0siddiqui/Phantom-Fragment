@@ -11,6 +11,17 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 ## [Unreleased]
 
 ### Added
+- **Named sandboxed sessions** (`phantom session create|list|attach|kill`):
+  Persistent named fragment sessions that keep running after client disconnect.
+  - Concurrent connection handling in warm daemon (`Arc<DaemonState>`), allowing
+    attach, list, and health requests without blocking on long-running commands.
+  - Protocol v2 with `Attach`, `Detach`, `SessionList`, `SessionListResponse`, `Resize`,
+    and `Freeze` message types.
+  - Daemon-owned PTY allocation with 64 KiB bounded ring buffer scrollback replay upon reattach.
+  - Out-of-band PTY byte relay stream passed via SCM_RIGHTS.
+  - Atomic per-session file registry in `<base>/sessions/<name>.json` with advisory file locking.
+  - Idle freeze support via cgroups v2 `cgroup.freeze` (`--freeze-after <secs>`) when cgroup
+    delegation is available. Checkpoint / disk persistence is absent.
 - **Native cold engine** (`engine/native.rs`): user/mount/PID/IPC/UTS namespaces, network
   namespace when disabled, private root, `/proc`, `/tmp`, `/dev`, then Landlock,
   capability drop and seccomp in the command child immediately before `execve`. Default
@@ -28,8 +39,8 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 
 ### Changed
 - **Execution taxonomy**: two start tiers, cold and warm (mother fragment), plus one
-  persistence feature that is not a tier. Fragment save/resume (sessions) is documented as
-  design only — live + `attach`, `freeze`, checkpoint/restore — and nothing implements it.
+  persistence feature (sessions) that is not a tier. Sessions implement live execution +
+  `attach` (rung 1) and idle `freeze` (rung 1.5); checkpoint/restore (rung 2) remains absent.
   `--zygote` is described as what it is, a pre-fork spawn accelerator with a historical
   name: not frozen-state activation, not resume, and not a sandbox (no user/PID/net
   namespace, no seccomp, no Landlock, no capability drop; skipped when a policy is set).

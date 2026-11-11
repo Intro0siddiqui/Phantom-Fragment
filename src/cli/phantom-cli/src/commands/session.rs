@@ -133,8 +133,8 @@ pub fn create(
         detach,
     };
 
-    let exit_code = match exec_session_in_daemon(&socket_path, &request) {
-        Ok(code) => code,
+    let resp = match exec_session_in_daemon(&socket_path, &request) {
+        Ok(r) => r,
         Err(e) => {
             let _ = pool.release_pid(pid);
             return Err(e);
@@ -143,8 +143,8 @@ pub fn create(
 
     if detach {
         println!("Session '{}' created (detached)", name);
-    } else if exit_code != 0 {
-        std::process::exit(exit_code);
+    } else if resp.exit_code != 0 {
+        std::process::exit(resp.exit_code);
     }
 
     Ok(())

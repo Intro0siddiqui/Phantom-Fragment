@@ -94,7 +94,7 @@ and it is skipped whenever a security policy is requested. The name is historica
 |---|---|---|
 | **Mother fragment** | Implemented, beta | One pre-sandboxed mother per pool, forked once at pool fill; chroot, user/mount/PID/IPC/UTS namespaces, procfs, Landlock, caps, seccomp and (when delegated) a cgroup applied once. Each request is a `fork` + `exec` with the caller's stdin/stdout/stderr passed over the socket (SCM_RIGHTS); when stdin is a terminal the client allocates a pty instead and proxies it. Ctrl+C/SIGTERM are relayed to the command, and a slot whose client dies is reclaimed. Profile is bound at creation and a mismatch is a hard error. A slot whose daemon died (crash, reboot) is rebuilt on the next run with the pool's profile instead of degrading the pool to cold forever. |
 | **Semi mother** | Not implemented | The pool always builds a complete mother for one image. There is no image-less mother with the image applied per request. |
-| **Fragment save / resume (sessions)** | Not implemented, design only | No attach, no freeze (`cgroup.freeze`/`SIGSTOP`) and no checkpoint (CRIU): nothing keeps a fragment past its daemon or the host. `--zygote` is a pre-fork spawn accelerator, unrelated to this row: it applies no user/PID/network namespace, no seccomp, no Landlock and no capability drop, and is skipped when a policy is requested. |
+| **Fragment save / resume (sessions)** | Implemented (rung 1 + freeze) | Named sandboxed fragment sessions keep running after client disconnect. The daemon owns the PTY master, relays stdio to the attached client, and buffers recent output in a 64 KiB ring buffer scrollback. Concurrent connection handling allows attach/list/health without blocking on active commands. Sessions support `cgroup.freeze` when cgroups v2 are delegated, with optional `--freeze-after <secs>`. Checkpoint (CRIU / process state dump to disk) is absent. |
 | **Artifact / cache warm** | Partial | Pulled layers, the extracted rootfs and the build cache are reused by later cold runs. There is no compiled-artifact or executed-work cache, and nothing measures the latency drop. |
 
 ### Known limitations
@@ -104,7 +104,7 @@ and it is skipped whenever a security policy is requested. The name is historica
 | One command per fragment at a time (D5) | A long-running command blocks health checks on that fragment; scale the pool instead of queueing |
 | Pty output is merged | With a terminal, stdout and stderr are one stream, as in `docker run -t` |
 | No semi mother | Every pool pays full image setup, even for images used only briefly |
-| No resume | Nothing survives the daemon or the host: a killed slot loses its work, and there is no way to reattach to a running fragment |
+| No checkpoint persistence | Sessions die with their host daemon; nothing survives a host reboot or daemon termination (checkpoint/restore is absent) |
 | No artifact cache beyond images | Repeated cold runs redo work that a compiler-cache model would keep |
 
 ### Measured today (2026-11-02)
@@ -1030,6 +1030,8 @@ Phase 4 (depends on all)                              │
 ## Future Enhancements (Post-MVP)
 
 - [ ] NUMA-aware pool placement
-- [ ] Fragment resume: live + `attach`, then `freeze`, then checkpoint/restore
+- [x] Fragment resume: live + `attach` (rung 1)
+- [x] Idle freeze via `cgroup.freeze` (rung 1.5)
+- [ ] Checkpoint / process dump persistence (rung 2)
 - [ ] Priority-based pool allocation
 - [ ] Predictive pre-warming based on usage patterns
