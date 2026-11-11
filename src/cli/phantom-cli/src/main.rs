@@ -119,6 +119,11 @@ enum Commands {
     Restart(commands::restart::RestartArgs),
     /// Monitor fragment in real-time
     Monitor(commands::monitor::MonitorArgs),
+    /// Session management commands
+    Session {
+        #[command(subcommand)]
+        command: commands::session::SessionCommands,
+    },
     /// Warm fragment pool management (experimental)
     Warm {
         #[command(subcommand)]
@@ -239,6 +244,10 @@ async fn run_cli() -> anyhow::Result<()> {
         Commands::Health(args) => {
             let ctx = CommandContext::new(&app_config, &mut registry);
             commands::health::exec(ctx, args)?;
+        }
+        Commands::Session { command } => {
+            let ctx = CommandContext::new(&app_config, &mut registry);
+            commands::session::exec(ctx, command)?;
         }
         Commands::Warm { command } => {
             let ctx = CommandContext::new(&app_config, &mut registry);

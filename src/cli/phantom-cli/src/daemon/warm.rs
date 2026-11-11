@@ -2891,6 +2891,61 @@ pub fn send_v1_error(stream: &UnixStream, error: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Result<i32> {
+    let payload = serialize_exec_request(request)?;
+    let mut stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
+
+    let msg = Message::new(MessageType::Exec, payload);
+    write_message(&mut stream, &msg)?;
+
+    let mut fds = Vec::new();
+    let response = read_message_with_fds(&stream, &mut fds)?;
+
+    if response.msg_type == MessageType::Error {
+        let err_msg = String::from_utf8_lossy(&response.payload).to_string();
+        anyhow::bail!("{}", err_msg);
+    }
+
+    if request.detach {
+        if response.msg_type == MessageType::ExecResponse {
+            let resp = parse_exec_response(&response.payload)?;
+            if let Some(err) = resp.error {
+                anyhow::bail!("{}", err);
+            }
+            return Ok(resp.exit_code);
+        }
+        anyhow::bail!("Unexpected response from daemon: {:?}", response.msg_type);
+    } else {
+        if response.msg_type != MessageType::Attach || fds.is_empty() {
+            close_fds(&fds);
+            anyhow::bail!("Invalid attach response from daemon");
+        }
+        let relay_fd = fds[0];
+        let relay_stream = unsafe { UnixStream::from_raw_fd(relay_fd) };
+        let _raw_guard = super::pty::RawTerminalGuard::enter();
+        let code = proxy_attached_session(&stream, &relay_stream)?;
+        if let Some(ref name) = request.session {
+            let _ = crate::session::SessionStore::delete_session(name);
+        }
+        Ok(code)
+    }
+}
+
+#[allow(dead_code)]
+pub fn freeze_session(socket_path: &Path) -> Result<()> {
+    let mut stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
+    let msg = Message::new(MessageType::Freeze, vec![]);
+    write_message(&mut stream, &msg)?;
+    let resp = read_message(&mut stream)?;
+    if resp.msg_type == MessageType::Error {
+        let err = String::from_utf8_lossy(&resp.payload).to_string();
+        anyhow::bail!("{}", err);
+    }
+    Ok(())
+}
+
 #[allow(dead_code)]
 pub fn attach_session(socket_path: &Path, session_name: &str) -> Result<i32> {
     let mut stream = UnixStream::connect(socket_path)
@@ -3280,6 +3335,15 @@ impl Drop for SignalRelay {
 }
 
 pub fn exec_in_daemon(socket_path: &Path, request: &ExecRequest) -> Result<ExecResponse> {
+    if request.session.is_some() {
+        let code = exec_session_in_daemon(socket_path, request)?;
+        return Ok(ExecResponse {
+            exit_code: code,
+            pid: 0,
+            error: None,
+        });
+    }
+
     // Reject requests whose length-prefixed fields cannot be represented by the
     // wire format instead of silently truncating them with `as u16`/`as u8`.
     let payload = serialize_exec_request(request)?;

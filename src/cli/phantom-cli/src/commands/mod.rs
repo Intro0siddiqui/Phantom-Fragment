@@ -22,6 +22,7 @@ pub mod restart;
 pub mod run;
 pub mod search;
 pub mod security;
+pub mod session;
 pub mod status;
 pub mod stop;
 pub mod update;
