@@ -26,6 +26,7 @@ page documents the flags whose behaviour is not obvious, not every flag.
 | `volume` | volume management |
 | `profile` | list and inspect profiles |
 | `warm` | warm pool: `create`, `list`, `remove`, benchmark mode |
+| `session` | named sandboxed fragment sessions (`create`, `list`, `attach`, `pause`, `unpause`, `kill`) |
 | `security` | `scan` an image; `explain` the model |
 | `registry` | registry credentials/endpoints |
 | `debug` | inspection helpers |
@@ -85,6 +86,33 @@ seccomp, Landlock and capabilities applied to the child, but with no namespaces 
 rootfs, then records that pid in `~/.phantom/registry.json`. There is no `exec` into it
 and no `-d`/`--name` on `run` to produce one. Treat `create`/`list`/`destroy` as registry
 bookkeeping until the lifecycle work lands.
+
+## `phantom session`
+
+Named sandboxed fragment sessions keep running after the client disconnects and can be
+reattached or paused on demand. Sessions run inside a dedicated warm mother fragment with
+a daemon-owned PTY and a 64 KiB bounded ring buffer scrollback.
+
+```bash
+phantom session create <image> [cmd...] --name <name> [-p profile] [--freeze-after <secs>] [--detach]
+phantom session list
+phantom session attach <name>
+phantom session pause <name>
+phantom session unpause <name>
+phantom session kill <name>
+```
+
+| Subcommand | Purpose |
+|---|---|
+| `create` | Start a named session inside a warm pool slot. `--detach` runs in the background. `--freeze-after <secs>` sets idle auto-freeze duration |
+| `list` | List active sessions, showing image, state (`running`, `detached`, `frozen`), command PID, and daemon PID. Reaps dead records |
+| `attach` | Connect to an active session, replaying up to 64 KiB of recent PTY output before streaming live stdio |
+| `pause` | Pause a detached session by freezing its cgroup (`cgroup.freeze = 1`). Refused if the session is currently attached; idempotent if already paused |
+| `unpause` | Unpause a frozen session by thawing its cgroup (`cgroup.freeze = 0`). Idempotent if already thawed |
+| `kill` | Terminate the session command, release the pool slot, and delete the session record |
+
+*Note*: Sessions are live processes (or frozen address spaces) in memory. They die with
+their supervising daemon or host reboot; checkpoint/restore to disk is not implemented.
 
 ## `phantom warm`
 

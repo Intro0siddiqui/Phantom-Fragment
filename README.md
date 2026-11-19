@@ -60,13 +60,14 @@ Phantom Fragment utilizes a tiered isolation model, selecting the optimal execut
 
 ## 🚧 Beta / Partial Features
 
-- **Warm Fragments (Beta)**: One pre-sandboxed mother fragment per pool, forked and exec'd per request, with the caller's stdio passed over the socket and Ctrl+C relayed to the command. Interactive runs use a client-owned pty; one command per fragment at a time; may fall back to cold start.
+- **Warm Fragments (Beta)**: Pre-sandboxed mother fragment per pool, forked and exec'd per request, with caller stdio passed over the socket and Ctrl+C relayed to the command. Multi-session concurrency supported per daemon (up to `--max-sessions`, default 16); may fall back to cold start.
+- **Fragment Sessions (Beta / Partial)**: Named sandboxed fragment sessions (`phantom session create|list|attach|pause|unpause|kill`). Rung 1 (live execution + `attach` with 64 KiB pty replay) and Rung 1.5 (`pause` and `unpause` via cgroups v2 `cgroup.freeze`) are implemented. Sessions do not survive host reboot or daemon death; checkpoint/restore to disk is not implemented.
 - **Pre-fork Spawn Pool (Beta)**: `phantom run --zygote` uses a pre-forked pool, but it cannot apply seccomp or Landlock and silently falls back to normal execution when a security policy is requested. This is a spawn accelerator with a historical name; it has nothing to do with saving or resuming a fragment.
 - **BPF-LSM (Partial)**: Optional and requires kernel 5.7+ plus `CAP_SYS_ADMIN` (root); it degrades to no BPF-LSM enforcement otherwise. The unified privilege prompt can re-run the CLI under `sudo`, preserving `HOME` so the elevated run still sees the user's images, pools and config; the password is read by `sudo`, never by phantom.
 
 ## ❌ Not Implemented
 
-- **Fragment save / resume (sessions)**: keeping a sandboxed fragment between commands — attach, detach, come back to the same processes. Three rungs are planned: live + `attach`, `freeze` (0% CPU while idle), and checkpoint/restore (survives a reboot). None exists; there is no checkpoint, restore, freeze or attach in the tree. It is a persistence feature, not a faster start: at ~3 ms, cold has no start latency left to save.
+- **Checkpoint / restore to disk**: Dumping process state (via CRIU or equivalent) to survive a daemon restart or host reboot is not implemented.
 
 ## ⚡ Quick Start
 

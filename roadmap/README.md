@@ -76,12 +76,12 @@ Planned: ~5 MB resident target for an idle pool, `madvise(MADV_DONTNEED)` in the
 loop. `trim_idle_memory` exists in the pre-fork pool (`zygote.zig`); nothing measures the target.
 
 ### Fragment save / resume (sessions)
-Design only; see
+Rungs 1 + 1.5 implemented; checkpoint open. See
 [`warm-exec-v2`](../docs/architecture/components/warm-exec-v2.md#not-a-warm-method-fragment-save--resume).
-Three rungs: live + `attach` (blocked on D5, one command per fragment at a time),
-`freeze` (`cgroup.freeze`/`SIGSTOP`), and checkpoint/restore (CRIU, the only rung that
-survives a reboot). It is a persistence feature, not a faster start. Not started: no
-attach, no freeze, no checkpoint.
+Three rungs: live + `attach` (implemented with per-session mother concurrency),
+`pause` (`phantom session pause <name>` and `--freeze-after <secs>` via read-back verified `cgroup.freeze`),
+and checkpoint/restore (CRIU, the only rung that survives a reboot, currently open).
+It is a persistence feature, not a faster start.
 
 ## Execution tiers today
 

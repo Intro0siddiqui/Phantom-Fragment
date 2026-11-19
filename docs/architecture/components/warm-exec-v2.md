@@ -47,20 +47,40 @@ cold start**: the same path, less work. Today only image and rootfs reuse exists
 
 Keeping a fragment alive between commands is a **persistence** feature, not a start
 tier. It does not make a fresh command start faster — at ~3.1 ms cold there is no start
-latency left to sell — it makes work survive. Nothing implements it today.
+latency left to sell — it makes work survive.
 
 Three rungs, increasing cost and capability:
 
 1. **Live + attach** — the fragment keeps running after the client disconnects; `attach`
    connects again, proxies the pty, and detaches without killing it. No snapshot: it dies
-   with the host. Blocked on D5 (one command per fragment at a time), which is also what
-   the serial accept loop causes.
-2. **Freeze** — `cgroup.freeze` or `SIGSTOP` on an idle session: 0% CPU, reclaimable RSS,
-   instant resume. Still no host survival, and no trusted blob to validate.
+   with the host. Supported with per-session mother parallelism up to `--max-sessions`.
+2. **Pause / Freeze** — `cgroup.freeze` via `phantom session pause <name>` (rung-1.5 verb)
+   or `--freeze-after <secs>`: 0% CPU, stopped address space, instant unpause (~256 µs).
+   Still no host survival, and no trusted blob to validate.
 3. **Checkpoint** — CRIU or equivalent writes process state to disk: survives a reboot,
    is copyable, and is the only rung where "save" means what people assume. Tens of ms to
    restore, needs privileges, and the dump carries the fragment's seccomp and Landlock
-   state, so the blob is trusted input.
+   state, so the blob is trusted input. Currently absent.
+
+### Pause
+
+Session pause (`phantom session pause <name>`) suspends the processes in the session's
+dedicated mother cgroup without destroying the address space. After writing `1` to
+`cgroup.freeze`, the daemon reads back `cgroup.freeze` to confirm that the cgroup v2
+freezer accepted the freeze before marking the session state as `Frozen`. An unpause
+(`phantom session unpause <name>`) writes `0` and verifies `0` before marking `Detached`.
+
+```text
+State machine:
+  create ──► Running ──detach──► Detached ──idle/pause──► Frozen
+               ▲                    ▲                        │
+               └──── attach ────────┴────── unpause ─────────┘
+  any ── command exits ──► Dead (reaped)
+  attached ── pause refused ("cannot pause attached session: detach first")
+```
+
+Attempting to pause an attached session is rejected ("cannot pause attached session: detach first").
+Pausing an already-frozen session or unpausing a detached session is an idempotent no-op.
 
 `--zygote` is not this feature and never was. `src/core/zygote-rs` is a pre-fork spawn
 accelerator that keeps idle processes and forks a grandchild per request
@@ -94,14 +114,15 @@ and it is skipped whenever a security policy is requested. The name is historica
 |---|---|---|
 | **Mother fragment** | Implemented, beta | One pre-sandboxed mother per pool, forked once at pool fill; chroot, user/mount/PID/IPC/UTS namespaces, procfs, Landlock, caps, seccomp and (when delegated) a cgroup applied once. Each request is a `fork` + `exec` with the caller's stdin/stdout/stderr passed over the socket (SCM_RIGHTS); when stdin is a terminal the client allocates a pty instead and proxies it. Ctrl+C/SIGTERM are relayed to the command, and a slot whose client dies is reclaimed. Profile is bound at creation and a mismatch is a hard error. A slot whose daemon died (crash, reboot) is rebuilt on the next run with the pool's profile instead of degrading the pool to cold forever. |
 | **Semi mother** | Not implemented | The pool always builds a complete mother for one image. There is no image-less mother with the image applied per request. |
-| **Fragment save / resume (sessions)** | Implemented (rung 1 + freeze) | Named sandboxed fragment sessions keep running after client disconnect. The daemon owns the PTY master, relays stdio to the attached client, and buffers recent output in a 64 KiB ring buffer scrollback. Concurrent connection handling allows attach/list/health without blocking on active commands. Sessions support `cgroup.freeze` when cgroups v2 are delegated, with optional `--freeze-after <secs>`. Checkpoint (CRIU / process state dump to disk) is absent. |
+| **Fragment save / resume (sessions)** | rung 1 + pause, checkpoint absent | Named sandboxed fragment sessions keep running after client disconnect and can be reattached or paused on demand. Each session runs in its own mother process with a dedicated cgroup (`phantom_warm_mother_<daemon_id>_<session>`), pty master, and waiter thread. The daemon buffers output in a 64 KiB ring buffer scrollback. Explicit pause/unpause and idle freezing use cgroup v2 `cgroup.freeze` when delegated. Checkpoint / process state dump to disk is absent. |
 | **Artifact / cache warm** | Partial | Pulled layers, the extracted rootfs and the build cache are reused by later cold runs. There is no compiled-artifact or executed-work cache, and nothing measures the latency drop. |
 
 ### Known limitations
 
 | Limitation | Impact |
 |---|---|
-| One command per fragment at a time (D5) | A long-running command blocks health checks on that fragment; scale the pool instead of queueing |
+| Mother concurrency bounded by `--max-sessions` | A single warm daemon can run multiple concurrent sessions up to `--max-sessions` (default 16); requests exceeding the limit are rejected |
+| Pause needs delegated cgroup v2 | `phantom session pause` and `--freeze-after` require write access to `/sys/fs/cgroup/cgroup.freeze`; without delegated cgroups v2, pause requests are refused |
 | Pty output is merged | With a terminal, stdout and stderr are one stream, as in `docker run -t` |
 | No semi mother | Every pool pays full image setup, even for images used only briefly |
 | No checkpoint persistence | Sessions die with their host daemon; nothing survives a host reboot or daemon termination (checkpoint/restore is absent) |
@@ -1031,7 +1052,7 @@ Phase 4 (depends on all)                              │
 
 - [ ] NUMA-aware pool placement
 - [x] Fragment resume: live + `attach` (rung 1)
-- [x] Idle freeze via `cgroup.freeze` (rung 1.5)
+- [x] Session pause / unpause via cgroup v2 freezer (rung 1.5)
 - [ ] Checkpoint / process dump persistence (rung 2)
 - [ ] Priority-based pool allocation
 - [ ] Predictive pre-warming based on usage patterns

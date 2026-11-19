@@ -395,24 +395,25 @@ decisions D1-D16, and the resume design).
 
 ### Not a tier: fragment save / resume (sessions)
 
-- **Command**: none. Nothing implements this.
+- **Command**: `phantom session create|list|attach|pause|unpause|kill`
 - **Idea**: a named fragment that outlives the command. Open a sandbox, `attach`, work,
   detach, come back to the same processes — not a fresh sandbox.
 - **Three rungs, increasing cost and capability**:
   1. **Live + attach** — the fragment stays running; the client connects, proxies the pty
-     and can disconnect without killing it. No snapshot; dies with the host. Blocked on D5
-     (one command per fragment at a time).
-  2. **Freeze** — `cgroup.freeze` or `SIGSTOP` on idle sessions: 0% CPU, reclaimable RSS,
-     instant resume. Still no host survival.
+     and can disconnect without killing it. No snapshot; dies with the host daemon. Supported
+     with per-session mother parallelism up to `--max-sessions` (default 16).
+  2. **Pause / Freeze** — `phantom session pause <name>` and `unpause <name>` via cgroups v2
+     `cgroup.freeze` (read-back verified): 0% CPU, stopped address space, ~256 µs unpause latency.
+     Requires delegated cgroups v2 permissions. Idle sessions can freeze automatically via `--freeze-after <secs>`.
   3. **Checkpoint** — CRIU or equivalent writes process state to disk: survives reboot,
      copyable, the only rung where "save" means what people think it means. Tens of ms to
      restore, needs privileges, and the dump carries the fragment's seccomp and Landlock
-     state, so the blob is trusted input.
+     state, so the blob is trusted input. Currently absent.
 - **Why it is worth doing**: persistence, not latency — a shell with history, a REPL with
-  state, a debugger mid-breakpoint, a long build. Then density: idle sessions on disk rather
-  than live tasks.
-- **Status**: ❌ **Design only.** No checkpoint, restore, freeze or attach exists;
-  `rg 'criu|checkpoint|SIGSTOP|cgroup.freeze' src/` returns nothing. `--zygote` is unrelated.
+  state, a debugger mid-breakpoint, a long build. Then density: stopped address spaces rather
+  than active CPU consumers.
+- **Status**: 🚧 **Beta/Partial (Rung 1 + 1.5 implemented)**. Live execution, detach/attach,
+  PTY scrollback (64 KiB), and pause/unpause via cgroup v2 freezer are implemented. Checkpoint (CRIU / process state dump to disk) is absent. `--zygote` is unrelated.
 
 ### Current Implementation Status
 
@@ -420,7 +421,7 @@ decisions D1-D16, and the resume design).
 |------|---------|--------|-------------|
 | **Cold** | `phantom run alpine` | ✅ Working | ~3.1 ms measured |
 | **Warm** | `phantom run --warm alpine` | 🚧 Beta/Experimental | ~3.1 ms measured; 11.8 ms (pool 1) / 10.9 ms (pool 4) in a 16-command burst vs 12.6 ms cold; falls back to cold if no slot is free |
-| **Resume / sessions** | — | ❌ Design only | not implemented |
+| **Resume / sessions** | `phantom session <cmd>` | 🚧 Beta/Partial | Rung 1 (attach/detach) + Rung 1.5 (pause/unpause: ~327 µs pause, ~256 µs unpause; 16 sessions in ~88 ms) |
 | **`--zygote` spawn accelerator** | `phantom run --zygote alpine` | 🚧 Beta/Experimental | Sub-ms spawn in benchmarks; no security stack; falls back to cold |
 
 **Note**: `--zygote` is a pre-fork spawn accelerator wired into `phantom run --zygote`. It
@@ -430,8 +431,7 @@ nothing implements resume today. The warm fragment daemon (Tier 2) is in beta/ex
 status: Phase 1 correctness (chroot, security stack, setsid, health probe, Landlock TSYNC)
 and Phase 3.4/3.5 (pre-sandboxed mother fragment, profile binding) have landed; stdio
 handoff (D2), a client-owned pty (D15), the cold namespace set plus procfs (D16), signal
-relay and slot-lease reclaim are implemented. Remaining: one command per fragment at a time
-(D5), which is also the blocker for attach, and semi-mother.
+relay and slot-lease reclaim are implemented. Per-session mother parallelism has eliminated the single command bottleneck (D5), allowing up to `--max-sessions` concurrent sessions per daemon. Semi-mother remains open.
 
 See `docs/architecture/components/warm-exec-v2.md` for full implementation details.
 
@@ -520,12 +520,12 @@ See `docs/architecture/components/warm-exec-v2.md` for full implementation detai
 | **memory-rs** | ✅ Complete | Rust FFI wrapper |
 | **memory-zig** | ✅ Complete | Zig implementation, buffer pool, NUMA |
 
-### CLI Commands (27 total)
+### CLI Commands (28 total)
 
 | Status | Count | Commands |
 |--------|-------|----------|
 | **Complete** | 25 | run, create, delete, list, logs, health, metrics, clean, search, images, network, profile, inspect, update, restart, monitor, benchmark, volume, debug, stop, status, explain, build, migrate, registry |
-| **Partial** | 2 | warm (Phase 1 + 3.4/3.5 mother landed; stdio/pty/namespaces/signals/lease reclaim done; one command per fragment), security scan (placeholder) |
+| **Partial** | 3 | warm (Phase 1 + 3.4/3.5 mother landed; stdio/pty/namespaces/signals/lease reclaim done), session (create, list, attach, pause, unpause, kill; checkpoint absent), security scan (placeholder) |
 | **Minimal** | 0 | — |
 
 ### Tools
@@ -542,7 +542,7 @@ See `docs/architecture/components/warm-exec-v2.md` for full implementation detai
 |------|---------|--------|-------------|
 | **Cold** | `phantom run alpine` | ✅ Working | ~3.1 ms measured |
 | **Warm** | `phantom run --warm` | ⚠️ Beta | ~3.1 ms measured; 11.8 ms (pool 1) / 10.9 ms (pool 4) in a 16-command burst vs 12.6 ms cold |
-| **Resume / sessions** | — | ❌ Design only | not implemented; see "Not a tier: fragment save / resume" |
+| **Resume / sessions** | `phantom session` | 🚧 Beta/Partial | Rungs 1 + 1.5 implemented (attach + pause/unpause); checkpoint absent |
 | **`--zygote` spawn accelerator** | `phantom run --zygote` | ⚠️ Beta | Sub-ms spawn (benchmarks); no security stack; falls back to cold |
 
 ### Known Issues
@@ -560,7 +560,7 @@ See `docs/architecture/components/warm-exec-v2.md` for full implementation detai
 | Cold start (Hardened) | <60ms | ~3.1 ms+ | Maximum security |
 | Warm start | <1ms | ~3.1 ms | Same as cold; not a throughput win |
 | `--zygote` spawn | <1ms | <1ms | Spawn only; no sandbox applied, skipped when a policy is set |
-| Fragment resume | — | not implemented | Design only; see the resume section above |
+| Fragment resume (sessions) | — | 🚧 Beta/Partial | Rungs 1 + 1.5 (attach + pause) working; checkpoint absent |
 
 
 ---

@@ -11,17 +11,29 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 ## [Unreleased]
 
 ### Added
-- **Named sandboxed sessions** (`phantom session create|list|attach|kill`):
+- **Named sandboxed sessions** (`phantom session create|list|attach|pause|unpause|kill`):
   Persistent named fragment sessions that keep running after client disconnect.
+  - Explicit session pause and unpause verbs (`phantom session pause <name>` / `unpause <name>`)
+    using cgroups v2 `cgroup.freeze` with read-back verification (327 µs pause, 256 µs unpause latency).
   - Concurrent connection handling in warm daemon (`Arc<DaemonState>`), allowing
-    attach, list, and health requests without blocking on long-running commands.
+    attach, list, pause, unpause, and health requests without blocking on running commands.
   - Protocol v2 with `Attach`, `Detach`, `SessionList`, `SessionListResponse`, `Resize`,
-    and `Freeze` message types.
+    `Freeze`, and `Unfreeze` message types.
   - Daemon-owned PTY allocation with 64 KiB bounded ring buffer scrollback replay upon reattach.
   - Out-of-band PTY byte relay stream passed via SCM_RIGHTS.
   - Atomic per-session file registry in `<base>/sessions/<name>.json` with advisory file locking.
   - Idle freeze support via cgroups v2 `cgroup.freeze` (`--freeze-after <secs>`) when cgroup
     delegation is available. Checkpoint / disk persistence is absent.
+
+### Fixed
+- **Host PID translation**: mother translates namespace PID to host PID via `pidfd` / `/proc/self/fdinfo/<fd>`
+  so `phantom session kill` and process liveliness checks target the real host command PID.
+- **Session image recording**: `DaemonConfig.image` preserves the actual container image (e.g. `alpine`)
+  rather than the security profile name (`sandbox`), ensuring proper pool path resolution on exit.
+- **Session-aware pool lease**: session slots record the daemon PID as the lease holder in `FragmentPoolMeta.sessions`,
+  preventing normal `phantom run --warm` from stealing or prematurely reclaiming active session slots.
+- **Kill via daemon**: `phantom session kill` signals the supervising daemon over socket before direct host
+  signaling, cleanly closing pty descriptors and cgroups.
 - **Native cold engine** (`engine/native.rs`): user/mount/PID/IPC/UTS namespaces, network
   namespace when disabled, private root, `/proc`, `/tmp`, `/dev`, then Landlock,
   capability drop and seccomp in the command child immediately before `execve`. Default
@@ -38,9 +50,17 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
   pool's profile is a hard error instead of a silent fallback to cold.
 
 ### Changed
+- **Mother concurrency (B1)**: warm daemon spawns dedicated mother processes per session
+  with per-session socket pairs, waiter threads, and cgroup naming (`phantom_warm_mother_<daemon_id>_<session>`),
+  eliminating the single-command bottleneck (D5). Bounded by `--max-sessions` (default 16).
+  Measured performance:
+  - 16-command burst on 1 slot: 38.86 ms total (2.43 ms per command).
+  - 16 sessions created on 1 daemon: 88.83 ms total (5.55 ms per session).
+  - Pause latency: 327 µs; Unpause latency: 256 µs.
+  - Attach while 15 other sessions run: 1.03 ms.
 - **Execution taxonomy**: two start tiers, cold and warm (mother fragment), plus one
   persistence feature (sessions) that is not a tier. Sessions implement live execution +
-  `attach` (rung 1) and idle `freeze` (rung 1.5); checkpoint/restore (rung 2) remains absent.
+  `attach` (rung 1) and idle/manual `pause` (rung 1.5); checkpoint/restore (rung 2) remains absent.
   `--zygote` is described as what it is, a pre-fork spawn accelerator with a historical
   name: not frozen-state activation, not resume, and not a sandbox (no user/PID/net
   namespace, no seccomp, no Landlock, no capability drop; skipped when a policy is set).

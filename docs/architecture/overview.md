@@ -69,6 +69,9 @@ phantom run <image> <cmd>
 ├── --root            -> bwrap as uid 0 (needs sudo)
 └── default           -> native engine (full stack)
                          bwrap fallback (namespaces only, never for a confined profile)
+
+phantom session <subcommand>
+└── create|attach|pause|unpause|kill -> warm daemon -> dedicated session mother (pty + cgroup)
 ```
 
 `--engine auto|native|bwrap` selects the backend explicitly. `auto` falls back to bwrap
@@ -80,7 +83,7 @@ capability or exec failure is fatal and never falls back.
 | Document | Covers |
 |---|---|
 | [native-executor](components/native-executor.md) | the default cold engine: process layout, mounts, verified behaviour, gaps |
-| [warm-exec-v2](components/warm-exec-v2.md) | what warm is, the two methods, the save/resume design, protocol plan, known limitations |
+| [warm-exec-v2](components/warm-exec-v2.md) | what warm is, the two methods, the session save/resume design (attach + pause), protocol, known limitations |
 | [adaptive-execution](components/adaptive-execution.md) | `execution-rs`: mode selection and the host fork-exec path |
 | [memory-discipline](components/memory-discipline.md) | the Zig buffer pool, KSM and NUMA |
 | [policy-dsl](components/policy-dsl.md) | YAML policy -> seccomp/Landlock rules |
