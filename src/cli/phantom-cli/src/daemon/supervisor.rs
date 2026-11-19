@@ -119,6 +119,7 @@ impl Default for SupervisorConfig {
                 metrics_port: 9090,
                 security_profile: "sandbox".to_string(),
                 mother_name: "sandbox".to_string(),
+                image: "test-image".to_string(),
             },
             auto_restart: true,
             max_restart_attempts: MAX_RESTART_ATTEMPTS,

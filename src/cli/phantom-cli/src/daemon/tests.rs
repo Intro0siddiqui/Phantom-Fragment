@@ -63,6 +63,7 @@ mod tests {
             metrics_port: 9090,
             security_profile: "sandbox".to_string(),
             mother_name: "sandbox".to_string(),
+            image: "alpine".to_string(),
         }
     }
 
@@ -79,6 +80,7 @@ mod tests {
             metrics_port: 9090,
             security_profile: profile.to_string(),
             mother_name: profile.to_string(),
+            image: "alpine".to_string(),
         }
     }
 
@@ -507,6 +509,7 @@ mod tests {
             metrics_port: 9090,
             security_profile: "sandbox".to_string(),
             mother_name: "sandbox".to_string(),
+            image: "alpine".to_string(),
         };
 
         let daemon = WarmDaemon::new(config).expect("Failed to create daemon");
@@ -2250,5 +2253,65 @@ mod tests {
         shutdown_daemon(&socket_path, handle);
         let _ = SessionStore::delete_session(&session_name);
         let _ = cgroup.destroy();
+    }
+
+    #[test]
+    fn session_kill_terminates_command_and_records_image() {
+        let (temp_dir, socket_path) = setup_test_env("session_kill_terminates_command");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_sleep = rootfs.join("bin/sleep_loop");
+        fs::write(&bin_sleep, "#!/bin/sh\nread dummy\n").expect("Failed to write sleep_loop");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let daemon = WarmDaemon::new(create_test_config(socket_path.clone(), rootfs))
+            .expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+
+        let session_name = format!("test_kill_{}", std::process::id());
+        let _ = SessionStore::delete_session(&session_name);
+
+        let request = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["/bin/sleep_loop".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            hardware_profile: None,
+            session: Some(session_name.clone()),
+            freeze_after: None,
+            detach: true,
+        };
+
+        let resp = exec_in_daemon(&socket_path, &request).expect("exec_in_daemon failed");
+        assert_eq!(resp.exit_code, 0);
+        let cmd_pid = resp.pid;
+        assert!(cmd_pid > 0);
+
+        let meta = SessionStore::load_meta(&session_name)
+            .expect("load_meta failed")
+            .expect("session metadata missing");
+        assert_eq!(meta.state, SessionState::Detached);
+        assert_eq!(meta.command_pid, cmd_pid);
+        assert_eq!(meta.image, "alpine");
+        assert!(health_rs::is_process_alive(cmd_pid));
+
+        // Kill session via commands::session::kill
+        crate::commands::session::kill(&session_name).expect("session kill failed");
+
+        for _ in 0..50 {
+            if !health_rs::is_process_alive(cmd_pid) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!health_rs::is_process_alive(cmd_pid));
+
+        shutdown_daemon(&socket_path, handle);
+        let _ = SessionStore::delete_session(&session_name);
     }
 }

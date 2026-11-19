@@ -345,6 +345,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                 metrics_port: 9090,
                 security_profile: "sandbox".to_string(),
                 mother_name: "sandbox".to_string(),
+                image: image.clone(),
             };
 
             let supervisor_config = SupervisorConfig {
@@ -625,6 +626,11 @@ pub(crate) fn start_daemon_in_rootfs(
         memory_mb: 512,
     });
 
+    let image_name = pool_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("default");
+
     let config = DaemonConfig {
         socket_path: socket_path.clone(),
         rootfs_path: rootfs_path.to_path_buf(),
@@ -632,6 +638,7 @@ pub(crate) fn start_daemon_in_rootfs(
         metrics_port: 9090,
         security_profile: profile.to_string(),
         mother_name: profile.to_string(),
+        image: image_name.to_string(),
     };
 
     // Start the daemon in background

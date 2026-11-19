@@ -747,6 +747,7 @@ pub struct DaemonConfig {
     /// Stored now so the pool metadata and future `--mother` selection have a
     /// stable identity; today it defaults to the security profile name.
     pub mother_name: String,
+    pub image: String,
 }
 
 /// Running child process tracking
@@ -1176,12 +1177,21 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                 // them or the client's terminal stays open for the pool's life.
                 close_fds(&fds);
                 if request.session.is_some() {
+                    let pidfd =
+                        unsafe { libc::syscall(libc::SYS_pidfd_open, child.as_raw(), 0) as RawFd };
                     let started = ExecResponse {
                         exit_code: 0,
                         pid: child.as_raw() as u32,
                         error: None,
                     };
-                    if write_exec_response(&mut stream, &started).is_err() {
+                    let started_payload = encode_exec_response(&started);
+                    let started_msg = Message::new(MessageType::ExecResponse, started_payload);
+                    let fds_to_send = if pidfd >= 0 { vec![pidfd] } else { vec![] };
+                    let write_res = write_message_with_fds(&stream, &started_msg, &fds_to_send);
+                    if pidfd >= 0 {
+                        unsafe { libc::close(pidfd) };
+                    }
+                    if write_res.is_err() {
                         unsafe { libc::_exit(127) };
                     }
                 }
@@ -2146,6 +2156,10 @@ fn handle_client(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()
             close_fds(&fds);
             handle_session_list(state, stream)
         }
+        MessageType::Signal => {
+            close_fds(&fds);
+            handle_signal(state, stream, &msg.payload)
+        }
         MessageType::Freeze => {
             close_fds(&fds);
             handle_freeze(state, stream, &msg.payload)
@@ -2209,6 +2223,19 @@ fn handle_exec(
         close_fds(fds);
         send_response(stream, MessageType::ExecResponse, &response)
     }
+}
+
+fn extract_host_pid_from_pidfd(pidfd: RawFd) -> Option<u32> {
+    let path = format!("/proc/self/fdinfo/{}", pidfd);
+    let content = std::fs::read_to_string(path).ok()?;
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("Pid:\t") {
+            return rest.trim().parse::<u32>().ok();
+        } else if let Some(rest) = line.strip_prefix("Pid:") {
+            return rest.trim().parse::<u32>().ok();
+        }
+    }
+    None
 }
 
 fn handle_session_exec(
@@ -2275,10 +2302,17 @@ fn handle_session_exec(
 
     close_fds(&[slave_fd]);
 
-    let started_msg =
-        read_message(mother_stream).context("Failed to read start confirmation from mother")?;
+    let mut started_fds = Vec::new();
+    let started_msg = read_message_with_fds(mother_stream, &mut started_fds)
+        .context("Failed to read start confirmation from mother")?;
     let started_resp = parse_exec_response(&started_msg.payload)?;
-    let command_pid = started_resp.pid;
+    let command_pid = if let Some(&pfd) = started_fds.first() {
+        let host_pid = extract_host_pid_from_pidfd(pfd);
+        close_fds(&started_fds);
+        host_pid.unwrap_or(started_resp.pid)
+    } else {
+        started_resp.pid
+    };
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -2287,7 +2321,7 @@ fn handle_session_exec(
 
     let meta = SessionMeta {
         name: session_name.to_string(),
-        image: state.config.mother_name.clone(),
+        image: state.config.image.clone(),
         profile: Some(state.config.security_profile.clone()),
         daemon_pid: std::process::id(),
         command_pid,
@@ -2328,7 +2362,7 @@ fn handle_session_exec(
             None
         },
         exit_code: None,
-        image: state.config.mother_name.clone(),
+        image: state.config.image.clone(),
         profile: Some(state.config.security_profile.clone()),
         is_frozen: false,
         client_relay: client_relay_daemon,
@@ -2522,7 +2556,7 @@ fn mother_waiter_loop(state: Arc<DaemonState>, mut mother_stream: UnixStream) {
 
         let pool_path = crate::config::PhantomPaths::new()
             .fragment_pools()
-            .join(&state.config.mother_name);
+            .join(&state.config.image);
         if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
             let _ = pool.release_pid(std::process::id());
         }
@@ -2782,6 +2816,32 @@ fn handle_session_list(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Res
     let payload = serde_json::to_vec(&names).unwrap_or_default();
     let msg = Message::new(MessageType::SessionListResponse, payload);
     write_message(stream, &msg)
+}
+
+fn handle_signal(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u8]) -> Result<()> {
+    if payload.is_empty() {
+        return send_error(stream, "empty signal payload");
+    }
+    let signo = payload[0] as i32;
+    let session_guard = state.active_session.lock().unwrap();
+    if let Some(ref session) = *session_guard {
+        if session.command_pid > 0 {
+            unsafe {
+                libc::kill(session.command_pid as i32, signo);
+            }
+        }
+        send_response(
+            stream,
+            MessageType::ExecResponse,
+            &ExecResponse {
+                exit_code: 0,
+                pid: session.command_pid,
+                error: None,
+            },
+        )
+    } else {
+        send_error(stream, "no active session to signal")
+    }
 }
 
 fn handle_freeze(state: &Arc<DaemonState>, stream: &mut UnixStream, _payload: &[u8]) -> Result<()> {
@@ -3170,6 +3230,8 @@ pub fn start_daemon_background(config: DaemonConfig) -> Result<u32> {
     cmd.arg(&rootfs_path);
     cmd.arg("--profile");
     cmd.arg(&config.security_profile);
+    cmd.arg("--image");
+    cmd.arg(&config.image);
 
     if let Some(ref profile) = config.hardware_profile {
         cmd.arg("--cpu-count");
@@ -3691,9 +3753,23 @@ fn daemon_main(args: &[String]) -> anyhow::Result<()> {
         /// Security profile the mother is sandboxed with (bound at startup).
         #[arg(long, default_value = "sandbox")]
         profile: String,
+
+        /// Image reference the daemon is serving.
+        #[arg(long, default_value = "")]
+        image: String,
     }
 
     let args = DaemonArgs::parse_from(args);
+
+    let derived_image = if !args.image.is_empty() {
+        args.image
+    } else {
+        PathBuf::from(&args.rootfs)
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or(&args.profile)
+            .to_string()
+    };
 
     let config = DaemonConfig {
         socket_path: PathBuf::from(args.socket),
@@ -3707,6 +3783,7 @@ fn daemon_main(args: &[String]) -> anyhow::Result<()> {
         metrics_port: 9090,
         mother_name: args.profile.clone(),
         security_profile: args.profile,
+        image: derived_image,
     };
 
     let mut daemon = WarmDaemon::new(config)?;

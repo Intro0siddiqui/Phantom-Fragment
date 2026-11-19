@@ -72,6 +72,9 @@ pub struct FragmentPoolMeta {
     /// reclaim the slot instead of shrinking the pool permanently.
     #[serde(default)]
     pub busy_leases: HashMap<u32, u32>,
+    /// Daemons currently hosting active sessions: daemon pid -> session name
+    #[serde(default)]
+    pub sessions: HashMap<u32, String>,
 }
 
 pub struct FragmentPool {
@@ -111,6 +114,7 @@ impl FragmentPool {
             zygote_enabled: false,
             profile: Some(profile),
             busy_leases: HashMap::new(),
+            sessions: HashMap::new(),
         };
         let pool = Self { pool_path, meta };
         pool.save()?;
@@ -157,6 +161,7 @@ impl FragmentPool {
         self.reload_locked();
 
         self.meta.busy_leases.remove(&pid);
+        self.meta.sessions.remove(&pid);
         if let Some(pos) = self.meta.busy_pids.iter().position(|&p| p == pid) {
             self.meta.busy_pids.remove(pos);
             self.meta.available_pids.push(pid);
@@ -174,6 +179,7 @@ impl FragmentPool {
         self.reload_locked();
 
         self.meta.busy_leases.remove(&pid);
+        self.meta.sessions.remove(&pid);
         if let Some(pos) = self.meta.busy_pids.iter().position(|&p| p == pid) {
             self.meta.busy_pids.remove(pos);
         }
@@ -230,18 +236,35 @@ impl FragmentPool {
         let _lock = PoolLock::acquire(&lock_path).ok()?;
 
         self.reload_locked();
-        self.acquire_pid_inner()
+        self.acquire_pid_inner(None)
+    }
+
+    /// Acquire a pool slot exclusively for a named session.
+    /// The lease holder is recorded as the daemon PID itself, and the slot is
+    /// recorded in `self.meta.sessions` so normal `run --warm` never reclaims or acquires it.
+    pub fn acquire_session_pid(&mut self, session_name: &str) -> Option<u32> {
+        let lock_path = self.pool_path.join(".meta.lock");
+        let _lock = PoolLock::acquire(&lock_path).ok()?;
+
+        self.reload_locked();
+        self.acquire_pid_inner(Some(session_name))
     }
 
     /// Inner slot acquisition while .meta.lock is guaranteed held
-    fn acquire_pid_inner(&mut self) -> Option<u32> {
+    fn acquire_pid_inner(&mut self, for_session: Option<&str>) -> Option<u32> {
         // Reclaim slots whose client died mid-request. Without this a SIGKILLed
         // `phantom run --warm` would shrink the pool by one slot forever.
+        // Slots belonging to active sessions are never reclaimed by client death.
         let stale: Vec<u32> = self
             .meta
             .busy_leases
             .iter()
-            .filter(|(_, client)| !is_process_alive(**client))
+            .filter(|(daemon, client)| {
+                if self.meta.sessions.contains_key(daemon) {
+                    return false;
+                }
+                !is_process_alive(**client)
+            })
             .map(|(daemon, _)| *daemon)
             .collect();
         for daemon_pid in stale {
@@ -258,11 +281,13 @@ impl FragmentPool {
 
         // Try to acquire a live PID whose own socket is healthy
         while let Some(pid) = self.meta.available_pids.pop() {
+            // Never hand out a slot currently hosting a session
+            if self.meta.sessions.contains_key(&pid) {
+                continue;
+            }
+
             let mut is_healthy = is_process_alive(pid);
 
-            // Health-check *this* daemon's socket. The previous code always
-            // pinged the single `socket.path`, i.e. it validated whichever
-            // daemon owned that path rather than the PID being handed out.
             if is_healthy {
                 match self.socket_path_for_pid(pid) {
                     Some(socket) => {
@@ -281,7 +306,13 @@ impl FragmentPool {
 
             if is_healthy {
                 self.meta.busy_pids.push(pid);
-                self.meta.busy_leases.insert(pid, std::process::id());
+                if let Some(session_name) = for_session {
+                    // For sessions: lease holder is the daemon PID itself
+                    self.meta.busy_leases.insert(pid, pid);
+                    self.meta.sessions.insert(pid, session_name.to_string());
+                } else {
+                    self.meta.busy_leases.insert(pid, std::process::id());
+                }
                 self.update_last_used();
                 let _ = self.save_locked();
                 return Some(pid);
@@ -486,6 +517,7 @@ mod tests {
             zygote_enabled: false,
             profile: Some("sandbox".to_string()),
             busy_leases: HashMap::new(),
+            sessions: HashMap::new(),
         }
     }
 
@@ -765,5 +797,36 @@ mod tests {
         assert!(!final_pool.meta.available_pids.contains(&100));
         assert!(final_pool.meta.available_pids.contains(&200));
         assert!(final_pool.meta.available_pids.contains(&300));
+    }
+
+    #[test]
+    fn acquire_session_pid_protects_slot_from_normal_acquire() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir = temp_dir.path().to_path_buf();
+
+        let daemon_pid = std::process::id();
+        let socket = dir.join("daemon_0.sock");
+        let handle = spawn_fake_daemon(socket.clone());
+        fs::write(dir.join("daemon_0.pid"), daemon_pid.to_string()).unwrap();
+
+        let meta = test_meta(vec![daemon_pid]);
+        let mut pool = FragmentPool::with_meta(dir.clone(), meta);
+
+        assert_eq!(pool.acquire_session_pid("my-session"), Some(daemon_pid));
+        assert_eq!(pool.meta.busy_leases.get(&daemon_pid), Some(&daemon_pid));
+        assert_eq!(
+            pool.meta.sessions.get(&daemon_pid),
+            Some(&"my-session".to_string())
+        );
+
+        // Normal acquire must now return None because the slot is reserved for the session
+        assert_eq!(pool.acquire_pid(), None);
+
+        // Releasing the PID removes it from sessions and returns it to available_pids
+        pool.release_pid(daemon_pid).unwrap();
+        assert!(!pool.meta.sessions.contains_key(&daemon_pid));
+        assert!(pool.meta.available_pids.contains(&daemon_pid));
+
+        let _ = handle.join();
     }
 }

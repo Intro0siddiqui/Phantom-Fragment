@@ -84,12 +84,12 @@ pub fn create(
         )
     })?;
 
-    let mut acquired = pool.acquire_pid();
+    let mut acquired = pool.acquire_session_pid(name);
     if acquired.is_none() {
         if let Some(slot) = pool.missing_slots().first().copied() {
             if let Ok(pid) = crate::commands::warm::refill_slot(&pool, slot) {
                 let _ = pool.register_pid(pid);
-                acquired = pool.acquire_pid();
+                acquired = pool.acquire_session_pid(name);
             }
         }
     }
@@ -224,6 +224,16 @@ pub fn kill(name: &str) -> Result<()> {
         }
     };
 
+    // First signal the daemon if active
+    if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&meta.socket) {
+        let msg = crate::daemon::Message::new(
+            crate::daemon::MessageType::Signal,
+            vec![libc::SIGKILL as u8],
+        );
+        let _ = crate::daemon::write_message(&mut stream, &msg);
+    }
+
+    // Terminate host process directly
     if meta.command_pid > 0 {
         let pid = nix::unistd::Pid::from_raw(meta.command_pid as i32);
         let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
