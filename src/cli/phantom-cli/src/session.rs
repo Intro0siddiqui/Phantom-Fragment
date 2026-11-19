@@ -162,7 +162,43 @@ pub fn session_is_alive(meta: &SessionMeta) -> bool {
     }
 
     // 2. Supervisor socket connectivity check
-    crate::daemon::ping_daemon(&meta.socket).unwrap_or(false)
+    if !crate::daemon::ping_daemon(&meta.socket).unwrap_or(false) {
+        return false;
+    }
+
+    // 3. For sessions claiming Frozen, verify cgroup state if cgroups v2 is available
+    if meta.state == SessionState::Frozen {
+        let base_cgroup = Path::new("/sys/fs/cgroup");
+        let candidate1 = base_cgroup.join(format!("phantom_warm_mother_{}", meta.daemon_pid));
+        let candidate2 = base_cgroup.join(format!(
+            "phantom_warm_mother_{}_{}",
+            meta.daemon_pid, meta.name
+        ));
+        let cg_path = if candidate2.exists() {
+            Some(candidate2)
+        } else if candidate1.exists() {
+            Some(candidate1)
+        } else {
+            None
+        };
+
+        if let Some(cg) = cg_path {
+            let freeze_file = cg.join("cgroup.freeze");
+            let procs_file = cg.join("cgroup.procs");
+            if let Ok(freeze_val) = fs::read_to_string(freeze_file) {
+                if freeze_val.trim() != "1" {
+                    return false;
+                }
+            }
+            if let Ok(procs_val) = fs::read_to_string(procs_file) {
+                if procs_val.trim().is_empty() {
+                    return false;
+                }
+            }
+        }
+    }
+
+    true
 }
 
 /// Storage manager for session metadata records.

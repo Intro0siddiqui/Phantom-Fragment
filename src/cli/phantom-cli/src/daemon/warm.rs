@@ -119,6 +119,7 @@ pub enum MessageType {
     SessionListResponse = 0x0C,
     Resize = 0x0D,
     Freeze = 0x0E,
+    Unfreeze = 0x0F,
     Error = 0xFF,
 }
 
@@ -139,6 +140,7 @@ impl From<u8> for MessageType {
             0x0C => MessageType::SessionListResponse,
             0x0D => MessageType::Resize,
             0x0E => MessageType::Freeze,
+            0x0F => MessageType::Unfreeze,
             0xFF => MessageType::Error,
             _ => MessageType::Error,
         }
@@ -784,11 +786,11 @@ impl MotherSetup {
         let mut cgroup_manager = None;
         let mut cgroup_procs = None;
 
-        if let Some(profile) = config.hardware_profile.as_ref() {
-            let name = format!("phantom_warm_mother_{}", daemon_id);
-            let cgroup = CgroupManager::new(&name);
-            match cgroup.create() {
-                Ok(()) => {
+        let name = format!("phantom_warm_mother_{}", daemon_id);
+        let cgroup = CgroupManager::new(&name);
+        match cgroup.create() {
+            Ok(()) => {
+                if let Some(profile) = config.hardware_profile.as_ref() {
                     if profile.memory_mb > 0 {
                         if let Err(e) = cgroup.set_memory_limit(profile.memory_mb as u64) {
                             log::warn!("Failed to set mother memory limit: {:?}", e);
@@ -799,17 +801,17 @@ impl MotherSetup {
                             log::warn!("Failed to set mother CPU limit: {:?}", e);
                         }
                     }
-                    cgroup_procs = Some(
-                        CString::new(format!("/sys/fs/cgroup/{}/cgroup.procs", name))
-                            .context("cgroup path contains a NUL byte")?,
-                    );
-                    cgroup_manager = Some(cgroup);
                 }
-                Err(e) => {
-                    // Graceful degradation, matching the old per-request path:
-                    // a host without delegated cgroups must still run warm.
-                    log::warn!("Failed to create mother cgroup {}: {:?}", name, e);
-                }
+                cgroup_procs = Some(
+                    CString::new(format!("/sys/fs/cgroup/{}/cgroup.procs", name))
+                        .context("cgroup path contains a NUL byte")?,
+                );
+                cgroup_manager = Some(cgroup);
+            }
+            Err(e) => {
+                // Graceful degradation, matching the old per-request path:
+                // a host without delegated cgroups must still run warm.
+                log::warn!("Failed to create mother cgroup {}: {:?}", name, e);
             }
         }
 
@@ -1566,16 +1568,23 @@ impl DaemonState {
                         if let Some(ref cgroup) = self.mother_cgroup {
                             match cgroup.freeze() {
                                 Ok(()) => {
-                                    log::info!(
-                                        "Session '{}' idle frozen after {}s",
-                                        session.name,
-                                        secs
-                                    );
-                                    session.is_frozen = true;
-                                    let _ = SessionStore::update_state(
-                                        &session.name,
-                                        SessionState::Frozen,
-                                    );
+                                    if !cgroup.is_frozen().unwrap_or(false) {
+                                        log::warn!(
+                                            "cgroup freeze rejected for idle session '{}'",
+                                            session.name
+                                        );
+                                    } else {
+                                        log::info!(
+                                            "Session '{}' idle frozen after {}s",
+                                            session.name,
+                                            secs
+                                        );
+                                        session.is_frozen = true;
+                                        let _ = SessionStore::update_state(
+                                            &session.name,
+                                            SessionState::Frozen,
+                                        );
+                                    }
                                 }
                                 Err(e) => {
                                     log::warn!(
@@ -1709,6 +1718,16 @@ impl WarmDaemon {
             mother_cgroup,
             active_session: Arc::new(Mutex::new(None)),
         });
+
+        // Reconcile on daemon start: prune any stale sessions bound to this socket
+        let store = SessionStore::new();
+        if let Ok(sessions) = store.list() {
+            for s in sessions {
+                if s.socket == state.config.socket_path {
+                    let _ = SessionStore::delete_session(&s.name);
+                }
+            }
+        }
 
         let mut daemon = Self {
             state,
@@ -2163,6 +2182,10 @@ fn handle_client(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()
         MessageType::Freeze => {
             close_fds(&fds);
             handle_freeze(state, stream, &msg.payload)
+        }
+        MessageType::Unfreeze => {
+            close_fds(&fds);
+            handle_unfreeze(state, stream, &msg.payload)
         }
         MessageType::HealthCheck => {
             close_fds(&fds);
@@ -2848,12 +2871,31 @@ fn handle_freeze(state: &Arc<DaemonState>, stream: &mut UnixStream, _payload: &[
     let mut session_guard = state.active_session.lock().unwrap();
     if let Some(ref mut session) = *session_guard {
         if session.is_attached {
-            send_error(stream, "cannot freeze attached session")?;
+            send_error(stream, "cannot pause attached session: detach first")?;
             return Ok(());
+        }
+        if session.is_frozen {
+            // Idempotent: already paused
+            return send_response(
+                stream,
+                MessageType::ExecResponse,
+                &ExecResponse {
+                    exit_code: 0,
+                    pid: session.command_pid,
+                    error: None,
+                },
+            );
         }
         if let Some(ref cg) = state.mother_cgroup {
             match cg.freeze() {
                 Ok(()) => {
+                    if !cg.is_frozen().unwrap_or(false) {
+                        send_error(
+                            stream,
+                            "freeze controller rejected freeze: cgroup.freeze is not 1",
+                        )?;
+                        return Ok(());
+                    }
                     session.is_frozen = true;
                     let _ = SessionStore::update_state(&session.name, SessionState::Frozen);
                     send_response(
@@ -2878,6 +2920,66 @@ fn handle_freeze(state: &Arc<DaemonState>, stream: &mut UnixStream, _payload: &[
         }
     }
     send_error(stream, "no active session to freeze")
+}
+
+fn handle_unfreeze(
+    state: &Arc<DaemonState>,
+    stream: &mut UnixStream,
+    _payload: &[u8],
+) -> Result<()> {
+    let mut session_guard = state.active_session.lock().unwrap();
+    if let Some(ref mut session) = *session_guard {
+        if !session.is_frozen {
+            // Idempotent: already unpaused
+            return send_response(
+                stream,
+                MessageType::ExecResponse,
+                &ExecResponse {
+                    exit_code: 0,
+                    pid: session.command_pid,
+                    error: None,
+                },
+            );
+        }
+        if let Some(ref cg) = state.mother_cgroup {
+            match cg.unfreeze() {
+                Ok(()) => {
+                    if cg.is_frozen().unwrap_or(false) {
+                        send_error(
+                            stream,
+                            "freeze controller rejected unfreeze: cgroup.freeze is still 1",
+                        )?;
+                        return Ok(());
+                    }
+                    session.is_frozen = false;
+                    let target_state = if session.is_attached {
+                        SessionState::Running
+                    } else {
+                        SessionState::Detached
+                    };
+                    let _ = SessionStore::update_state(&session.name, target_state);
+                    send_response(
+                        stream,
+                        MessageType::ExecResponse,
+                        &ExecResponse {
+                            exit_code: 0,
+                            pid: session.command_pid,
+                            error: None,
+                        },
+                    )?;
+                    return Ok(());
+                }
+                Err(e) => {
+                    send_error(stream, &format!("failed to unfreeze cgroup: {:?}", e))?;
+                    return Ok(());
+                }
+            }
+        } else {
+            send_error(stream, "no cgroup delegated for session")?;
+            return Ok(());
+        }
+    }
+    send_error(stream, "no active session to unfreeze")
 }
 
 fn handle_health_check(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()> {
@@ -3006,6 +3108,19 @@ pub fn freeze_session(socket_path: &Path) -> Result<()> {
     let mut stream = UnixStream::connect(socket_path)
         .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
     let msg = Message::new(MessageType::Freeze, vec![]);
+    write_message(&mut stream, &msg)?;
+    let resp = read_message(&mut stream)?;
+    if resp.msg_type == MessageType::Error {
+        let err = String::from_utf8_lossy(&resp.payload).to_string();
+        anyhow::bail!("{}", err);
+    }
+    Ok(())
+}
+
+pub fn unfreeze_session(socket_path: &Path) -> Result<()> {
+    let mut stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
+    let msg = Message::new(MessageType::Unfreeze, vec![]);
     write_message(&mut stream, &msg)?;
     let resp = read_message(&mut stream)?;
     if resp.msg_type == MessageType::Error {

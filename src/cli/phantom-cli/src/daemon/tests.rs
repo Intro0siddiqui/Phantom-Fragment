@@ -2314,4 +2314,139 @@ mod tests {
         shutdown_daemon(&socket_path, handle);
         let _ = SessionStore::delete_session(&session_name);
     }
+
+    #[test]
+    fn session_pause_refused_when_attached() {
+        let (temp_dir, socket_path) = setup_test_env("pause_refused_when_attached");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_sleep = rootfs.join("bin/sleep_loop");
+        fs::write(
+            &bin_sleep,
+            "#!/bin/sh
+read dummy
+",
+        )
+        .expect("Failed to write sleep_loop");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let daemon = WarmDaemon::new(create_test_config(socket_path.clone(), rootfs))
+            .expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+
+        let session_name = format!("test_pause_attached_{}", std::process::id());
+        let _ = SessionStore::delete_session(&session_name);
+
+        let request = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["/bin/sleep_loop".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            hardware_profile: None,
+            session: Some(session_name.clone()),
+            freeze_after: None,
+            detach: false,
+        };
+
+        // Spawn client in thread that stays attached
+        let sp_clone = socket_path.clone();
+        let client_thread = thread::spawn(move || {
+            let _ = exec_in_daemon(&sp_clone, &request);
+        });
+
+        thread::sleep(Duration::from_millis(200));
+
+        // Connect a second client and attempt to freeze the session
+        let mut stream = UnixStream::connect(&socket_path).expect("Failed to connect");
+        let freeze_msg = Message::new(MessageType::Freeze, vec![]);
+        write_message(&mut stream, &freeze_msg).expect("Failed to write freeze");
+        let resp = read_message(&mut stream).expect("Failed to read response");
+
+        assert_eq!(resp.msg_type, MessageType::Error);
+        let err_text = String::from_utf8_lossy(&resp.payload);
+        assert!(
+            err_text.contains("detach first"),
+            "Expected 'detach first', got: {}",
+            err_text
+        );
+
+        // Attempting pause via CLI helper also errors
+        let cli_pause_err = crate::commands::session::pause(&session_name);
+        assert!(cli_pause_err.is_err());
+        assert!(cli_pause_err
+            .unwrap_err()
+            .to_string()
+            .contains("detach first"));
+
+        // Cleanup
+        crate::commands::session::kill(&session_name).ok();
+        let _ = client_thread.join();
+        shutdown_daemon(&socket_path, handle);
+        let _ = SessionStore::delete_session(&session_name);
+    }
+
+    #[test]
+    fn session_unpause_idempotent_when_thawed() {
+        let (temp_dir, socket_path) = setup_test_env("unpause_idempotent");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_sleep = rootfs.join("bin/sleep_loop");
+        fs::write(
+            &bin_sleep,
+            "#!/bin/sh
+read dummy
+",
+        )
+        .expect("Failed to write sleep_loop");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let daemon = WarmDaemon::new(create_test_config(socket_path.clone(), rootfs))
+            .expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+
+        let session_name = format!("test_unpause_{}", std::process::id());
+        let _ = SessionStore::delete_session(&session_name);
+
+        let request = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["/bin/sleep_loop".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            hardware_profile: None,
+            session: Some(session_name.clone()),
+            freeze_after: None,
+            detach: true,
+        };
+
+        let resp = exec_in_daemon(&socket_path, &request).expect("exec failed");
+        assert_eq!(resp.exit_code, 0);
+
+        // Already detached/thawed: unpause via message is idempotent
+        let mut stream = UnixStream::connect(&socket_path).expect("Failed to connect");
+        let unfreeze_msg = Message::new(MessageType::Unfreeze, vec![]);
+        write_message(&mut stream, &unfreeze_msg).expect("Failed to write unfreeze");
+        let resp = read_message(&mut stream).expect("Failed to read response");
+        assert_eq!(resp.msg_type, MessageType::ExecResponse);
+
+        // Also test CLI unpause is a no-op
+        let cli_res = crate::commands::session::unpause(&session_name);
+        assert!(cli_res.is_ok());
+
+        // Verify daemon health responds
+        assert!(crate::daemon::ping_daemon(&socket_path).unwrap_or(false));
+
+        crate::commands::session::kill(&session_name).ok();
+        shutdown_daemon(&socket_path, handle);
+        let _ = SessionStore::delete_session(&session_name);
+    }
 }

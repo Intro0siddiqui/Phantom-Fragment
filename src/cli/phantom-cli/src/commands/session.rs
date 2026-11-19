@@ -40,6 +40,16 @@ pub enum SessionCommands {
         /// Name of the session to kill
         name: String,
     },
+    /// Pause a detached session (freeze processes via cgroups v2)
+    Pause {
+        /// Name of the session to pause
+        name: String,
+    },
+    /// Unpause a frozen session (thaw processes via cgroups v2)
+    Unpause {
+        /// Name of the session to unpause
+        name: String,
+    },
 }
 
 pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
@@ -55,6 +65,8 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
         SessionCommands::List => list(),
         SessionCommands::Attach { name } => attach(&name),
         SessionCommands::Kill { name } => kill(&name),
+        SessionCommands::Pause { name } => pause(&name),
+        SessionCommands::Unpause { name } => unpause(&name),
     }
 }
 
@@ -67,6 +79,16 @@ pub fn create(
     detach: bool,
 ) -> Result<()> {
     SessionStore::validate_name(name)?;
+
+    if freeze_after.is_some() {
+        let cgroup_usable = std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
+            && nix::unistd::access("/sys/fs/cgroup", nix::unistd::AccessFlags::W_OK).is_ok();
+        if !cgroup_usable {
+            crate::ui::warn(
+                "--freeze-after is requested but cgroup v2 freezer is unavailable or unprivileged; session will not be frozen when idle",
+            );
+        }
+    }
 
     let store = SessionStore::new();
     if let Some(existing) = store.load(name)? {
@@ -250,5 +272,55 @@ pub fn kill(name: &str) -> Result<()> {
 
     let _ = store.remove(name);
 
+    Ok(())
+}
+
+pub fn pause(name: &str) -> Result<()> {
+    SessionStore::validate_name(name)?;
+
+    let store = SessionStore::new();
+    let meta = match store.load(name)? {
+        Some(m) => m,
+        None => anyhow::bail!("Session '{}' not found", name),
+    };
+
+    if !session_is_alive(&meta) {
+        anyhow::bail!("Session '{}' is dead", name);
+    }
+
+    if meta.state == SessionState::Running {
+        anyhow::bail!("cannot pause attached session: detach first");
+    }
+
+    if meta.state == SessionState::Frozen {
+        println!("Session '{}' is already paused", name);
+        return Ok(());
+    }
+
+    crate::daemon::freeze_session(&meta.socket)?;
+    println!("Session '{}' paused", name);
+    Ok(())
+}
+
+pub fn unpause(name: &str) -> Result<()> {
+    SessionStore::validate_name(name)?;
+
+    let store = SessionStore::new();
+    let meta = match store.load(name)? {
+        Some(m) => m,
+        None => anyhow::bail!("Session '{}' not found", name),
+    };
+
+    if !session_is_alive(&meta) {
+        anyhow::bail!("Session '{}' is dead", name);
+    }
+
+    if meta.state == SessionState::Detached || meta.state == SessionState::Running {
+        println!("Session '{}' is not paused", name);
+        return Ok(());
+    }
+
+    crate::daemon::unfreeze_session(&meta.socket)?;
+    println!("Session '{}' unpaused", name);
     Ok(())
 }
