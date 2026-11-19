@@ -272,6 +272,8 @@ impl RingBuffer {
 pub struct ActiveSession {
     pub name: String,
     pub command_pid: u32,
+    pub mother_pid: nix::unistd::Pid,
+    pub mother_cgroup: Option<CgroupManager>,
     pub pty_master: RawFd,
     pub ring_buffer: Arc<Mutex<RingBuffer>>,
     pub is_attached: bool,
@@ -750,6 +752,7 @@ pub struct DaemonConfig {
     /// stable identity; today it defaults to the security profile name.
     pub mother_name: String,
     pub image: String,
+    pub max_sessions: usize,
 }
 
 /// Running child process tracking
@@ -780,13 +783,13 @@ struct MotherSetup {
 }
 
 impl MotherSetup {
-    fn prepare(config: &DaemonConfig, daemon_id: u64) -> Result<(Self, Option<CgroupManager>)> {
+    fn prepare(config: &DaemonConfig, cgroup_name: &str) -> Result<(Self, Option<CgroupManager>)> {
         let policy = resolve_child_policy(&config.security_profile)?;
 
         let mut cgroup_manager = None;
         let mut cgroup_procs = None;
 
-        let name = format!("phantom_warm_mother_{}", daemon_id);
+        let name = cgroup_name.to_string();
         let cgroup = CgroupManager::new(&name);
         match cgroup.create() {
             Ok(()) => {
@@ -894,12 +897,8 @@ fn sandbox_mother(config: &DaemonConfig, setup: &MotherSetup) -> ! {
     // SAFETY: fork(2) from a single-threaded child of the daemon.
     match unsafe { fork() } {
         Ok(ForkResult::Child) => {
-            // If the supervisor dies (including SIGKILL from `warm remove`),
-            // PID 1 must not survive as an orphan.
-            // SAFETY: prctl with PR_SET_PDEATHSIG takes a signal number.
-            unsafe {
-                libc::prctl(PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-            }
+            // SAFETY: socket EOF on MOTHER_SOCKET_FD handles daemon termination.
+            // Do not use PR_SET_PDEATHSIG from multithreaded caller.
             if let Err(e) = enter_root(config, setup) {
                 log::error!("warm mother: entering the rootfs failed: {:#}", e);
                 unsafe { libc::_exit(127) };
@@ -1125,8 +1124,6 @@ fn mother_loop(mother_fd: RawFd) -> ! {
         let mut fds: Vec<RawFd> = Vec::new();
         let msg = match read_message_with_fds(&stream, &mut fds) {
             Ok(msg) => msg,
-            // The daemon closed the channel or the frame is invalid. Fail
-            // closed: an unserved request is better than an unsandboxed one.
             Err(_) => unsafe { libc::_exit(127) },
         };
 
@@ -1203,7 +1200,8 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                     pid: child.as_raw() as u32,
                     error: None,
                 };
-                if write_exec_response(&mut stream, &response).is_err() {
+                let w_res = write_exec_response(&mut stream, &response);
+                if w_res.is_err() {
                     unsafe { libc::_exit(127) };
                 }
             }
@@ -1322,8 +1320,12 @@ fn wait_for_child_with_pidfd(child: Pid, stream: &UnixStream, pidfd: RawFd) -> i
     let fd = stream.as_raw_fd();
     loop {
         match nix::sys::wait::waitpid(child, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
-            Ok(nix::sys::wait::WaitStatus::Exited(_, code)) => return code,
-            Ok(nix::sys::wait::WaitStatus::Signaled(_, sig, _)) => return 128 + sig as i32,
+            Ok(nix::sys::wait::WaitStatus::Exited(_, code)) => {
+                return code;
+            }
+            Ok(nix::sys::wait::WaitStatus::Signaled(_, sig, _)) => {
+                return 128 + sig as i32;
+            }
             Ok(_) => {}
             Err(nix::errno::Errno::EINTR) => continue,
             Err(_) => return 127,
@@ -1466,7 +1468,7 @@ pub struct DaemonState {
     pub mother_pid: Pid,
     pub mother_fd: Arc<Mutex<Option<UnixStream>>>,
     pub mother_cgroup: Option<CgroupManager>,
-    pub active_session: Arc<Mutex<Option<ActiveSession>>>,
+    pub active_sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
 }
 
 impl DaemonState {
@@ -1558,14 +1560,14 @@ impl DaemonState {
     }
 
     pub fn check_idle_freeze(&self) {
-        let mut session_guard = self.active_session.lock().unwrap();
-        if let Some(ref mut session) = *session_guard {
+        let mut sessions = self.active_sessions.lock().unwrap();
+        for session in sessions.values_mut() {
             if !session.is_attached && !session.is_frozen {
                 if let (Some(secs), Some(last_detached)) =
                     (session.freeze_after, session.last_detached)
                 {
                     if last_detached.elapsed() >= Duration::from_secs(secs) {
-                        if let Some(ref cgroup) = self.mother_cgroup {
+                        if let Some(ref cgroup) = session.mother_cgroup {
                             match cgroup.freeze() {
                                 Ok(()) => {
                                     if !cgroup.is_frozen().unwrap_or(false) {
@@ -1610,6 +1612,70 @@ pub struct WarmDaemon {
     metrics_server_handle: Option<std::thread::JoinHandle<()>>,
 }
 
+fn spawn_mother_process(
+    config: &DaemonConfig,
+    cgroup_name: &str,
+    listener_fd: Option<RawFd>,
+) -> Result<(Pid, UnixStream, Option<CgroupManager>)> {
+    let (mother_setup, mother_cgroup) = MotherSetup::prepare(config, cgroup_name)?;
+
+    let (daemon_sock, mother_sock) =
+        UnixStream::pair().context("Failed to create daemon↔mother socketpair")?;
+    let daemon_fd = daemon_sock.into_raw_fd();
+    let mother_fd = mother_sock.into_raw_fd();
+
+    let mother_pid = match unsafe { fork() } {
+        Ok(ForkResult::Child) => {
+            unsafe {
+                libc::close(daemon_fd);
+                if let Some(lfd) = listener_fd {
+                    if lfd != MOTHER_SOCKET_FD && lfd != mother_fd {
+                        libc::close(lfd);
+                    }
+                }
+            }
+            if mother_fd != MOTHER_SOCKET_FD {
+                unsafe {
+                    if libc::dup2(mother_fd, MOTHER_SOCKET_FD) < 0 {
+                        libc::_exit(127);
+                    }
+                    libc::close(mother_fd);
+                }
+            }
+            close_inherited_fds(MOTHER_SOCKET_FD);
+            unsafe {
+                libc::fcntl(MOTHER_SOCKET_FD, libc::F_SETFD, libc::FD_CLOEXEC);
+                // Do not set PR_SET_PDEATHSIG here: in multithreaded daemon,
+                // PDEATHSIG fires when the creating thread terminates, killing
+                // the mother prematurely. Socket EOF handles daemon death cleanly.
+                if libc::getppid() == 1 {
+                    libc::_exit(127);
+                }
+            }
+            sandbox_mother(config, &mother_setup)
+        }
+        Ok(ForkResult::Parent { child }) => {
+            unsafe {
+                libc::close(mother_fd);
+            }
+            child
+        }
+        Err(e) => {
+            unsafe {
+                libc::close(daemon_fd);
+                libc::close(mother_fd);
+            }
+            if let Some(cgroup) = mother_cgroup {
+                let _ = cgroup.destroy();
+            }
+            return Err(anyhow::anyhow!("Failed to fork warm mother: {:?}", e));
+        }
+    };
+
+    let mother_stream = unsafe { UnixStream::from_raw_fd(daemon_fd) };
+    Ok((mother_pid, mother_stream, mother_cgroup))
+}
+
 impl WarmDaemon {
     pub fn new(config: DaemonConfig) -> Result<Self> {
         if let Some(parent) = config.socket_path.parent() {
@@ -1648,59 +1714,10 @@ impl WarmDaemon {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let (mother_setup, mother_cgroup) = MotherSetup::prepare(&config, daemon_id)?;
-
-        let (daemon_sock, mother_sock) =
-            UnixStream::pair().context("Failed to create daemon↔mother socketpair")?;
-        let daemon_fd = daemon_sock.into_raw_fd();
-        let mother_fd = mother_sock.into_raw_fd();
+        let default_cgroup = format!("phantom_warm_mother_{}", daemon_id);
         let listener_fd = listener.as_raw_fd();
-
-        let mother_pid = match unsafe { fork() } {
-            Ok(ForkResult::Child) => {
-                unsafe {
-                    libc::close(daemon_fd);
-                    if listener_fd != MOTHER_SOCKET_FD && listener_fd != mother_fd {
-                        libc::close(listener_fd);
-                    }
-                }
-                if mother_fd != MOTHER_SOCKET_FD {
-                    unsafe {
-                        if libc::dup2(mother_fd, MOTHER_SOCKET_FD) < 0 {
-                            libc::_exit(127);
-                        }
-                        libc::close(mother_fd);
-                    }
-                }
-                close_inherited_fds(MOTHER_SOCKET_FD);
-                unsafe {
-                    libc::fcntl(MOTHER_SOCKET_FD, libc::F_SETFD, libc::FD_CLOEXEC);
-                    libc::prctl(PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-                    if libc::getppid() == 1 {
-                        libc::_exit(127);
-                    }
-                }
-                sandbox_mother(&config, &mother_setup)
-            }
-            Ok(ForkResult::Parent { child }) => {
-                unsafe {
-                    libc::close(mother_fd);
-                }
-                child
-            }
-            Err(e) => {
-                unsafe {
-                    libc::close(daemon_fd);
-                    libc::close(mother_fd);
-                }
-                if let Some(cgroup) = mother_cgroup {
-                    let _ = cgroup.destroy();
-                }
-                return Err(anyhow::anyhow!("Failed to fork warm mother: {:?}", e));
-            }
-        };
-
-        let mother_stream = unsafe { UnixStream::from_raw_fd(daemon_fd) };
+        let (mother_pid, mother_stream, mother_cgroup) =
+            spawn_mother_process(&config, &default_cgroup, Some(listener_fd))?;
         let metrics_port = config.metrics_port;
 
         let state = Arc::new(DaemonState {
@@ -1716,7 +1733,7 @@ impl WarmDaemon {
             mother_pid,
             mother_fd: Arc::new(Mutex::new(Some(mother_stream))),
             mother_cgroup,
-            active_session: Arc::new(Mutex::new(None)),
+            active_sessions: Arc::new(Mutex::new(HashMap::new())),
         });
 
         // Reconcile on daemon start: prune any stale sessions bound to this socket
@@ -2169,7 +2186,7 @@ fn handle_client(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()
         }
         MessageType::Detach => {
             close_fds(&fds);
-            handle_detach(state, stream)
+            handle_detach(state, stream, &msg.payload)
         }
         MessageType::SessionList => {
             close_fds(&fds);
@@ -2270,9 +2287,15 @@ fn handle_session_exec(
     SessionStore::validate_name(session_name)?;
 
     {
-        let active = state.active_session.lock().unwrap();
-        if active.is_some() {
-            anyhow::bail!("Daemon is already running an active session");
+        let sessions = state.active_sessions.lock().unwrap();
+        if sessions.len() >= state.config.max_sessions {
+            anyhow::bail!(
+                "Daemon active session capacity reached (max {})",
+                state.config.max_sessions
+            );
+        }
+        if sessions.contains_key(session_name) {
+            anyhow::bail!("Session '{}' already exists and is active", session_name);
         }
     }
 
@@ -2311,13 +2334,12 @@ fn handle_session_exec(
 
     let payload = serialize_exec_request(&mother_request)?;
 
-    let mut mother_guard = state.mother_fd.lock().unwrap();
-    let mother_stream = mother_guard
-        .as_mut()
-        .context("warm mother is not running")?;
+    let session_cgroup_name = format!("phantom_warm_mother_{}_{}", state.daemon_id, session_name);
+    let (mother_pid, mother_stream, mother_cgroup) =
+        spawn_mother_process(&state.config, &session_cgroup_name, None)?;
 
     write_message_with_fds(
-        mother_stream,
+        &mother_stream,
         &Message::new(MessageType::Exec, payload),
         &[slave_fd, slave_fd, slave_fd],
     )
@@ -2326,7 +2348,7 @@ fn handle_session_exec(
     close_fds(&[slave_fd]);
 
     let mut started_fds = Vec::new();
-    let started_msg = read_message_with_fds(mother_stream, &mut started_fds)
+    let started_msg = read_message_with_fds(&mother_stream, &mut started_fds)
         .context("Failed to read start confirmation from mother")?;
     let started_resp = parse_exec_response(&started_msg.payload)?;
     let command_pid = if let Some(&pfd) = started_fds.first() {
@@ -2375,6 +2397,8 @@ fn handle_session_exec(
     let active = ActiveSession {
         name: session_name.to_string(),
         command_pid,
+        mother_pid,
+        mother_cgroup,
         pty_master: master_fd,
         ring_buffer: Arc::clone(&ring_buffer),
         is_attached: !request.detach,
@@ -2391,20 +2415,23 @@ fn handle_session_exec(
         client_relay: client_relay_daemon,
     };
 
-    *state.active_session.lock().unwrap() = Some(active);
+    state
+        .active_sessions
+        .lock()
+        .unwrap()
+        .insert(session_name.to_string(), active);
 
     let state_drain = Arc::clone(state);
     let rb_drain = Arc::clone(&ring_buffer);
+    let drain_name = session_name.to_string();
     std::thread::spawn(move || {
-        pty_drainer_loop(state_drain, master_fd, rb_drain);
+        pty_drainer_loop(state_drain, drain_name, master_fd, rb_drain);
     });
 
     let state_waiter = Arc::clone(state);
-    let mother_stream_clone = mother_stream.try_clone()?;
-    drop(mother_guard);
-
+    let waiter_name = session_name.to_string();
     std::thread::spawn(move || {
-        mother_waiter_loop(state_waiter, mother_stream_clone);
+        mother_waiter_loop(state_waiter, waiter_name, master_fd, mother_stream);
     });
 
     if request.detach {
@@ -2502,6 +2529,7 @@ fn execute_command(
 
 fn pty_drainer_loop(
     state: Arc<DaemonState>,
+    session_name: String,
     master_fd: RawFd,
     ring_buffer: Arc<Mutex<RingBuffer>>,
 ) {
@@ -2521,8 +2549,8 @@ fn pty_drainer_loop(
         }
 
         {
-            let session_guard = state.active_session.lock().unwrap();
-            if session_guard.is_none() {
+            let session_guard = state.active_sessions.lock().unwrap();
+            if !session_guard.contains_key(&session_name) {
                 break;
             }
         }
@@ -2534,8 +2562,8 @@ fn pty_drainer_loop(
                 let data = &buf[..n as usize];
                 ring_buffer.lock().unwrap().push(data);
 
-                let mut session_guard = state.active_session.lock().unwrap();
-                if let Some(ref mut session) = *session_guard {
+                let mut session_guard = state.active_sessions.lock().unwrap();
+                if let Some(session) = session_guard.get_mut(&session_name) {
                     if let Some(ref mut relay) = session.client_relay {
                         let _ = relay.write_all(data);
                     }
@@ -2553,34 +2581,41 @@ fn pty_drainer_loop(
     }
 }
 
-fn mother_waiter_loop(state: Arc<DaemonState>, mut mother_stream: UnixStream) {
+fn mother_waiter_loop(
+    state: Arc<DaemonState>,
+    session_name: String,
+    pty_master: RawFd,
+    mut mother_stream: UnixStream,
+) {
     let final_resp = match read_message(&mut mother_stream) {
         Ok(msg) => parse_exec_response(&msg.payload).ok(),
-        Err(e) => {
-            log::error!("Error reading final response from mother: {:?}", e);
-            None
-        }
+        Err(_) => None,
     };
 
     let exit_code = final_resp.map(|r| r.exit_code).unwrap_or(127);
 
-    let (session_name, pty_master) = {
-        let mut session_guard = state.active_session.lock().unwrap();
-        if let Some(ref mut session) = *session_guard {
+    let session_opt = {
+        let mut session_guard = state.active_sessions.lock().unwrap();
+        if let Some(session) = session_guard.get_mut(&session_name) {
             session.exit_code = Some(exit_code);
-            (session.name.clone(), session.pty_master)
-        } else {
-            (String::new(), -1)
         }
+        session_guard.remove(&session_name)
     };
 
-    if !session_name.is_empty() {
-        let _ = SessionStore::set_dead(&session_name, exit_code);
+    if let Some(session) = session_opt {
+        if let Some(cgroup) = session.mother_cgroup {
+            let _ = cgroup.destroy();
+        }
+    }
 
-        let pool_path = crate::config::PhantomPaths::new()
-            .fragment_pools()
-            .join(&state.config.image);
-        if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
+    let _ = SessionStore::set_dead(&session_name, exit_code);
+
+    let pool_path = crate::config::PhantomPaths::new()
+        .fragment_pools()
+        .join(&state.config.image);
+    if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
+        let remaining = state.active_sessions.lock().unwrap().len();
+        if remaining == 0 {
             let _ = pool.release_pid(std::process::id());
         }
     }
@@ -2599,8 +2634,8 @@ fn run_attached_client_relay(
 ) -> Result<()> {
     let stream_fd = stream.as_raw_fd();
     let (master_fd, command_pid) = {
-        let session_guard = state.active_session.lock().unwrap();
-        let s = session_guard.as_ref().context("Session gone")?;
+        let session_guard = state.active_sessions.lock().unwrap();
+        let s = session_guard.get(session_name).context("Session gone")?;
         (s.pty_master, s.command_pid)
     };
 
@@ -2609,8 +2644,8 @@ fn run_attached_client_relay(
             break;
         }
         {
-            let session_guard = state.active_session.lock().unwrap();
-            if let Some(ref session) = *session_guard {
+            let session_guard = state.active_sessions.lock().unwrap();
+            if let Some(session) = session_guard.get(session_name) {
                 if let Some(code) = session.exit_code {
                     send_response(
                         stream,
@@ -2688,8 +2723,8 @@ fn run_attached_client_relay(
 
         // Check if relay stream has incoming data from client to master
         {
-            let mut session_guard = state.active_session.lock().unwrap();
-            if let Some(ref mut session) = *session_guard {
+            let mut session_guard = state.active_sessions.lock().unwrap();
+            if let Some(session) = session_guard.get_mut(session_name) {
                 if let Some(ref mut relay) = session.client_relay {
                     let mut inbuf = [0u8; 1024];
                     match relay.read(&mut inbuf) {
@@ -2712,8 +2747,8 @@ fn run_attached_client_relay(
     }
 
     {
-        let mut session_guard = state.active_session.lock().unwrap();
-        if let Some(ref mut session) = *session_guard {
+        let mut session_guard = state.active_sessions.lock().unwrap();
+        if let Some(session) = session_guard.get_mut(session_name) {
             session.is_attached = false;
             session.client_relay = None;
             session.last_detached = Some(Instant::now());
@@ -2730,16 +2765,16 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
     let session_name = String::from_utf8_lossy(payload).trim().to_string();
 
     let (_master_fd, _command_pid, ring_buffer) = {
-        let mut session_guard = state.active_session.lock().unwrap();
-        let session = match session_guard.as_mut() {
-            Some(s) if s.name == session_name && s.exit_code.is_none() => s,
+        let mut session_guard = state.active_sessions.lock().unwrap();
+        let session = match session_guard.get_mut(&session_name) {
+            Some(s) if s.exit_code.is_none() => s,
             _ => {
                 if let Ok(Some(dead_meta)) = SessionStore::load_meta(&session_name) {
                     if dead_meta.state == SessionState::Dead || dead_meta.exit_code.is_some() {
                         let exit_code = dead_meta.exit_code.unwrap_or(0);
                         let pid = dead_meta.command_pid;
                         let _ = SessionStore::delete_session(&session_name);
-                        *session_guard = None;
+                        session_guard.remove(&session_name);
                         send_response(
                             stream,
                             MessageType::ExecResponse,
@@ -2752,7 +2787,7 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
                         return Ok(());
                     }
                 }
-                *session_guard = None;
+                session_guard.remove(&session_name);
                 send_error(stream, "session not found")?;
                 return Ok(());
             }
@@ -2764,7 +2799,7 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
         }
 
         if session.is_frozen {
-            if let Some(ref cg) = state.mother_cgroup {
+            if let Some(ref cg) = session.mother_cgroup {
                 let _ = cg.unfreeze();
             }
             session.is_frozen = false;
@@ -2798,8 +2833,8 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
     }
 
     {
-        let mut session_guard = state.active_session.lock().unwrap();
-        if let Some(ref mut session) = *session_guard {
+        let mut session_guard = state.active_sessions.lock().unwrap();
+        if let Some(session) = session_guard.get_mut(&session_name) {
             session.client_relay = Some(relay_daemon);
         }
     }
@@ -2811,9 +2846,15 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
     run_attached_client_relay(state, stream, &session_name)
 }
 
-fn handle_detach(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()> {
-    let mut session_guard = state.active_session.lock().unwrap();
-    if let Some(ref mut session) = *session_guard {
+fn handle_detach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u8]) -> Result<()> {
+    let target_name = String::from_utf8_lossy(payload).trim().to_string();
+    let mut session_guard = state.active_sessions.lock().unwrap();
+    let session = if !target_name.is_empty() {
+        session_guard.get_mut(&target_name)
+    } else {
+        session_guard.values_mut().next()
+    };
+    if let Some(session) = session {
         session.is_attached = false;
         session.client_relay = None;
         session.last_detached = Some(Instant::now());
@@ -2831,11 +2872,8 @@ fn handle_detach(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()
 }
 
 fn handle_session_list(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()> {
-    let session_guard = state.active_session.lock().unwrap();
-    let mut names = Vec::new();
-    if let Some(ref session) = *session_guard {
-        names.push(session.name.clone());
-    }
+    let session_guard = state.active_sessions.lock().unwrap();
+    let names: Vec<String> = session_guard.keys().cloned().collect();
     let payload = serde_json::to_vec(&names).unwrap_or_default();
     let msg = Message::new(MessageType::SessionListResponse, payload);
     write_message(stream, &msg)
@@ -2846,14 +2884,37 @@ fn handle_signal(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
         return send_error(stream, "empty signal payload");
     }
     let signo = payload[0] as i32;
-    let session_guard = state.active_session.lock().unwrap();
-    if let Some(ref session) = *session_guard {
+    let target_name = if payload.len() > 1 {
+        String::from_utf8_lossy(&payload[1..]).trim().to_string()
+    } else {
+        String::new()
+    };
+
+    let session_guard = state.active_sessions.lock().unwrap();
+    if !target_name.is_empty() {
+        if let Some(session) = session_guard.get(&target_name) {
+            if session.command_pid > 0 {
+                unsafe {
+                    libc::kill(session.command_pid as i32, signo);
+                }
+            }
+            return send_response(
+                stream,
+                MessageType::ExecResponse,
+                &ExecResponse {
+                    exit_code: 0,
+                    pid: session.command_pid,
+                    error: None,
+                },
+            );
+        }
+    } else if let Some(session) = session_guard.values().next() {
         if session.command_pid > 0 {
             unsafe {
                 libc::kill(session.command_pid as i32, signo);
             }
         }
-        send_response(
+        return send_response(
             stream,
             MessageType::ExecResponse,
             &ExecResponse {
@@ -2861,125 +2922,133 @@ fn handle_signal(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
                 pid: session.command_pid,
                 error: None,
             },
-        )
-    } else {
-        send_error(stream, "no active session to signal")
+        );
     }
+    send_error(stream, "no active session to signal")
 }
 
-fn handle_freeze(state: &Arc<DaemonState>, stream: &mut UnixStream, _payload: &[u8]) -> Result<()> {
-    let mut session_guard = state.active_session.lock().unwrap();
-    if let Some(ref mut session) = *session_guard {
-        if session.is_attached {
-            send_error(stream, "cannot pause attached session: detach first")?;
-            return Ok(());
+fn handle_freeze(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u8]) -> Result<()> {
+    let target_name = String::from_utf8_lossy(payload).trim().to_string();
+    let mut sessions_guard = state.active_sessions.lock().unwrap();
+
+    let session = if !target_name.is_empty() {
+        match sessions_guard.get_mut(&target_name) {
+            Some(s) => s,
+            None => return send_error(stream, &format!("session '{}' not found", target_name)),
         }
-        if session.is_frozen {
-            // Idempotent: already paused
-            return send_response(
-                stream,
-                MessageType::ExecResponse,
-                &ExecResponse {
-                    exit_code: 0,
-                    pid: session.command_pid,
-                    error: None,
-                },
-            );
-        }
-        if let Some(ref cg) = state.mother_cgroup {
-            match cg.freeze() {
-                Ok(()) => {
-                    if !cg.is_frozen().unwrap_or(false) {
-                        send_error(
-                            stream,
-                            "freeze controller rejected freeze: cgroup.freeze is not 1",
-                        )?;
-                        return Ok(());
-                    }
-                    session.is_frozen = true;
-                    let _ = SessionStore::update_state(&session.name, SessionState::Frozen);
-                    send_response(
-                        stream,
-                        MessageType::ExecResponse,
-                        &ExecResponse {
-                            exit_code: 0,
-                            pid: session.command_pid,
-                            error: None,
-                        },
-                    )?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    send_error(stream, &format!("failed to freeze cgroup: {:?}", e))?;
-                    return Ok(());
-                }
-            }
-        } else {
-            send_error(stream, "no cgroup delegated for session")?;
-            return Ok(());
-        }
+    } else if sessions_guard.len() == 1 {
+        sessions_guard.values_mut().next().unwrap()
+    } else if sessions_guard.is_empty() {
+        return send_error(stream, "no active session to freeze");
+    } else {
+        return send_error(stream, "multiple active sessions: specify session name");
+    };
+
+    if session.is_attached {
+        return send_error(stream, "cannot pause attached session: detach first");
     }
-    send_error(stream, "no active session to freeze")
+    if session.is_frozen {
+        return send_response(
+            stream,
+            MessageType::ExecResponse,
+            &ExecResponse {
+                exit_code: 0,
+                pid: session.command_pid,
+                error: None,
+            },
+        );
+    }
+    if let Some(ref cg) = session.mother_cgroup {
+        match cg.freeze() {
+            Ok(()) => {
+                if !cg.is_frozen().unwrap_or(false) {
+                    return send_error(
+                        stream,
+                        "freeze controller rejected freeze: cgroup.freeze is not 1",
+                    );
+                }
+                session.is_frozen = true;
+                let _ = SessionStore::update_state(&session.name, SessionState::Frozen);
+                send_response(
+                    stream,
+                    MessageType::ExecResponse,
+                    &ExecResponse {
+                        exit_code: 0,
+                        pid: session.command_pid,
+                        error: None,
+                    },
+                )
+            }
+            Err(e) => send_error(stream, &format!("failed to freeze cgroup: {:?}", e)),
+        }
+    } else {
+        send_error(stream, "no cgroup delegated for session")
+    }
 }
 
 fn handle_unfreeze(
     state: &Arc<DaemonState>,
     stream: &mut UnixStream,
-    _payload: &[u8],
+    payload: &[u8],
 ) -> Result<()> {
-    let mut session_guard = state.active_session.lock().unwrap();
-    if let Some(ref mut session) = *session_guard {
-        if !session.is_frozen {
-            // Idempotent: already unpaused
-            return send_response(
-                stream,
-                MessageType::ExecResponse,
-                &ExecResponse {
-                    exit_code: 0,
-                    pid: session.command_pid,
-                    error: None,
-                },
-            );
+    let target_name = String::from_utf8_lossy(payload).trim().to_string();
+    let mut sessions_guard = state.active_sessions.lock().unwrap();
+
+    let session = if !target_name.is_empty() {
+        match sessions_guard.get_mut(&target_name) {
+            Some(s) => s,
+            None => return send_error(stream, &format!("session '{}' not found", target_name)),
         }
-        if let Some(ref cg) = state.mother_cgroup {
-            match cg.unfreeze() {
-                Ok(()) => {
-                    if cg.is_frozen().unwrap_or(false) {
-                        send_error(
-                            stream,
-                            "freeze controller rejected unfreeze: cgroup.freeze is still 1",
-                        )?;
-                        return Ok(());
-                    }
-                    session.is_frozen = false;
-                    let target_state = if session.is_attached {
-                        SessionState::Running
-                    } else {
-                        SessionState::Detached
-                    };
-                    let _ = SessionStore::update_state(&session.name, target_state);
-                    send_response(
-                        stream,
-                        MessageType::ExecResponse,
-                        &ExecResponse {
-                            exit_code: 0,
-                            pid: session.command_pid,
-                            error: None,
-                        },
-                    )?;
-                    return Ok(());
-                }
-                Err(e) => {
-                    send_error(stream, &format!("failed to unfreeze cgroup: {:?}", e))?;
-                    return Ok(());
-                }
-            }
-        } else {
-            send_error(stream, "no cgroup delegated for session")?;
-            return Ok(());
-        }
+    } else if sessions_guard.len() == 1 {
+        sessions_guard.values_mut().next().unwrap()
+    } else if sessions_guard.is_empty() {
+        return send_error(stream, "no active session to unfreeze");
+    } else {
+        return send_error(stream, "multiple active sessions: specify session name");
+    };
+
+    if !session.is_frozen {
+        return send_response(
+            stream,
+            MessageType::ExecResponse,
+            &ExecResponse {
+                exit_code: 0,
+                pid: session.command_pid,
+                error: None,
+            },
+        );
     }
-    send_error(stream, "no active session to unfreeze")
+    if let Some(ref cg) = session.mother_cgroup {
+        match cg.unfreeze() {
+            Ok(()) => {
+                if cg.is_frozen().unwrap_or(false) {
+                    return send_error(
+                        stream,
+                        "freeze controller rejected unfreeze: cgroup.freeze is still 1",
+                    );
+                }
+                session.is_frozen = false;
+                let target_state = if session.is_attached {
+                    SessionState::Running
+                } else {
+                    SessionState::Detached
+                };
+                let _ = SessionStore::update_state(&session.name, target_state);
+                send_response(
+                    stream,
+                    MessageType::ExecResponse,
+                    &ExecResponse {
+                        exit_code: 0,
+                        pid: session.command_pid,
+                        error: None,
+                    },
+                )
+            }
+            Err(e) => send_error(stream, &format!("failed to unfreeze cgroup: {:?}", e)),
+        }
+    } else {
+        send_error(stream, "no cgroup delegated for session")
+    }
 }
 
 fn handle_health_check(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()> {
@@ -3104,10 +3173,10 @@ pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Resu
 }
 
 #[allow(dead_code)]
-pub fn freeze_session(socket_path: &Path) -> Result<()> {
+pub fn freeze_session(socket_path: &Path, session_name: &str) -> Result<()> {
     let mut stream = UnixStream::connect(socket_path)
         .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
-    let msg = Message::new(MessageType::Freeze, vec![]);
+    let msg = Message::new(MessageType::Freeze, session_name.as_bytes().to_vec());
     write_message(&mut stream, &msg)?;
     let resp = read_message(&mut stream)?;
     if resp.msg_type == MessageType::Error {
@@ -3117,10 +3186,10 @@ pub fn freeze_session(socket_path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub fn unfreeze_session(socket_path: &Path) -> Result<()> {
+pub fn unfreeze_session(socket_path: &Path, session_name: &str) -> Result<()> {
     let mut stream = UnixStream::connect(socket_path)
         .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
-    let msg = Message::new(MessageType::Unfreeze, vec![]);
+    let msg = Message::new(MessageType::Unfreeze, session_name.as_bytes().to_vec());
     write_message(&mut stream, &msg)?;
     let resp = read_message(&mut stream)?;
     if resp.msg_type == MessageType::Error {
@@ -3347,6 +3416,8 @@ pub fn start_daemon_background(config: DaemonConfig) -> Result<u32> {
     cmd.arg(&config.security_profile);
     cmd.arg("--image");
     cmd.arg(&config.image);
+    cmd.arg("--max-sessions");
+    cmd.arg(config.max_sessions.to_string());
 
     if let Some(ref profile) = config.hardware_profile {
         cmd.arg("--cpu-count");
@@ -3872,6 +3943,10 @@ fn daemon_main(args: &[String]) -> anyhow::Result<()> {
         /// Image reference the daemon is serving.
         #[arg(long, default_value = "")]
         image: String,
+
+        /// Maximum concurrent sessions hosted on this daemon.
+        #[arg(long, default_value_t = 16)]
+        max_sessions: usize,
     }
 
     let args = DaemonArgs::parse_from(args);
@@ -3899,6 +3974,7 @@ fn daemon_main(args: &[String]) -> anyhow::Result<()> {
         mother_name: args.profile.clone(),
         security_profile: args.profile,
         image: derived_image,
+        max_sessions: args.max_sessions,
     };
 
     let mut daemon = WarmDaemon::new(config)?;

@@ -120,6 +120,7 @@ impl Default for SupervisorConfig {
                 security_profile: "sandbox".to_string(),
                 mother_name: "sandbox".to_string(),
                 image: "test-image".to_string(),
+                max_sessions: 16,
             },
             auto_restart: true,
             max_restart_attempts: MAX_RESTART_ATTEMPTS,

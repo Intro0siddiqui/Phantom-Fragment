@@ -248,10 +248,9 @@ pub fn kill(name: &str) -> Result<()> {
 
     // First signal the daemon if active
     if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&meta.socket) {
-        let msg = crate::daemon::Message::new(
-            crate::daemon::MessageType::Signal,
-            vec![libc::SIGKILL as u8],
-        );
+        let mut payload = vec![libc::SIGKILL as u8];
+        payload.extend_from_slice(name.as_bytes());
+        let msg = crate::daemon::Message::new(crate::daemon::MessageType::Signal, payload);
         let _ = crate::daemon::write_message(&mut stream, &msg);
     }
 
@@ -297,7 +296,7 @@ pub fn pause(name: &str) -> Result<()> {
         return Ok(());
     }
 
-    crate::daemon::freeze_session(&meta.socket)?;
+    crate::daemon::freeze_session(&meta.socket, name)?;
     println!("Session '{}' paused", name);
     Ok(())
 }
@@ -320,7 +319,7 @@ pub fn unpause(name: &str) -> Result<()> {
         return Ok(());
     }
 
-    crate::daemon::unfreeze_session(&meta.socket)?;
+    crate::daemon::unfreeze_session(&meta.socket, name)?;
     println!("Session '{}' unpaused", name);
     Ok(())
 }

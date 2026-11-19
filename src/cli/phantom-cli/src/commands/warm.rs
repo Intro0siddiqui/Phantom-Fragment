@@ -346,6 +346,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                 security_profile: "sandbox".to_string(),
                 mother_name: "sandbox".to_string(),
                 image: image.clone(),
+                max_sessions: 16,
             };
 
             let supervisor_config = SupervisorConfig {
@@ -639,6 +640,7 @@ pub(crate) fn start_daemon_in_rootfs(
         security_profile: profile.to_string(),
         mother_name: profile.to_string(),
         image: image_name.to_string(),
+        max_sessions: 16,
     };
 
     // Start the daemon in background

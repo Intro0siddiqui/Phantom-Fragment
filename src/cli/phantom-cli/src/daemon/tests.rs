@@ -64,6 +64,7 @@ mod tests {
             security_profile: "sandbox".to_string(),
             mother_name: "sandbox".to_string(),
             image: "alpine".to_string(),
+            max_sessions: 16,
         }
     }
 
@@ -81,6 +82,7 @@ mod tests {
             security_profile: profile.to_string(),
             mother_name: profile.to_string(),
             image: "alpine".to_string(),
+            max_sessions: 16,
         }
     }
 
@@ -510,6 +512,7 @@ mod tests {
             security_profile: "sandbox".to_string(),
             mother_name: "sandbox".to_string(),
             image: "alpine".to_string(),
+            max_sessions: 16,
         };
 
         let daemon = WarmDaemon::new(config).expect("Failed to create daemon");
@@ -2448,5 +2451,325 @@ read dummy
         crate::commands::session::kill(&session_name).ok();
         shutdown_daemon(&socket_path, handle);
         let _ = SessionStore::delete_session(&session_name);
+    }
+
+    #[test]
+    fn multiple_concurrent_sessions_on_one_daemon() {
+        let (temp_dir, socket_path) = setup_test_env("multi_sessions");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_sleep = rootfs.join("bin/sleep_multi");
+        fs::write(
+            &bin_sleep,
+            "#!/bin/sh
+read dummy
+",
+        )
+        .expect("Failed to write sleep_multi");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let daemon = WarmDaemon::new(create_test_config(socket_path.clone(), rootfs))
+            .expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+
+        let p = std::process::id();
+        let s1 = format!("test_multi_1_{}", p);
+        let s2 = format!("test_multi_2_{}", p);
+        let s3 = format!("test_multi_3_{}", p);
+        let s4 = format!("test_multi_4_{}", p);
+
+        let session_names = vec![s1, s2, s3, s4];
+        let mut pids = Vec::new();
+
+        for sname in &session_names {
+            let _ = SessionStore::delete_session(sname);
+            let req = ExecRequest {
+                command: "/bin/sh".to_string(),
+                args: vec!["/bin/sleep_multi".to_string()],
+                env: HashMap::new(),
+                cwd: None,
+                hardware_profile: None,
+                session: Some(sname.clone()),
+                freeze_after: None,
+                detach: true,
+            };
+            let resp = exec_in_daemon(&socket_path, &req).expect("exec session failed");
+            assert_eq!(resp.exit_code, 0);
+            assert!(resp.pid > 0);
+            assert!(health_rs::is_process_alive(resp.pid));
+            pids.push(resp.pid);
+        }
+
+        // Verify all 4 sessions are recorded and Detached
+        for sname in &session_names {
+            let meta = SessionStore::load_meta(sname).unwrap().unwrap();
+            assert_eq!(meta.state, SessionState::Detached);
+        }
+
+        // Attach to session 1 while sessions 2, 3, 4 continue running
+        let mut stream = UnixStream::connect(&socket_path).expect("Failed to connect");
+        let attach_msg = Message::new(MessageType::Attach, session_names[0].as_bytes().to_vec());
+        write_message(&mut stream, &attach_msg).expect("Failed to write attach");
+        let mut fds = Vec::new();
+        let attach_resp =
+            read_message_with_fds(&stream, &mut fds).expect("Failed to read attach response");
+        assert_eq!(attach_resp.msg_type, MessageType::Attach);
+        assert!(!fds.is_empty());
+        let relay_stream = unsafe { UnixStream::from_raw_fd(fds[0]) };
+
+        // Session 1 is Running, others remain Detached
+        let meta1 = SessionStore::load_meta(&session_names[0]).unwrap().unwrap();
+        assert_eq!(meta1.state, SessionState::Running);
+        for sname in &session_names[1..] {
+            let meta = SessionStore::load_meta(sname).unwrap().unwrap();
+            assert_eq!(meta.state, SessionState::Detached);
+        }
+
+        drop(relay_stream);
+        drop(stream);
+
+        // Kill all sessions
+        for (i, sname) in session_names.iter().enumerate() {
+            crate::commands::session::kill(sname).ok();
+            let pid = pids[i];
+            for _ in 0..50 {
+                if !health_rs::is_process_alive(pid) {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(20));
+            }
+            assert!(!health_rs::is_process_alive(pid));
+            let _ = SessionStore::delete_session(sname);
+        }
+
+        shutdown_daemon(&socket_path, handle);
+    }
+
+    #[test]
+    fn session_capacity_cap_enforced() {
+        let (temp_dir, socket_path) = setup_test_env("session_cap");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_sleep = rootfs.join("bin/sleep_cap");
+        fs::write(
+            &bin_sleep,
+            "#!/bin/sh
+read dummy
+",
+        )
+        .expect("Failed to write sleep_cap");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut config = create_test_config(socket_path.clone(), rootfs);
+        config.max_sessions = 2;
+
+        let daemon = WarmDaemon::new(config).expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+
+        let p = std::process::id();
+        let s1 = format!("test_cap_1_{}", p);
+        let s2 = format!("test_cap_2_{}", p);
+        let s3 = format!("test_cap_3_{}", p);
+
+        let req1 = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["/bin/sleep_cap".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            hardware_profile: None,
+            session: Some(s1.clone()),
+            freeze_after: None,
+            detach: true,
+        };
+        let resp1 = exec_in_daemon(&socket_path, &req1).expect("exec s1 failed");
+        assert_eq!(resp1.exit_code, 0);
+
+        let req2 = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["/bin/sleep_cap".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            hardware_profile: None,
+            session: Some(s2.clone()),
+            freeze_after: None,
+            detach: true,
+        };
+        let resp2 = exec_in_daemon(&socket_path, &req2).expect("exec s2 failed");
+        assert_eq!(resp2.exit_code, 0);
+
+        // Third session exceeds cap (2)
+        let req3 = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["/bin/sleep_cap".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            hardware_profile: None,
+            session: Some(s3.clone()),
+            freeze_after: None,
+            detach: true,
+        };
+        let resp3 = exec_in_daemon(&socket_path, &req3);
+        assert!(
+            resp3.is_err(),
+            "Expected session 3 to be rejected due to capacity"
+        );
+
+        crate::commands::session::kill(&s1).ok();
+        crate::commands::session::kill(&s2).ok();
+        shutdown_daemon(&socket_path, handle);
+        let _ = SessionStore::delete_session(&s1);
+        let _ = SessionStore::delete_session(&s2);
+        let _ = SessionStore::delete_session(&s3);
+    }
+
+    #[test]
+    fn measure_session_concurrency_and_latencies() {
+        let (temp_dir, socket_path) = setup_test_env("measure_concurrency");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_quick = rootfs.join("bin/bench_quick");
+        fs::write(
+            &bin_quick,
+            "#!/bin/sh
+exit 0
+",
+        )
+        .expect("Failed to write bench_quick");
+        let bin_sleep = rootfs.join("bin/bench_sleep");
+        fs::write(
+            &bin_sleep,
+            "#!/bin/sh
+read dummy
+",
+        )
+        .expect("Failed to write bench_sleep");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_quick, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&bin_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let mut config = create_test_config(socket_path.clone(), rootfs);
+        config.max_sessions = 32;
+
+        let daemon = WarmDaemon::new(config).expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+
+        // 1. 16-command burst on 1 slot
+        let burst_start = std::time::Instant::now();
+        let barrier = Arc::new(Barrier::new(16));
+        let mut burst_threads = Vec::new();
+        for _i in 0..16 {
+            let sp = socket_path.clone();
+            let b = Arc::clone(&barrier);
+            burst_threads.push(thread::spawn(move || {
+                b.wait();
+                let req = ExecRequest {
+                    command: "/bin/sh".to_string(),
+                    args: vec!["/bin/bench_quick".to_string()],
+                    env: HashMap::new(),
+                    cwd: None,
+                    hardware_profile: None,
+                    session: None,
+                    freeze_after: None,
+                    detach: false,
+                };
+                exec_in_daemon(&sp, &req).expect("burst command failed")
+            }));
+        }
+        for t in burst_threads {
+            let resp = t.join().unwrap();
+            assert_eq!(resp.exit_code, 0);
+        }
+        let burst_duration = burst_start.elapsed();
+        let burst_per_cmd = burst_duration.as_micros() as f64 / 16.0;
+        println!(
+            "MEASUREMENT: 16-command burst total: {:?}, per command: {:.2} µs ({:.2} ms)",
+            burst_duration,
+            burst_per_cmd,
+            burst_per_cmd / 1000.0
+        );
+
+        // 2. 16 sessions on 1 daemon
+        let session_start = std::time::Instant::now();
+        let p = std::process::id();
+        let mut session_names = Vec::new();
+        for i in 0..16 {
+            let sname = format!("bench_sess_{}_{}", p, i);
+            let req = ExecRequest {
+                command: "/bin/sh".to_string(),
+                args: vec!["/bin/bench_sleep".to_string()],
+                env: HashMap::new(),
+                cwd: None,
+                hardware_profile: None,
+                session: Some(sname.clone()),
+                freeze_after: None,
+                detach: true,
+            };
+            let resp = exec_in_daemon(&socket_path, &req).expect("session create failed");
+            assert_eq!(resp.exit_code, 0);
+            session_names.push(sname);
+        }
+        let session_creation_duration = session_start.elapsed();
+        let per_session_us = session_creation_duration.as_micros() as f64 / 16.0;
+        println!(
+            "MEASUREMENT: 16 sessions created in: {:?}, per session: {:.2} µs ({:.2} ms)",
+            session_creation_duration,
+            per_session_us,
+            per_session_us / 1000.0
+        );
+
+        // 3. Pause / Unpause latency
+        let target_sess = &session_names[0];
+        let pause_start = std::time::Instant::now();
+        let _ = crate::daemon::freeze_session(&socket_path, target_sess);
+        let pause_elapsed = pause_start.elapsed();
+
+        let unpause_start = std::time::Instant::now();
+        let _ = crate::daemon::unfreeze_session(&socket_path, target_sess);
+        let unpause_elapsed = unpause_start.elapsed();
+        println!(
+            "MEASUREMENT: pause latency: {:?}, unpause latency: {:?}",
+            pause_elapsed, unpause_elapsed
+        );
+
+        // 4. Attach-while-another-runs latency
+        let attach_start = std::time::Instant::now();
+        let mut stream = UnixStream::connect(&socket_path).expect("Failed to connect");
+        let attach_msg = Message::new(MessageType::Attach, target_sess.as_bytes().to_vec());
+        write_message(&mut stream, &attach_msg).expect("Failed to write attach");
+        let mut fds = Vec::new();
+        let attach_resp =
+            read_message_with_fds(&stream, &mut fds).expect("Failed to read attach response");
+        assert_eq!(attach_resp.msg_type, MessageType::Attach);
+        assert!(!fds.is_empty());
+        let _relay = unsafe { UnixStream::from_raw_fd(fds[0]) };
+        let attach_elapsed = attach_start.elapsed();
+        println!(
+            "MEASUREMENT: attach-while-15-other-sessions-run latency: {:?}",
+            attach_elapsed
+        );
+
+        // Cleanup
+        drop(_relay);
+        drop(stream);
+        for sname in &session_names {
+            crate::commands::session::kill(sname).ok();
+            let _ = SessionStore::delete_session(sname);
+        }
+
+        shutdown_daemon(&socket_path, handle);
     }
 }
