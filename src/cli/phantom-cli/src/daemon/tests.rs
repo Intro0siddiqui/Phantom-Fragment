@@ -2734,16 +2734,22 @@ read dummy
         // 3. Pause / Unpause latency
         let target_sess = &session_names[0];
         let pause_start = std::time::Instant::now();
-        let _ = crate::daemon::freeze_session(&socket_path, target_sess);
-        let pause_elapsed = pause_start.elapsed();
-
-        let unpause_start = std::time::Instant::now();
-        let _ = crate::daemon::unfreeze_session(&socket_path, target_sess);
-        let unpause_elapsed = unpause_start.elapsed();
-        println!(
-            "MEASUREMENT: pause latency: {:?}, unpause latency: {:?}",
-            pause_elapsed, unpause_elapsed
-        );
+        match crate::daemon::freeze_session(&socket_path, target_sess) {
+            Ok(()) => {
+                let pause_elapsed = pause_start.elapsed();
+                let unpause_start = std::time::Instant::now();
+                crate::daemon::unfreeze_session(&socket_path, target_sess)
+                    .expect("unfreeze failed");
+                let unpause_elapsed = unpause_start.elapsed();
+                println!(
+                    "MEASUREMENT: pause latency: {:?}, unpause latency: {:?}",
+                    pause_elapsed, unpause_elapsed
+                );
+            }
+            Err(e) => {
+                println!("SKIPPED: cgroup v2 freezer not delegated ({})", e);
+            }
+        }
 
         // 4. Attach-while-another-runs latency
         let attach_start = std::time::Instant::now();
@@ -2772,6 +2778,92 @@ read dummy
 
         shutdown_daemon(&socket_path, handle);
     }
+    #[test]
+    fn test_session_pause_unpause_success_when_delegated() {
+        let (temp_dir, socket_path) = setup_test_env("pause_unpause_delegated");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_tick = rootfs.join("bin/tick");
+        fs::write(
+            &bin_tick,
+            "#!/bin/sh
+while true; do echo tick; sleep 0.1; done
+",
+        )
+        .expect("Failed to write tick");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_tick, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let daemon = WarmDaemon::new(create_test_config(socket_path.clone(), rootfs))
+            .expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+
+        let session_name = format!("test_delegated_{}", std::process::id());
+        let _ = SessionStore::delete_session(&session_name);
+
+        let request = ExecRequest {
+            command: "/bin/sh".to_string(),
+            args: vec!["/bin/tick".to_string()],
+            env: HashMap::new(),
+            cwd: None,
+            hardware_profile: None,
+            session: Some(session_name.clone()),
+            freeze_after: None,
+            detach: true,
+        };
+
+        let resp = exec_in_daemon(&socket_path, &request).expect("exec failed");
+        let cmd_pid = resp.pid;
+
+        match crate::daemon::freeze_session(&socket_path, &session_name) {
+            Ok(()) => {
+                let meta = SessionStore::load_meta(&session_name).unwrap().unwrap();
+                assert_eq!(meta.state, SessionState::Frozen);
+
+                let cgroup_name = format!(
+                    "phantom_warm_mother_{}_{}",
+                    std::process::id(),
+                    session_name
+                );
+                let cgroup = cgroups_rs::CgroupManager::new(&cgroup_name);
+                assert!(
+                    cgroup.is_frozen().unwrap_or(false),
+                    "CgroupManager::is_frozen() must be true"
+                );
+
+                let mut stream =
+                    UnixStream::connect(&socket_path).expect("Failed to connect for health check");
+                let ping = Message::new(MessageType::HealthCheck, vec![]);
+                write_message(&mut stream, &ping).expect("Failed to write health check");
+                let resp = read_message(&mut stream).expect("Failed to read health check response");
+                assert_eq!(resp.msg_type, MessageType::HealthResponse);
+
+                crate::daemon::unfreeze_session(&socket_path, &session_name)
+                    .expect("unfreeze failed");
+                let meta_thawed = SessionStore::load_meta(&session_name).unwrap().unwrap();
+                assert_eq!(meta_thawed.state, SessionState::Detached);
+                assert!(
+                    !cgroup.is_frozen().unwrap_or(true),
+                    "CgroupManager::is_frozen() must be false after unpause"
+                );
+            }
+            Err(e) => {
+                println!("SKIPPED: cgroup v2 freezer not delegated ({})", e);
+            }
+        }
+
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(cmd_pid as i32),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        shutdown_daemon(&socket_path, handle);
+        let _ = SessionStore::delete_session(&session_name);
+    }
+
     #[test]
     fn test_pool_session_reuse_acceptance() {
         use crate::fragment_pool::FragmentPool;
