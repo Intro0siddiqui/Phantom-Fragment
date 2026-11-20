@@ -14,7 +14,7 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 - **Named sandboxed sessions** (`phantom session create|list|attach|pause|unpause|kill`):
   Persistent named fragment sessions that keep running after client disconnect.
   - Explicit session pause and unpause verbs (`phantom session pause <name>` / `unpause <name>`)
-    using cgroups v2 `cgroup.freeze` with read-back verification (327 µs pause, 256 µs unpause latency).
+    using cgroups v2 `cgroup.freeze` with read-back verification (latency unmeasured on unprivileged host; requires cgroup v2 freezer delegation).
   - Concurrent connection handling in warm daemon (`Arc<DaemonState>`), allowing
     attach, list, pause, unpause, and health requests without blocking on running commands.
   - Protocol v2 with `Attach`, `Detach`, `SessionList`, `SessionListResponse`, `Resize`,
@@ -52,12 +52,12 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 ### Changed
 - **Mother concurrency (B1)**: warm daemon spawns dedicated mother processes per session
   with per-session socket pairs, waiter threads, and cgroup naming (`phantom_warm_mother_<daemon_id>_<session>`),
-  eliminating the single-command bottleneck (D5). Bounded by `--max-sessions` (default 16).
-  Measured performance:
-  - 16-command burst on 1 slot: 38.86 ms total (2.43 ms per command).
-  - 16 sessions created on 1 daemon: 88.83 ms total (5.55 ms per session).
-  - Pause latency: 327 µs; Unpause latency: 256 µs.
-  - Attach while 15 other sessions run: 1.03 ms.
+  supporting concurrent sessions per daemon bounded by `--max-sessions` (set at `warm create`, default 16).
+  Measured performance (isolated daemon harness, single-slot daemon):
+  - 16 concurrent Exec RPCs to one daemon: 17.98 ms total (1.12 ms per RPC).
+  - 16 sessions created on 1 daemon: 44.88 ms total (2.80 ms per session).
+  - Pause/unpause latency: unmeasured on unprivileged host (requires delegated cgroups v2).
+  - Attach while 15 other sessions run: 390 µs.
 - **Execution taxonomy**: two start tiers, cold and warm (mother fragment), plus one
   persistence feature (sessions) that is not a tier. Sessions implement live execution +
   `attach` (rung 1) and idle/manual `pause` (rung 1.5); checkpoint/restore (rung 2) remains absent.

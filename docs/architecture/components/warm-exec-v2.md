@@ -53,9 +53,9 @@ Three rungs, increasing cost and capability:
 
 1. **Live + attach** — the fragment keeps running after the client disconnects; `attach`
    connects again, proxies the pty, and detaches without killing it. No snapshot: it dies
-   with the host. Supported with per-session mother parallelism up to `--max-sessions`.
+   with the host. Supported with per-session mother parallelism up to `--max-sessions` (set at `warm create`, default 16).
 2. **Pause / Freeze** — `cgroup.freeze` via `phantom session pause <name>` (rung-1.5 verb)
-   or `--freeze-after <secs>`: 0% CPU, stopped address space, instant unpause (~256 µs).
+   or `--freeze-after <secs>`: 0% CPU, stopped address space. Pause latency unmeasured on unprivileged host (requires delegated cgroups v2 permissions).
    Still no host survival, and no trusted blob to validate.
 3. **Checkpoint** — CRIU or equivalent writes process state to disk: survives a reboot,
    is copyable, and is the only rung where "save" means what people assume. Tens of ms to
@@ -121,7 +121,7 @@ and it is skipped whenever a security policy is requested. The name is historica
 
 | Limitation | Impact |
 |---|---|
-| Mother concurrency bounded by `--max-sessions` | A single warm daemon can run multiple concurrent sessions up to `--max-sessions` (default 16); requests exceeding the limit are rejected |
+| Mother concurrency bounded by `--max-sessions` | A single warm daemon can run multiple concurrent sessions up to `--max-sessions` (set at `warm create`, default 16); requests exceeding the limit are rejected |
 | Pause needs delegated cgroup v2 | `phantom session pause` and `--freeze-after` require write access to `/sys/fs/cgroup/cgroup.freeze`; without delegated cgroups v2, pause requests are refused |
 | Pty output is merged | With a terminal, stdout and stderr are one stream, as in `docker run -t` |
 | No semi mother | Every pool pays full image setup, even for images used only briefly |

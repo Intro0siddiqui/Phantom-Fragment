@@ -401,9 +401,9 @@ decisions D1-D16, and the resume design).
 - **Three rungs, increasing cost and capability**:
   1. **Live + attach** — the fragment stays running; the client connects, proxies the pty
      and can disconnect without killing it. No snapshot; dies with the host daemon. Supported
-     with per-session mother parallelism up to `--max-sessions` (default 16).
+     with per-session mother parallelism up to `--max-sessions` (default 16, set at `warm create`).
   2. **Pause / Freeze** — `phantom session pause <name>` and `unpause <name>` via cgroups v2
-     `cgroup.freeze` (read-back verified): 0% CPU, stopped address space, ~256 µs unpause latency.
+     `cgroup.freeze` (read-back verified): 0% CPU, stopped address space. Pause latency unmeasured on unprivileged host (requires delegated cgroups v2 permissions).
      Requires delegated cgroups v2 permissions. Idle sessions can freeze automatically via `--freeze-after <secs>`.
   3. **Checkpoint** — CRIU or equivalent writes process state to disk: survives reboot,
      copyable, the only rung where "save" means what people think it means. Tens of ms to
@@ -421,7 +421,7 @@ decisions D1-D16, and the resume design).
 |------|---------|--------|-------------|
 | **Cold** | `phantom run alpine` | ✅ Working | ~3.1 ms measured |
 | **Warm** | `phantom run --warm alpine` | 🚧 Beta/Experimental | ~3.1 ms measured; 11.8 ms (pool 1) / 10.9 ms (pool 4) in a 16-command burst vs 12.6 ms cold; falls back to cold if no slot is free |
-| **Resume / sessions** | `phantom session <cmd>` | 🚧 Beta/Partial | Rung 1 (attach/detach) + Rung 1.5 (pause/unpause: ~327 µs pause, ~256 µs unpause; 16 sessions in ~88 ms) |
+| **Resume / sessions** | `phantom session <cmd>` | 🚧 Beta/Partial | Rung 1 (attach/detach) + Rung 1.5 (pause/unpause: latency unmeasured on unprivileged host; 16 sessions created in ~45 ms on 1 daemon; up to `max_sessions` per daemon) |
 | **`--zygote` spawn accelerator** | `phantom run --zygote alpine` | 🚧 Beta/Experimental | Sub-ms spawn in benchmarks; no security stack; falls back to cold |
 
 **Note**: `--zygote` is a pre-fork spawn accelerator wired into `phantom run --zygote`. It
@@ -431,7 +431,7 @@ nothing implements resume today. The warm fragment daemon (Tier 2) is in beta/ex
 status: Phase 1 correctness (chroot, security stack, setsid, health probe, Landlock TSYNC)
 and Phase 3.4/3.5 (pre-sandboxed mother fragment, profile binding) have landed; stdio
 handoff (D2), a client-owned pty (D15), the cold namespace set plus procfs (D16), signal
-relay and slot-lease reclaim are implemented. Per-session mother parallelism has eliminated the single command bottleneck (D5), allowing up to `--max-sessions` concurrent sessions per daemon. Semi-mother remains open.
+relay and slot-lease reclaim are implemented. Per-session mother parallelism supports concurrent execution per daemon, bounded by `max_sessions` (default 16, set at `warm create`). Semi-mother remains open.
 
 See `docs/architecture/components/warm-exec-v2.md` for full implementation details.
 

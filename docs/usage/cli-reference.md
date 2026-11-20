@@ -117,14 +117,19 @@ their supervising daemon or host reboot; checkpoint/restore to disk is not imple
 ## `phantom warm`
 
 ```bash
-phantom warm create <image> [size] [-p profile]   # build a pool
-phantom warm list                                 # pools and their state
-phantom warm remove <image>                       # tear down (and kill the daemon)
-phantom warm                                      # benchmark mode
+phantom warm create <image> [size] [-p profile] [--max-sessions <n>]  # build a pool
+phantom warm list                                                     # pools and their state
+phantom warm remove <image>                                          # tear down (and kill the daemon)
+phantom warm                                                         # benchmark mode
 ```
 
 `-p` binds the profile at pool creation. A later `phantom run --warm -p <other>` is a hard
 error, not a silent downgrade to cold.
+
+`--max-sessions` (default 16) configures the maximum concurrent sessions per daemon slot.
+When creating a session, it consumes a slot entry in pool metadata; several sessions can
+share one daemon slot up to `--max-sessions`. Normal `phantom run --warm` skips any slot
+currently hosting active sessions, falling back to cold execution if all slots are occupied.
 
 ## Exit codes
 
