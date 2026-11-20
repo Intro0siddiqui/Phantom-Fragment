@@ -53,11 +53,11 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 - **Mother concurrency (B1)**: warm daemon spawns dedicated mother processes per session
   with per-session socket pairs, waiter threads, and cgroup naming (`phantom_warm_mother_<daemon_id>_<session>`),
   supporting concurrent sessions per daemon bounded by `--max-sessions` (set at `warm create`, default 16).
-  Measured performance (isolated daemon harness, single-slot daemon):
-  - 16 concurrent Exec RPCs to one daemon: 17.98 ms total (1.12 ms per RPC).
-  - 16 sessions created on 1 daemon: 44.88 ms total (2.80 ms per session).
+  Measured performance (isolated daemon harness, single-slot daemon, debug build, 4 runs; values are min–max):
+  - 16 concurrent Exec RPCs to one daemon: ~18–23 ms total (~1.1–1.4 ms per RPC).
+  - 16 sessions created on 1 daemon: ~32–40 ms total (~2.0–2.5 ms per session).
   - Pause/unpause latency: unmeasured on unprivileged host (requires delegated cgroups v2).
-  - Attach while 15 other sessions run: 390 µs.
+  - Attach while 15 other sessions run: ~0.2–0.5 ms (same runs).
 - **Execution taxonomy**: two start tiers, cold and warm (mother fragment), plus one
   persistence feature (sessions) that is not a tier. Sessions implement live execution +
   `attach` (rung 1) and idle/manual `pause` (rung 1.5); checkpoint/restore (rung 2) remains absent.

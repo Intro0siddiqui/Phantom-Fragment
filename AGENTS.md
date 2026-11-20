@@ -421,7 +421,7 @@ decisions D1-D16, and the resume design).
 |------|---------|--------|-------------|
 | **Cold** | `phantom run alpine` | ✅ Working | ~3.1 ms measured |
 | **Warm** | `phantom run --warm alpine` | 🚧 Beta/Experimental | ~3.1 ms measured; 11.8 ms (pool 1) / 10.9 ms (pool 4) in a 16-command burst vs 12.6 ms cold; falls back to cold if no slot is free |
-| **Resume / sessions** | `phantom session <cmd>` | 🚧 Beta/Partial | Rung 1 (attach/detach) + Rung 1.5 (pause/unpause: latency unmeasured on unprivileged host; 16 sessions created in ~45 ms on 1 daemon; up to `max_sessions` per daemon) |
+| **Resume / sessions** | `phantom session <cmd>` | 🚧 Beta/Partial | Rung 1 (attach/detach) + Rung 1.5 (pause/unpause: latency unmeasured on unprivileged host; 16 sessions in ~30–40 ms on 1 daemon; up to `max_sessions` per daemon) |
 | **`--zygote` spawn accelerator** | `phantom run --zygote alpine` | 🚧 Beta/Experimental | Sub-ms spawn in benchmarks; no security stack; falls back to cold |
 
 **Note**: `--zygote` is a pre-fork spawn accelerator wired into `phantom run --zygote`. It
