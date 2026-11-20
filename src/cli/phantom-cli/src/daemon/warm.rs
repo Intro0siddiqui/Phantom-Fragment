@@ -2614,10 +2614,7 @@ fn mother_waiter_loop(
         .fragment_pools()
         .join(&state.config.image);
     if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
-        let remaining = state.active_sessions.lock().unwrap().len();
-        if remaining == 0 {
-            let _ = pool.release_pid(std::process::id());
-        }
+        let _ = pool.release_session_pid(std::process::id(), &session_name);
     }
 
     if pty_master >= 0 {

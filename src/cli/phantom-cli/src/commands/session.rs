@@ -107,26 +107,27 @@ pub fn create(
     })?;
 
     let mut acquired = pool.acquire_session_pid(name);
-    if acquired.is_none() {
-        if let Some(slot) = pool.missing_slots().first().copied() {
+    if acquired.is_err() {
+        let mut refilled = false;
+        while let Some(slot) = pool.missing_slots().first().copied() {
             if let Ok(pid) = crate::commands::warm::refill_slot(&pool, slot) {
                 let _ = pool.register_pid(pid);
-                acquired = pool.acquire_session_pid(name);
+                refilled = true;
+            } else {
+                break;
             }
+        }
+        if refilled {
+            acquired = pool.acquire_session_pid(name);
         }
     }
 
-    let pid = acquired.ok_or_else(|| {
-        anyhow::anyhow!(
-            "Fragment pool for '{}' exhausted: no available daemons",
-            image
-        )
-    })?;
+    let pid = acquired?;
 
     let socket_path = match pool.socket_path_for_pid(pid) {
         Some(s) => s,
         None => {
-            let _ = pool.release_pid(pid);
+            let _ = pool.release_session_pid(pid, name);
             anyhow::bail!("No socket found for warm daemon PID {}", pid);
         }
     };
@@ -158,7 +159,7 @@ pub fn create(
     let resp = match exec_session_in_daemon(&socket_path, &request) {
         Ok(r) => r,
         Err(e) => {
-            let _ = pool.release_pid(pid);
+            let _ = pool.release_session_pid(pid, name);
             return Err(e);
         }
     };
@@ -266,7 +267,7 @@ pub fn kill(name: &str) -> Result<()> {
         .fragment_pools()
         .join(&meta.image);
     if let Ok(mut pool) = FragmentPool::load_from_path(&pool_path) {
-        let _ = pool.release_pid(meta.daemon_pid);
+        let _ = pool.release_session_pid(meta.daemon_pid, name);
     }
 
     let _ = store.remove(name);

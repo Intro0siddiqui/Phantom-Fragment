@@ -46,6 +46,33 @@ impl Drop for PoolLock {
     }
 }
 
+fn default_max_sessions() -> usize {
+    16
+}
+
+fn deserialize_sessions<'de, D>(
+    deserializer: D,
+) -> std::result::Result<HashMap<u32, Vec<String>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum SessionEntry {
+        One(String),
+        Many(Vec<String>),
+    }
+
+    let map = HashMap::<u32, SessionEntry>::deserialize(deserializer)?;
+    Ok(map
+        .into_iter()
+        .map(|(k, v)| match v {
+            SessionEntry::One(s) => (k, vec![s]),
+            SessionEntry::Many(v) => (k, v),
+        })
+        .collect())
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct FragmentPoolMeta {
     pub image: String,
@@ -72,9 +99,12 @@ pub struct FragmentPoolMeta {
     /// reclaim the slot instead of shrinking the pool permanently.
     #[serde(default)]
     pub busy_leases: HashMap<u32, u32>,
-    /// Daemons currently hosting active sessions: daemon pid -> session name
-    #[serde(default)]
-    pub sessions: HashMap<u32, String>,
+    /// Daemons currently hosting active sessions: daemon pid -> session names
+    #[serde(default, deserialize_with = "deserialize_sessions")]
+    pub sessions: HashMap<u32, Vec<String>>,
+    /// Maximum concurrent sessions per daemon (default: 16)
+    #[serde(default = "default_max_sessions")]
+    pub max_sessions: usize,
 }
 
 pub struct FragmentPool {
@@ -88,6 +118,7 @@ impl FragmentPool {
         rootfs_path: String,
         pids: Vec<u32>,
         profile: String,
+        max_sessions: usize,
     ) -> Result<Self> {
         let pool_path = pool_dir(&image);
 
@@ -115,6 +146,7 @@ impl FragmentPool {
             profile: Some(profile),
             busy_leases: HashMap::new(),
             sessions: HashMap::new(),
+            max_sessions,
         };
         let pool = Self { pool_path, meta };
         pool.save()?;
@@ -160,12 +192,43 @@ impl FragmentPool {
 
         self.reload_locked();
 
+        // If this daemon is hosting active sessions, do not return it to available_pids
+        if self.meta.sessions.get(&pid).map_or(0, |v| v.len()) > 0 {
+            return Ok(());
+        }
+
         self.meta.busy_leases.remove(&pid);
         self.meta.sessions.remove(&pid);
         if let Some(pos) = self.meta.busy_pids.iter().position(|&p| p == pid) {
             self.meta.busy_pids.remove(pos);
             self.meta.available_pids.push(pid);
             self.update_last_used();
+            self.save_locked()?;
+        }
+        Ok(())
+    }
+
+    /// Release one session lease from a daemon.
+    ///
+    /// Removes the session name from the daemon's active sessions list.
+    /// Only returns the daemon slot to `available_pids` when its sessions list becomes empty.
+    pub fn release_session_pid(&mut self, daemon_pid: u32, session_name: &str) -> Result<()> {
+        let lock_path = self.pool_path.join(".meta.lock");
+        let _lock = PoolLock::acquire(&lock_path)?;
+
+        self.reload_locked();
+
+        if let Some(sessions) = self.meta.sessions.get_mut(&daemon_pid) {
+            sessions.retain(|name| name != session_name);
+            if sessions.is_empty() {
+                self.meta.sessions.remove(&daemon_pid);
+                self.meta.busy_leases.remove(&daemon_pid);
+                if let Some(pos) = self.meta.busy_pids.iter().position(|&p| p == daemon_pid) {
+                    self.meta.busy_pids.remove(pos);
+                    self.meta.available_pids.push(daemon_pid);
+                    self.update_last_used();
+                }
+            }
             self.save_locked()?;
         }
         Ok(())
@@ -236,31 +299,32 @@ impl FragmentPool {
         let _lock = PoolLock::acquire(&lock_path).ok()?;
 
         self.reload_locked();
-        self.acquire_pid_inner(None)
+        self.acquire_pid_inner()
     }
 
-    /// Acquire a pool slot exclusively for a named session.
-    /// The lease holder is recorded as the daemon PID itself, and the slot is
-    /// recorded in `self.meta.sessions` so normal `run --warm` never reclaims or acquires it.
-    pub fn acquire_session_pid(&mut self, session_name: &str) -> Option<u32> {
+    /// Acquire a pool slot for a named session.
+    ///
+    /// Pass 1: find an active daemon currently hosting sessions with capacity available
+    ///         (`sessions[pid].len() < meta.max_sessions`) and a responsive socket.
+    /// Pass 2: acquire a free slot from `available_pids`.
+    /// Failure: if all slots are at `max_sessions`, returns specific error:
+    ///          "all N slots at max_sessions (M); raise it with warm create --max-sessions".
+    pub fn acquire_session_pid(&mut self, session_name: &str) -> Result<u32> {
         let lock_path = self.pool_path.join(".meta.lock");
-        let _lock = PoolLock::acquire(&lock_path).ok()?;
+        let _lock = PoolLock::acquire(&lock_path)?;
 
         self.reload_locked();
-        self.acquire_pid_inner(Some(session_name))
+        self.acquire_session_pid_inner(session_name)
     }
 
-    /// Inner slot acquisition while .meta.lock is guaranteed held
-    fn acquire_pid_inner(&mut self, for_session: Option<&str>) -> Option<u32> {
-        // Reclaim slots whose client died mid-request. Without this a SIGKILLed
-        // `phantom run --warm` would shrink the pool by one slot forever.
-        // Slots belonging to active sessions are never reclaimed by client death.
+    fn acquire_session_pid_inner(&mut self, session_name: &str) -> Result<u32> {
+        // Stale lease cleanup: never reclaim daemons with active sessions
         let stale: Vec<u32> = self
             .meta
             .busy_leases
             .iter()
             .filter(|(daemon, client)| {
-                if self.meta.sessions.contains_key(daemon) {
+                if self.meta.sessions.get(daemon).map_or(0, |v| v.len()) > 0 {
                     return false;
                 }
                 !is_process_alive(**client)
@@ -279,22 +343,49 @@ impl FragmentPool {
             }
         }
 
-        // Try to acquire a live PID whose own socket is healthy
+        // Pass 1: a healthy daemon with sessions[pid].len() < meta.max_sessions and a live socket
+        for &pid in &self.meta.busy_pids {
+            let session_count = self.meta.sessions.get(&pid).map_or(0, |v| v.len());
+            if session_count > 0 && session_count < self.meta.max_sessions {
+                let mut healthy = is_process_alive(pid);
+                if healthy {
+                    match self.socket_path_for_pid(pid) {
+                        Some(socket) => {
+                            if !crate::daemon::ping_daemon(&socket).unwrap_or(false) {
+                                healthy = false;
+                            }
+                        }
+                        None => {
+                            healthy = false;
+                        }
+                    }
+                }
+                if healthy {
+                    self.meta
+                        .sessions
+                        .entry(pid)
+                        .or_default()
+                        .push(session_name.to_string());
+                    self.meta.busy_leases.insert(pid, pid);
+                    self.update_last_used();
+                    self.save_locked()?;
+                    return Ok(pid);
+                }
+            }
+        }
+
+        // Pass 2: a free slot from available_pids
         while let Some(pid) = self.meta.available_pids.pop() {
-            // Never hand out a slot currently hosting a session
-            if self.meta.sessions.contains_key(&pid) {
+            if self.meta.sessions.get(&pid).map_or(0, |v| v.len()) > 0 {
                 continue;
             }
 
             let mut is_healthy = is_process_alive(pid);
-
             if is_healthy {
                 match self.socket_path_for_pid(pid) {
                     Some(socket) => {
-                        if let Ok(responsive) = crate::daemon::ping_daemon(&socket) {
-                            if !responsive {
-                                is_healthy = false;
-                            }
+                        if !crate::daemon::ping_daemon(&socket).unwrap_or(false) {
+                            is_healthy = false;
                         }
                     }
                     None => {
@@ -306,13 +397,95 @@ impl FragmentPool {
 
             if is_healthy {
                 self.meta.busy_pids.push(pid);
-                if let Some(session_name) = for_session {
-                    // For sessions: lease holder is the daemon PID itself
-                    self.meta.busy_leases.insert(pid, pid);
-                    self.meta.sessions.insert(pid, session_name.to_string());
-                } else {
-                    self.meta.busy_leases.insert(pid, std::process::id());
+                self.meta.busy_leases.insert(pid, pid);
+                self.meta
+                    .sessions
+                    .entry(pid)
+                    .or_default()
+                    .push(session_name.to_string());
+                self.update_last_used();
+                self.save_locked()?;
+                return Ok(pid);
+            } else {
+                log::warn!("Daemon PID {} is dead/unresponsive, purging from pool", pid);
+                let _ = nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid as i32),
+                    nix::sys::signal::Signal::SIGKILL,
+                );
+                self.save_locked()?;
+            }
+        }
+
+        // Neither pass found a slot: check if all slots are at max_sessions
+        let slots_at_max = self
+            .meta
+            .sessions
+            .values()
+            .filter(|v| v.len() >= self.meta.max_sessions)
+            .count();
+        if self.meta.pool_size > 0 && slots_at_max >= self.meta.pool_size {
+            anyhow::bail!(
+                "all {} slots at max_sessions ({}); raise it with warm create --max-sessions",
+                self.meta.pool_size,
+                self.meta.max_sessions
+            );
+        }
+
+        anyhow::bail!(
+            "Fragment pool for '{}' exhausted: no available daemons",
+            self.meta.image
+        )
+    }
+
+    /// Inner slot acquisition for normal warm runs while .meta.lock is guaranteed held
+    fn acquire_pid_inner(&mut self) -> Option<u32> {
+        let stale: Vec<u32> = self
+            .meta
+            .busy_leases
+            .iter()
+            .filter(|(daemon, client)| {
+                if self.meta.sessions.get(daemon).map_or(0, |v| v.len()) > 0 {
+                    return false;
                 }
+                !is_process_alive(**client)
+            })
+            .map(|(daemon, _)| *daemon)
+            .collect();
+        for daemon_pid in stale {
+            log::warn!(
+                "Reclaiming warm slot {} (its client exited without releasing)",
+                daemon_pid
+            );
+            self.meta.busy_leases.remove(&daemon_pid);
+            if let Some(pos) = self.meta.busy_pids.iter().position(|&p| p == daemon_pid) {
+                self.meta.busy_pids.remove(pos);
+                self.meta.available_pids.push(daemon_pid);
+            }
+        }
+
+        while let Some(pid) = self.meta.available_pids.pop() {
+            if self.meta.sessions.get(&pid).map_or(0, |v| v.len()) > 0 {
+                continue;
+            }
+
+            let mut is_healthy = is_process_alive(pid);
+            if is_healthy {
+                match self.socket_path_for_pid(pid) {
+                    Some(socket) => {
+                        if !crate::daemon::ping_daemon(&socket).unwrap_or(false) {
+                            is_healthy = false;
+                        }
+                    }
+                    None => {
+                        log::warn!("No socket found for daemon PID {}, purging from pool", pid);
+                        is_healthy = false;
+                    }
+                }
+            }
+
+            if is_healthy {
+                self.meta.busy_pids.push(pid);
+                self.meta.busy_leases.insert(pid, std::process::id());
                 self.update_last_used();
                 let _ = self.save_locked();
                 return Some(pid);
@@ -518,6 +691,7 @@ mod tests {
             profile: Some("sandbox".to_string()),
             busy_leases: HashMap::new(),
             sessions: HashMap::new(),
+            max_sessions: 16,
         }
     }
 
@@ -588,6 +762,25 @@ mod tests {
     }
 
     /// Minimal stand-in for a warm daemon: answers one health check, then exits.
+    fn spawn_fake_daemon_multi(socket: PathBuf, mut count: usize) -> std::thread::JoinHandle<()> {
+        use crate::daemon::{read_message, write_message, Message, MessageType};
+
+        let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+        std::thread::spawn(move || {
+            while count > 0 {
+                if let Ok((mut stream, _)) = listener.accept() {
+                    let _ = read_message(&mut stream);
+                    let _ = write_message(
+                        &mut stream,
+                        &Message::new(MessageType::HealthResponse, vec![]),
+                    );
+                    count -= 1;
+                } else {
+                    break;
+                }
+            }
+        })
+    }
     fn spawn_fake_daemon(socket: PathBuf) -> std::thread::JoinHandle<()> {
         use crate::daemon::{read_message, write_message, Message, MessageType};
 
@@ -812,18 +1005,126 @@ mod tests {
         let meta = test_meta(vec![daemon_pid]);
         let mut pool = FragmentPool::with_meta(dir.clone(), meta);
 
-        assert_eq!(pool.acquire_session_pid("my-session"), Some(daemon_pid));
+        assert_eq!(pool.acquire_session_pid("my-session").unwrap(), daemon_pid);
         assert_eq!(pool.meta.busy_leases.get(&daemon_pid), Some(&daemon_pid));
         assert_eq!(
             pool.meta.sessions.get(&daemon_pid),
-            Some(&"my-session".to_string())
+            Some(&vec!["my-session".to_string()])
         );
 
         // Normal acquire must now return None because the slot is reserved for the session
         assert_eq!(pool.acquire_pid(), None);
 
-        // Releasing the PID removes it from sessions and returns it to available_pids
-        pool.release_pid(daemon_pid).unwrap();
+        // Releasing the session removes it and returns slot to available_pids
+        pool.release_session_pid(daemon_pid, "my-session").unwrap();
+        assert!(!pool.meta.sessions.contains_key(&daemon_pid));
+        assert!(pool.meta.available_pids.contains(&daemon_pid));
+
+        let _ = handle.join();
+    }
+
+    #[test]
+    fn test_deserialize_sessions_backward_compat() {
+        // Legacy format: pid -> String
+        let legacy_json = r#"{
+            "image": "alpine",
+            "rootfs_path": "/tmp/rootfs",
+            "pool_size": 1,
+            "available_pids": [],
+            "busy_pids": [100],
+            "created_at": 0,
+            "last_used": 0,
+            "sessions": {"100": "legacy_session"}
+        }"#;
+        let meta: FragmentPoolMeta = serde_json::from_str(legacy_json).unwrap();
+        assert_eq!(meta.max_sessions, 16);
+        assert_eq!(
+            meta.sessions.get(&100),
+            Some(&vec!["legacy_session".to_string()])
+        );
+
+        // New format: pid -> Vec<String>
+        let new_json = r#"{
+            "image": "alpine",
+            "rootfs_path": "/tmp/rootfs",
+            "pool_size": 1,
+            "available_pids": [],
+            "busy_pids": [100],
+            "created_at": 0,
+            "last_used": 0,
+            "max_sessions": 4,
+            "sessions": {"100": ["s1", "s2"]}
+        }"#;
+        let meta2: FragmentPoolMeta = serde_json::from_str(new_json).unwrap();
+        assert_eq!(meta2.max_sessions, 4);
+        assert_eq!(
+            meta2.sessions.get(&100),
+            Some(&vec!["s1".to_string(), "s2".to_string()])
+        );
+    }
+
+    #[test]
+    fn test_session_pool_reuse_and_max_sessions_limit() {
+        let temp_dir = TempDir::new().unwrap();
+        let dir = temp_dir.path().to_path_buf();
+
+        let daemon_pid = std::process::id();
+        let socket = dir.join("daemon_0.sock");
+        let handle = spawn_fake_daemon_multi(socket.clone(), 3);
+        fs::write(dir.join("daemon_0.pid"), daemon_pid.to_string()).unwrap();
+
+        let mut meta = test_meta(vec![daemon_pid]);
+        meta.max_sessions = 2;
+        let mut pool = FragmentPool::with_meta(dir.clone(), meta);
+
+        // First session acquires slot from available_pids
+        let p1 = pool.acquire_session_pid("s1").unwrap();
+        assert_eq!(p1, daemon_pid);
+        assert_eq!(pool.meta.busy_pids, vec![daemon_pid]);
+        assert!(pool.meta.available_pids.is_empty());
+        assert_eq!(
+            pool.meta.sessions.get(&daemon_pid),
+            Some(&vec!["s1".to_string()])
+        );
+
+        // Second session reuses the same daemon via Pass 1
+        let p2 = pool.acquire_session_pid("s2").unwrap();
+        assert_eq!(p2, daemon_pid);
+        assert_eq!(
+            pool.meta.sessions.get(&daemon_pid),
+            Some(&vec!["s1".to_string(), "s2".to_string()])
+        );
+
+        // Normal acquire is refused
+        assert_eq!(pool.acquire_pid(), None);
+
+        // Third session exceeds max_sessions (2) on 1 slot -> fails with specific error
+        let err = pool.acquire_session_pid("s3").unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "all 1 slots at max_sessions (2); raise it with warm create --max-sessions"
+        );
+
+        // Killing/releasing s1 keeps s2 active and slot busy
+        pool.release_session_pid(daemon_pid, "s1").unwrap();
+        assert_eq!(
+            pool.meta.sessions.get(&daemon_pid),
+            Some(&vec!["s2".to_string()])
+        );
+        assert_eq!(pool.meta.busy_pids, vec![daemon_pid]);
+        assert!(pool.meta.available_pids.is_empty());
+
+        // Now capacity is freed (1 of 2), so s3 can be acquired!
+        let p3 = pool.acquire_session_pid("s3").unwrap();
+        assert_eq!(p3, daemon_pid);
+        assert_eq!(
+            pool.meta.sessions.get(&daemon_pid),
+            Some(&vec!["s2".to_string(), "s3".to_string()])
+        );
+
+        // Release remaining sessions -> slot returns to available_pids
+        pool.release_session_pid(daemon_pid, "s2").unwrap();
+        pool.release_session_pid(daemon_pid, "s3").unwrap();
         assert!(!pool.meta.sessions.contains_key(&daemon_pid));
         assert!(pool.meta.available_pids.contains(&daemon_pid));
 

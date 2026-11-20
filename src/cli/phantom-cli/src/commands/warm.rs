@@ -30,6 +30,9 @@ pub enum WarmCommands {
         /// Security profile bound to the pool's mother fragment
         #[arg(short = 'p', long, default_value = "sandbox")]
         profile: String,
+        /// Maximum concurrent sessions per daemon (default: 16)
+        #[arg(long, default_value_t = 16)]
+        max_sessions: usize,
     },
     /// List fragment pools (beta/experimental)
     List,
@@ -141,6 +144,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             supervise: _,
             zygote,
             profile,
+            max_sessions,
         } => {
             print_header("Create Fragment Pool (experimental)");
             print_divider_full();
@@ -175,7 +179,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             for i in 0..size {
                 let pid_file = pid_file_dir.join(format!("daemon_{}.pid", i));
 
-                match start_daemon_in_rootfs(&rootfs_path, &pid_file, &profile) {
+                match start_daemon_in_rootfs(&rootfs_path, &pid_file, &profile, max_sessions) {
                     Ok(pid) => {
                         println!("  {} Daemon {} started (PID: {})", "✓".green(), i, pid);
                         registered_pids.push(pid);
@@ -198,6 +202,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                 rootfs_str,
                 registered_pids.clone(),
                 profile.clone(),
+                max_sessions,
             )?;
 
             // Initialize zygote pool if requested
@@ -575,7 +580,8 @@ pub(crate) fn refill_slot(pool: &FragmentPool, slot: usize) -> Result<u32> {
     let pid_file = pool_path.join(format!("daemon_{}.pid", slot));
     let rootfs = PathBuf::from(&meta.rootfs_path);
 
-    let pid = start_daemon_in_rootfs(&rootfs, &pid_file, profile)?;
+    let max_sessions = meta.max_sessions;
+    let pid = start_daemon_in_rootfs(&rootfs, &pid_file, profile, max_sessions)?;
 
     // Two clients can race to rebuild the same slot. The pid file records the
     // winner, so the loser must not leave a second daemon running.
@@ -604,6 +610,7 @@ pub(crate) fn start_daemon_in_rootfs(
     rootfs_path: &Path,
     pid_file: &Path,
     profile: &str,
+    max_sessions: usize,
 ) -> Result<u32> {
     let pool_path = pid_file
         .parent()
@@ -640,7 +647,7 @@ pub(crate) fn start_daemon_in_rootfs(
         security_profile: profile.to_string(),
         mother_name: profile.to_string(),
         image: image_name.to_string(),
-        max_sessions: 16,
+        max_sessions,
     };
 
     // Start the daemon in background

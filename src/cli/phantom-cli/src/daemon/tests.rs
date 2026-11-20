@@ -2772,4 +2772,286 @@ read dummy
 
         shutdown_daemon(&socket_path, handle);
     }
+    #[test]
+    fn test_pool_session_reuse_acceptance() {
+        use crate::fragment_pool::FragmentPool;
+
+        let (temp_dir, socket_path) = setup_test_env("pool_reuse_acc");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_sleep = rootfs.join("bin/sleep_acc");
+        fs::write(
+            &bin_sleep,
+            "#!/bin/sh
+read dummy
+",
+        )
+        .expect("Failed to write sleep_acc");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let daemon_pid = std::process::id();
+        let unique_image = format!("acc_test_{}", daemon_pid);
+
+        let mut config = create_test_config(socket_path.clone(), rootfs);
+        config.max_sessions = 2;
+        config.image = unique_image.clone();
+
+        let daemon = WarmDaemon::new(config).expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+        let pool_dir = crate::config::PhantomPaths::new()
+            .fragment_pools()
+            .join(&unique_image);
+        fs::create_dir_all(&pool_dir).unwrap();
+
+        fs::write(pool_dir.join("daemon_0.pid"), daemon_pid.to_string()).unwrap();
+        let pool_sock = pool_dir.join("daemon_0.sock");
+        let _ = fs::remove_file(&pool_sock);
+        std::os::unix::fs::symlink(&socket_path, &pool_sock).unwrap();
+
+        let _pool = FragmentPool::new_with_pids(
+            unique_image.clone(),
+            "/tmp/rootfs".to_string(),
+            vec![daemon_pid],
+            "sandbox".to_string(),
+            2,
+        )
+        .unwrap();
+
+        let s1 = format!("acc_s1_{}", daemon_pid);
+        let s2 = format!("acc_s2_{}", daemon_pid);
+        let s3 = format!("acc_s3_{}", daemon_pid);
+
+        // 1. 1-slot pool: two session create calls succeed; both appear in session list; both commands alive
+        crate::commands::session::create(
+            &unique_image,
+            &["/bin/sh".to_string(), "/bin/sleep_acc".to_string()],
+            &s1,
+            "sandbox",
+            None,
+            true,
+        )
+        .expect("session 1 create must succeed");
+
+        crate::commands::session::create(
+            &unique_image,
+            &["/bin/sh".to_string(), "/bin/sleep_acc".to_string()],
+            &s2,
+            "sandbox",
+            None,
+            true,
+        )
+        .expect("session 2 create must succeed on same slot");
+
+        let store = SessionStore::new();
+        let list = store.list().expect("list failed");
+        let names: Vec<String> = list.into_iter().map(|s| s.name).collect();
+        assert!(names.contains(&s1), "s1 must be in session list");
+        assert!(names.contains(&s2), "s2 must be in session list");
+
+        let meta1 = store.load(&s1).unwrap().unwrap();
+        let meta2 = store.load(&s2).unwrap().unwrap();
+        assert!(
+            health_rs::is_process_alive(meta1.command_pid),
+            "s1 command must be alive"
+        );
+        assert!(
+            health_rs::is_process_alive(meta2.command_pid),
+            "s2 command must be alive"
+        );
+
+        // run --warm still falls back to cold: acquire_pid() returns None
+        let mut pool_check = FragmentPool::load(&unique_image).unwrap();
+        assert_eq!(
+            pool_check.acquire_pid(),
+            None,
+            "run --warm must not steal session slot"
+        );
+
+        // 2. With max_sessions = 2: third create is rejected with the specific message
+        let third_res = crate::commands::session::create(
+            &unique_image,
+            &["/bin/sh".to_string(), "/bin/sleep_acc".to_string()],
+            &s3,
+            "sandbox",
+            None,
+            true,
+        );
+        assert!(third_res.is_err(), "third create must be rejected");
+        let err_msg = third_res.unwrap_err().to_string();
+        assert!(
+            err_msg.contains(
+                "all 1 slots at max_sessions (2); raise it with warm create --max-sessions"
+            ),
+            "Error message must match specific message, got: {}",
+            err_msg
+        );
+
+        // 3. session kill one of two -> the other keeps running, slot stays busy, sessions still lists survivor
+        crate::commands::session::kill(&s1).expect("kill s1");
+        for _ in 0..50 {
+            if !health_rs::is_process_alive(meta1.command_pid) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(
+            !health_rs::is_process_alive(meta1.command_pid),
+            "s1 command must be dead"
+        );
+        assert!(
+            health_rs::is_process_alive(meta2.command_pid),
+            "s2 command must still be alive"
+        );
+
+        let pool_after_s1 = FragmentPool::load(&unique_image).unwrap();
+        assert!(
+            pool_after_s1.get_pool().busy_pids.contains(&daemon_pid),
+            "slot must stay busy"
+        );
+        assert_eq!(
+            pool_after_s1.get_pool().sessions.get(&daemon_pid),
+            Some(&vec![s2.clone()]),
+            "sessions must still list survivor s2"
+        );
+
+        // 4. Kill the last -> slot returns to available_pids
+        crate::commands::session::kill(&s2).expect("kill s2");
+        for _ in 0..50 {
+            if !health_rs::is_process_alive(meta2.command_pid) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        let pool_after_all = FragmentPool::load(&unique_image).unwrap();
+        assert!(
+            pool_after_all
+                .get_pool()
+                .available_pids
+                .contains(&daemon_pid),
+            "killing last session must return slot to available_pids"
+        );
+        assert!(
+            !pool_after_all.get_pool().sessions.contains_key(&daemon_pid),
+            "sessions map must be cleared for daemon"
+        );
+
+        // Cleanup
+        shutdown_daemon(&socket_path, handle);
+        let _ = fs::remove_dir_all(&pool_dir);
+        let _ = SessionStore::delete_session(&s1);
+        let _ = SessionStore::delete_session(&s2);
+        let _ = SessionStore::delete_session(&s3);
+    }
+
+    #[test]
+    fn test_pool_session_natural_exit() {
+        use crate::fragment_pool::FragmentPool;
+
+        let (temp_dir, socket_path) = setup_test_env("pool_nat_exit");
+        let rootfs = create_test_rootfs(&temp_dir);
+
+        let bin_exit = rootfs.join("bin/quick_exit");
+        fs::write(
+            &bin_exit,
+            "#!/bin/sh
+exit 0
+",
+        )
+        .expect("Failed to write quick_exit");
+        let bin_sleep = rootfs.join("bin/sleep_exit");
+        fs::write(
+            &bin_sleep,
+            "#!/bin/sh
+read dummy
+",
+        )
+        .expect("Failed to write sleep_exit");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&bin_exit, fs::Permissions::from_mode(0o755)).unwrap();
+            fs::set_permissions(&bin_sleep, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+
+        let daemon_pid = std::process::id();
+        let unique_image = format!("nat_test_{}", daemon_pid);
+
+        let mut config = create_test_config(socket_path.clone(), rootfs);
+        config.max_sessions = 2;
+        config.image = unique_image.clone();
+
+        let daemon = WarmDaemon::new(config).expect("Failed to create daemon");
+        let handle = start_daemon_background_thread(daemon);
+        wait_for_socket(&socket_path, 1000).expect("Socket should be available");
+        let pool_dir = crate::config::PhantomPaths::new()
+            .fragment_pools()
+            .join(&unique_image);
+        fs::create_dir_all(&pool_dir).unwrap();
+
+        fs::write(pool_dir.join("daemon_0.pid"), daemon_pid.to_string()).unwrap();
+        let pool_sock = pool_dir.join("daemon_0.sock");
+        let _ = fs::remove_file(&pool_sock);
+        std::os::unix::fs::symlink(&socket_path, &pool_sock).unwrap();
+
+        let _pool = FragmentPool::new_with_pids(
+            unique_image.clone(),
+            "/tmp/rootfs".to_string(),
+            vec![daemon_pid],
+            "sandbox".to_string(),
+            2,
+        )
+        .unwrap();
+
+        let s1 = format!("nat_s1_{}", daemon_pid);
+        let s2 = format!("nat_s2_{}", daemon_pid);
+
+        // Create s2 first (sleeper)
+        crate::commands::session::create(
+            &unique_image,
+            &["/bin/sh".to_string(), "/bin/sleep_exit".to_string()],
+            &s2,
+            "sandbox",
+            None,
+            true,
+        )
+        .expect("session 2 create must succeed");
+
+        // Create s1 (quick exit)
+        crate::commands::session::create(
+            &unique_image,
+            &["/bin/sh".to_string(), "/bin/quick_exit".to_string()],
+            &s1,
+            "sandbox",
+            None,
+            true,
+        )
+        .expect("session 1 create must succeed");
+
+        // Wait for s1 to exit naturally
+        thread::sleep(Duration::from_millis(300));
+
+        let pool_check = FragmentPool::load(&unique_image).unwrap();
+        // s1 should disappear from sessions map, s2 should remain
+        assert_eq!(
+            pool_check.get_pool().sessions.get(&daemon_pid),
+            Some(&vec![s2.clone()]),
+            "Natural exit of s1 must leave s2 untouched in pool meta"
+        );
+        assert!(
+            pool_check.get_pool().busy_pids.contains(&daemon_pid),
+            "slot must remain busy while s2 lives"
+        );
+
+        // Clean up s2
+        crate::commands::session::kill(&s2).ok();
+        shutdown_daemon(&socket_path, handle);
+        let _ = fs::remove_dir_all(&pool_dir);
+        let _ = SessionStore::delete_session(&s1);
+        let _ = SessionStore::delete_session(&s2);
+    }
 }
