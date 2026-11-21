@@ -397,9 +397,10 @@ decisions D1-D16, and the resume design).
 ### Tier 2: Warm Fragments / Mother Fragments
 - **Command**: `phantom warm create alpine 3` then `phantom run --warm alpine <cmd>`
 - **Mechanism**: The daemon forks one long-lived, pre-sandboxed "mother fragment" at startup. The mother applies cgroup, userns/mount ns, chroot, tmpfs, Landlock, caps and seccomp **once**, then serves each request by forking and `exec`ing the child over a daemon↔mother socketpair. The security profile is bound at pool creation (`warm create -p`), and a mismatched `PHANTOM_PROFILE` is refused.
-- **Performance**: ~6.1 ms measured on this host, the same as cold. Burst-edge numbers
-  from the earlier host (11.8/10.9/12.6 ms on pools of 1/4) are historical; `warm create`
-  23.9 ms and self-heal 28.1 ms are unmeasured here.
+- **Performance**: ~6.1 ms measured on this host, the same as cold. Measured burst wall:
+  16 concurrent `run --warm alpine true` ~21 ms on a pool of 1, ~24 ms on a pool of 4
+  (samples 21/20 and 24/20); the wall is dominated by the cold fallbacks of the extra slots.
+  `warm create` 23.9 ms and self-heal 28.1 ms are unmeasured here.
 - **Use Case**: Moving setup latency to pool-creation time, which only pays off when that setup is expensive (a large image or a heavy policy). For `alpine` it does not pay off today.
 - **Status**: 🚧 **Beta/Experimental** - Mother is pre-sandboxed (Phase 3.4/3.5) with the cold namespace set and procfs; stdio is passed over the socket (a client-owned pty when interactive), signals are relayed and dead-client slots are reclaimed. One command per fragment at a time (D5).
 
@@ -433,7 +434,7 @@ decisions D1-D16, and the resume design).
 | Tier | Command | Status | Performance |
 |------|---------|--------|-------------|
 | **Cold** | `phantom run alpine` | ✅ Working | ~5.9 ms measured on this host (release, 40 samples) |
-| **Warm** | `phantom run --warm alpine` | 🚧 Beta/Experimental | ~6.1 ms measured on this host; burst-edge numbers from the earlier host are historical; falls back to cold if no slot is free |
+| **Warm** | `phantom run --warm alpine` | 🚧 Beta/Experimental | ~6.1 ms measured on this host; burst wall: ~21 ms pool of 1 / ~24 ms pool of 4; falls back to cold if no slot is free |
 | **Resume / sessions** | `phantom session <cmd>` | 🚧 Beta/Partial | Rung 1 (attach/detach) + Rung 1.5 (pause/unpause: latency unmeasured on unprivileged host; 16 sessions in ~30–40 ms on 1 daemon; up to `max_sessions` per daemon) |
 | **`--zygote` spawn accelerator** | `phantom run --zygote alpine` | 🚧 Beta/Experimental | Sub-ms spawn in benchmarks; no security stack; falls back to cold |
 
@@ -554,7 +555,7 @@ See `docs/architecture/components/warm-exec-v2.md` for full implementation detai
 | Tier | Command | Status | Performance |
 |------|---------|--------|-------------|
 | **Cold** | `phantom run alpine` | ✅ Working | ~5.9 ms measured on this host |
-| **Warm** | `phantom run --warm` | ⚠️ Beta | ~6.1 ms measured on this host; burst numbers from the earlier host are historical |
+| **Warm** | `phantom run --warm` | ⚠️ Beta | ~6.1 ms measured on this host; burst wall: ~21 ms pool of 1 / ~24 ms pool of 4 |
 | **Resume / sessions** | `phantom session` | 🚧 Beta/Partial | Rungs 1 + 1.5 implemented (attach + pause/unpause); checkpoint absent |
 | **`--zygote` spawn accelerator** | `phantom run --zygote` | ⚠️ Beta | Sub-ms spawn (benchmarks); no security stack; falls back to cold |
 

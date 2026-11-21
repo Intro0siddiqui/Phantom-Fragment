@@ -37,11 +37,13 @@ with image cache state, so treat the ratios as the signal, not the milliseconds.
 
 Warm is no longer faster than cold in single-run latency in a way you can rely on. Cold is
 now cheap enough that process startup dominates it, and the warm path pays two extra process
-hops and a socket round trip instead of the sandbox setup cold performs. In a 16-command burst,
-warm edges ahead of cold once hot-path lock contention and fsync are eliminated (12.6 ms cold
-versus 11.8 ms on a one-slot warm pool, 10.9 ms on four). Warm's one-time costs are `warm create`
-23.9 ms and a self-heal after a killed slot 28.1 ms. Treat warm as a feature that moves where the
-setup latency is paid, with modest throughput gains under burst.
+hops and a socket round trip instead of the sandbox setup cold performs. Measured burst on
+this host: 16 concurrent `true` take ~24 ms wall cold, ~21 ms on a one-slot warm pool and
+~24 ms on a four-slot pool (samples 24/20, 21/20, 24/20). The earlier host's warm/cold edge
+(11.8 ms pool 1 / 12.6 ms cold, 10.9 ms pool 4) is not reproduced here: the wall is dominated
+by cold fallbacks of the extra slots. Warm's one-time costs are `warm create` 23.9 ms and a
+self-heal after a killed slot 28.1 ms (unmeasured on this host). Treat warm as a feature that
+moves where the setup latency is paid.
 
 ## 🛠️ System Architecture
 

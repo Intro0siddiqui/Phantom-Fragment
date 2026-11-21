@@ -139,11 +139,12 @@ Release build, this host, `alpine` cached, command `true`, 40 samples, median
 | warm `run --warm alpine true` | 6.1 ms (3.9) |
 | overlay mount + umount (fragment user+mount ns, incl. mkdirs, 100 iters) | 0.12 ms (0.09) |
 
-Cold and warm are indistinguishable from each other. Burst timings from the earlier run on
-another host (11.8/10.9/12.6 ms on pools of 1/4, against 12.6 ms cold there) are historical
-and not re-measured here. The cold median is the median of 40 `phantom run alpine true`
-invocations timed around the whole process; the overlay number is the median of 100
-mount+umount cycles inside the fragment user+mount namespace.
+Cold and warm are indistinguishable from each other. Measured burst on this host: 16
+concurrent `phantom run alpine true` invocations — pool of 1: ~21 ms wall (samples 21, 20);
+pool of 4: ~24 ms wall (samples 24, 20); cold baseline: ~24 ms wall (samples 24, 20). The wall
+is dominated by the cold fallbacks of the extra slots. The cold median is the median of 40
+`phantom run alpine true` invocations timed around the whole process; the overlay number is
+the median of 100 mount+umount cycles inside the fragment user+mount namespace.
 
 
 ## Storage tiers
@@ -174,9 +175,12 @@ on-disk layer.
 of running it against the image: there is no silent fallback to shared-rootfs behavior.
 
 **Measured on this host** (release build, `alpine` cached): cold start 5.9 ms median,
-warm start 6.1 ms median, overlay mount + umount 0.12 ms median. `--upper-size 1` was
-verified to cap the run upper: a `dd` into it stops at ~1 MB. Unmeasured on this host:
-`phantom --version` latency and the burst timings from the earlier host.
+warm start 6.1 ms median, overlay mount + umount 0.12 ms median. Burst: 16 concurrent
+`run alpine true` ~24 ms wall (samples 24, 20); `run --warm alpine true` ~21 ms wall on a
+pool of 1 (samples 21, 20), ~24 ms on a pool of 4 (samples 24, 20). Rootless podman
+`run --rm alpine:latest true`: ~366 ms single run. `--upper-size 1` was verified to cap
+the run upper: a `dd` into it stops at ~1 MB. Unmeasured on this host: `phantom --version`
+latency.
 
 ### Key files
 
