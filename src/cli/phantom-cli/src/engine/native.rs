@@ -46,6 +46,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use crate::engine::sandbox::{
     apply_child_landlock, drop_child_capabilities, write_proc_file, ChildPolicy,
 };
+use crate::layer::{ChildLayer, LayerKind, LayerPaths};
 
 /// Host device nodes bind-mounted into the image's `/dev`.
 const DEV_BINDS: [&CStr; 6] = [
@@ -63,9 +64,21 @@ const SETUP_FAILED: i32 = 125;
 /// `prctl(2)` option that is not exported for linux-gnu by `libc`.
 const PR_SET_PDEATHSIG: libc::c_int = 1;
 
+/// The writable layer a cold run is given.
+pub(crate) struct LayerRuntime {
+    pub(crate) paths: LayerPaths,
+    pub(crate) kind: LayerKind,
+    /// `true` for profiles with `file_write = false`: bind the image read-only
+    /// instead of stacking a writable overlay.
+    pub(crate) read_only: bool,
+}
+
 /// What to run and how to confine it.
 pub(crate) struct NativeSpec {
     pub(crate) rootfs: PathBuf,
+    /// Per-fragment storage. `None` keeps the old shared-rootfs behaviour and
+    /// is only reachable from tests.
+    pub(crate) layer: Option<LayerRuntime>,
     pub(crate) command: Vec<String>,
     pub(crate) network: bool,
     /// UID the command runs as *inside* the image. The host UID is mapped onto
@@ -130,6 +143,8 @@ struct RootSetup {
     rootfs: CString,
     proc_dir: CString,
     tmp_dir: CString,
+    run_dir: CString,
+    vartmp_dir: CString,
     dev_dir: CString,
     devpts_dir: CString,
     devshm_dir: CString,
@@ -141,8 +156,9 @@ struct RootSetup {
 }
 
 impl RootSetup {
-    fn new(spec: &NativeSpec) -> std::result::Result<Self, NativeFailure> {
-        let root = &spec.rootfs;
+    /// `root` is the path the fragment will see as `/`: the overlay's merged
+    /// directory when a layer is used, the image root otherwise.
+    fn new(spec: &NativeSpec, root: &Path) -> std::result::Result<Self, NativeFailure> {
         let path = |rel: &str| {
             CString::new(root.join(rel).to_string_lossy().as_bytes()).map_err(|_| {
                 NativeFailure::Fatal(format!("{} contains a NUL byte", root.display()))
@@ -173,6 +189,8 @@ impl RootSetup {
                 .map_err(|_| NativeFailure::Fatal("rootfs path contains a NUL byte".into()))?,
             proc_dir: path("proc")?,
             tmp_dir: path("tmp")?,
+            run_dir: path("run")?,
+            vartmp_dir: path("var/tmp")?,
             dev_dir: path("dev")?,
             devpts_dir: path("dev/pts")?,
             devshm_dir: path("dev/shm")?,
@@ -230,12 +248,23 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
         .and_then(|s| s.trim().parse::<libc::c_int>().ok())
         .unwrap_or(63);
 
-    // The mount points have to exist on the host path before the reaper runs.
-    for dir in ["proc", "tmp", "dev", "dev/pts", "dev/shm", "etc"] {
-        let _ = std::fs::create_dir_all(spec.rootfs.join(dir));
-    }
+    // The fragment sees `merged` once the layer is mounted. Without a layer the
+    // image root is used directly (tests only).
+    let root = spec
+        .layer
+        .as_ref()
+        .map(|l| l.paths.merged.clone())
+        .unwrap_or_else(|| spec.rootfs.clone());
 
-    let setup = RootSetup::new(spec)?;
+    let setup = RootSetup::new(spec, &root)?;
+
+    let child_layer = match &spec.layer {
+        Some(layer) => Some(
+            ChildLayer::new(&layer.paths, layer.kind, layer.read_only)
+                .map_err(|e| NativeFailure::Fatal(e.to_string()))?,
+        ),
+        None => None,
+    };
 
     let uid_map = CString::new(format!("{} {} 1", spec.inside_uid, host_uid))
         .expect("generated uid map cannot contain a NUL byte");
@@ -261,7 +290,18 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
                 std::io::Error::last_os_error()
             )));
         }
-        0 => run_sandbox(write_fd, setup, uid_map, gid_map, &command, spec, last_cap),
+        0 => run_sandbox(
+            write_fd,
+            setup,
+            child_layer,
+            uid_map,
+            gid_map,
+            &SandboxCtx {
+                command: &command,
+                spec,
+                last_cap,
+            },
+        ),
         pid => pid,
     };
 
@@ -367,6 +407,14 @@ fn fatal(fd: RawFd, msg: &str) -> ! {
     }
 }
 
+/// Values both fork children need, bundled to keep the fork entry points from
+/// growing an argument per setup step.
+struct SandboxCtx<'a> {
+    command: &'a Command,
+    spec: &'a NativeSpec,
+    last_cap: libc::c_int,
+}
+
 /// Body of the sandbox child: namespaces, maps, then fork the reaper.
 ///
 /// This process stays in the host PID namespace; its child is PID 1 of the new
@@ -374,18 +422,17 @@ fn fatal(fd: RawFd, msg: &str) -> ! {
 fn run_sandbox(
     report_fd: RawFd,
     setup: RootSetup,
+    child_layer: Option<ChildLayer>,
     uid_map: CString,
     gid_map: CString,
-    command: &Command,
-    spec: &NativeSpec,
-    last_cap: libc::c_int,
+    ctx: &SandboxCtx<'_>,
 ) -> ! {
     let mut flags = libc::CLONE_NEWUSER
         | libc::CLONE_NEWNS
         | libc::CLONE_NEWPID
         | libc::CLONE_NEWIPC
         | libc::CLONE_NEWUTS;
-    if !spec.network {
+    if !ctx.spec.network {
         flags |= libc::CLONE_NEWNET;
     }
 
@@ -432,7 +479,7 @@ fn run_sandbox(
     // This is the process that becomes PID 1 of the new namespace.
     let reaper = match unsafe { libc::fork() } {
         -1 => report(report_fd, b'F', "fork reaper"),
-        0 => run_reaper(report_fd, setup, command, spec.policy, last_cap),
+        0 => run_reaper(report_fd, setup, child_layer, ctx),
         pid => pid,
     };
 
@@ -449,10 +496,34 @@ fn run_sandbox(
 fn run_reaper(
     report_fd: RawFd,
     setup: RootSetup,
-    command: &Command,
-    policy: ChildPolicy,
-    last_cap: libc::c_int,
+    child_layer: Option<ChildLayer>,
+    ctx: &SandboxCtx<'_>,
 ) -> ! {
+    // The layer comes first: everything below writes into the fragment's own
+    // upper, not into the shared image. A failure is fatal on purpose; falling
+    // back would run the command against the image itself.
+    if let Some(layer) = &child_layer {
+        // SAFETY: inside the user+mount namespaces, with CAP_SYS_ADMIN.
+        if let Err(step) = unsafe { layer.mount_child() } {
+            report(report_fd, b'F', step);
+        }
+    }
+
+    // Mount points must exist before the mounts. `mkdir` only, no allocation:
+    // this process was forked from a multi-threaded runtime.
+    // SAFETY: mkdir(2) with C strings; EEXIST is the normal case.
+    unsafe {
+        for dir in [
+            &setup.proc_dir,
+            &setup.tmp_dir,
+            &setup.run_dir,
+            &setup.vartmp_dir,
+            &setup.dev_dir,
+        ] {
+            libc::mkdir(dir.as_ptr(), 0o755);
+        }
+    }
+
     // SAFETY: mount(2) calls with C strings built before the fork. A failure
     // here means the host cannot give us a usable /proc or writable /tmp, which
     // is what bubblewrap is a fallback for.
@@ -480,6 +551,24 @@ fn run_reaper(
         ) != 0
         {
             report(report_fd, b'U', "mount /tmp");
+        }
+        // Runtime directories stay writable even when the root is read-only.
+        // They are per-fragment either way, so nothing here can leak.
+        for dir in [&setup.run_dir, &setup.vartmp_dir] {
+            if libc::mount(
+                c"tmpfs".as_ptr(),
+                dir.as_ptr(),
+                c"tmpfs".as_ptr(),
+                libc::MS_NOSUID | libc::MS_NODEV,
+                c"mode=1777".as_ptr().cast(),
+            ) != 0
+            {
+                log::warn!(
+                    "{} could not be mounted: {}",
+                    dir.to_string_lossy(),
+                    std::io::Error::last_os_error()
+                );
+            }
         }
         // procfs can only be mounted from the PID namespace that will own it,
         // which is why this happens here and not before the fork.
@@ -591,6 +680,16 @@ fn run_reaper(
         }
     }
 
+    // A read-only profile gets the image bind-mounted read-only. Sealing happens
+    // last: creating the mount points and the resolv.conf target above needs a
+    // writable bind. Submounts (tmpfs, proc, dev) are unaffected.
+    if let Some(layer) = &child_layer {
+        // SAFETY: remounts the bind mount created earlier.
+        if let Err(step) = unsafe { layer.seal_read_only() } {
+            report(report_fd, b'F', step);
+        }
+    }
+
     // Enter the image. Everything below, including the command, runs inside it.
     // SAFETY: chroot(2) and chdir(2) with valid C strings.
     unsafe {
@@ -610,7 +709,7 @@ fn run_reaper(
 
     let child = match unsafe { libc::fork() } {
         -1 => report(report_fd, b'F', "fork command"),
-        0 => run_command(report_fd, command, policy, last_cap),
+        0 => run_command(report_fd, ctx.command, ctx.spec.policy, ctx.last_cap),
         pid => pid,
     };
 

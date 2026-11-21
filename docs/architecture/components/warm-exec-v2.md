@@ -46,8 +46,8 @@ cold start**: the same path, less work. Today only image and rootfs reuse exists
 ## Not a warm method: fragment save / resume
 
 Keeping a fragment alive between commands is a **persistence** feature, not a start
-tier. It does not make a fresh command start faster — at ~3.1 ms cold there is no start
-latency left to sell — it makes work survive.
+tier. It does not make a fresh command start faster — at ~6 ms cold there is little
+start latency left to sell — it makes work survive.
 
 Three rungs, increasing cost and capability:
 
@@ -128,34 +128,55 @@ and it is skipped whenever a security policy is requested. The name is historica
 | No checkpoint persistence | Sessions die with their host daemon; nothing survives a host reboot or daemon termination (checkpoint/restore is absent) |
 | No artifact cache beyond images | Repeated cold runs redo work that a compiler-cache model would keep |
 
-### Measured today (2026-11-02)
+### Measured today (2026-11-21)
 
-Release build, same box, `alpine` cached, command `true`, 40 samples after 3 warm-ups,
-median (min in parentheses):
+Release build, this host, `alpine` cached, command `true`, 40 samples, median
+(min in parentheses). Podman was not measured on this host; its 224 ms is historical.
 
 | Path | Time |
 |---|---|
-| `phantom --version` | 1.2 ms |
-| cold `run alpine true` | 3.1 ms (2.7) |
-| warm `run --warm alpine true` | 3.1 ms (2.8) |
-| rootless `podman run --rm alpine:latest true` | 224 ms (210) |
-| direct daemon RPC `Exec` | 2–3 ms |
+| cold `run alpine true` | 5.9 ms (4.2); repeated medians ranged ~5–13 ms |
+| warm `run --warm alpine true` | 6.1 ms (3.9) |
+| overlay mount + umount (fragment user+mount ns, incl. mkdirs, 100 iters) | 0.12 ms (0.09) |
 
-Cold and warm are ~72× faster than rootless podman and indistinguishable from each other.
-Warm used to look ~3× faster only because cold was slow, and two fixes removed that:
+Cold and warm are indistinguishable from each other. Burst timings from the earlier run on
+another host (11.8/10.9/12.6 ms on pools of 1/4, against 12.6 ms cold there) are historical
+and not re-measured here. The cold median is the median of 40 `phantom run alpine true`
+invocations timed around the whole process; the overlay number is the median of 100
+mount+umount cycles inside the fragment user+mount namespace.
 
-- `ImagePuller::with_config` built an HTTP client and an image store on every run (~23 ms)
-  even when the rootfs was already extracted. That now happens only inside `pull()`.
-- The CLI built a multi-thread tokio runtime before parsing the command. It now runs on a
-  current-thread runtime (`--version` 6.9 → 1.2 ms); the daemon keeps its own multi-thread
-  runtime, and the `pidfd` wait still holds per-request overhead at 2–3 ms.
 
-Single-command latency between warm and cold is identical, but under a 16-command burst warm
-edges ahead once hot-path fsync is removed and pool acquisition reloads metadata under lock:
-16 simultaneous `true` take 11.8 ms wall on a pool of 1 and 10.9 ms on a pool of 4, against
-12.6 ms cold and 762 ms for rootless podman. The one-time costs are `warm create` at 23.9 ms,
-a self-heal run after a killed slot at 28.1 ms, and 4.6 ms for the next warm run after that.
+## Storage tiers
 
+Every fragment writes through its own overlay upper; the image is never modified by a
+run or a session (verified: writes land in the upper, not the rootfs, for both cold
+runs and sessions).
+
+1. **Read-only profile tier** — profiles with `file_write = false`: the image is
+   bind-mounted read-only into the merged view, sealed with `mount_setattr(2)`
+   (classic `MS_REMOUNT` fallback before kernel 5.12).
+2. **Ephemeral cold-run tier** — normal cold runs use the per-run `layers/run-<ts>`
+   upper (`LayerKind::Tmpfs`). `--upper-size` caps it; the default is
+   `DEFAULT_UPPER_SIZE_MB` = 512 MiB. `/tmp`, `/run` and `/var/tmp` are per-fragment
+   tmpfs mounts; the layer is removed when the command exits.
+3. **Persistent session tier** — sessions use `layers/session-<name>`
+   (`LayerKind::Disk`): visible on the host at
+   `~/.phantom/layers/session-<name>/upper` while the session is alive, and removed
+   on `session kill`, on natural exit, on startup reconcile, and on
+   `WarmDaemon::Drop`.
+
+**Warm is a shared sandbox.** One upper is shared by every command in the pool:
+`layers/pool-<image>` (verified: a write visible in one `--warm` command is visible in
+the next, and the image is untouched). Sessions are the exception: each gets its own
+on-disk layer.
+
+**Fail closed.** If the overlay cannot be mounted, the reaper fails the command instead
+of running it against the image: there is no silent fallback to shared-rootfs behavior.
+
+**Measured on this host** (release build, `alpine` cached): cold start 5.9 ms median,
+warm start 6.1 ms median, overlay mount + umount 0.12 ms median. `--upper-size 1` was
+verified to cap the run upper: a `dd` into it stops at ~1 MB. Unmeasured on this host:
+`phantom --version` latency and the burst timings from the earlier host.
 
 ### Key files
 
@@ -1030,9 +1051,9 @@ Phase 4 (depends on all)                              │
 - Daemon crash → restart + refill
 
 ### Benchmarking Targets
-- Cold start: ~3.1 ms measured (baseline)
-- Warm start target: <1 ms (NOT YET ACHIEVED; current warm is 3.1 ms and dominated by CLI startup)
-- Pool initialization: `warm create` 23.9 ms; self-heal after a killed slot 28.1 ms
+- Cold start: ~5.9 ms measured on this host (release, 40 samples, median)
+- Warm start target: <1 ms (NOT YET ACHIEVED; current warm is ~6.1 ms, dominated by process spawn)
+- Pool initialization: `warm create` 23.9 ms; self-heal after a killed slot 28.1 ms (unmeasured on this host)
 
 ---
 

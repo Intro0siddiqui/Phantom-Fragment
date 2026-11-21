@@ -354,13 +354,20 @@ Two start tiers, plus one persistence feature that is not a tier:
 
 | Method | What is kept | What a start does | Implemented? |
 |---|---|---|---|
-| **Mother fragment** | a live, already-sandboxed process | `fork` + `exec` inside the sandbox it built once | ✅ yes, `--warm` |
+| **Mother fragment** | a live, already-sandboxed process; the pool's upper (`layers/pool-<image>`) is shared by all commands in the pool | `fork` + `exec` inside the sandbox it built once | ✅ yes, `--warm` |
 | **Artifact / cache** | files: layers, rootfs, build outputs | the full cold path, with less I/O work | ⚠️ partial: images and rootfs only |
+
+Storage tiers (cold runs and sessions; see
+`docs/architecture/components/warm-exec-v2.md`):
+- Cold run: per-run upper (`layers/run-<ts>`, capped by `--upper-size`, default 512 MiB) — removed on exit.
+- Session: on-disk layer (`layers/session-<name>`), visible at `~/.phantom/layers/session-<name>/upper` while alive, removed on `session kill`/exit.
+- Read-only profile: the image is bind-mounted read-only into the merged view.
+- In all tiers the image itself is never modified by a run or a session.
 
 Rules that follow, and that docs and comments must not break:
 
 - **Resume is not a start tier.** It keeps a fragment so work survives; it does not make a
-  fresh command start faster. At ~3 ms cold there is no start latency left to sell.
+  fresh command start faster. At ~6 ms cold there is little start latency left to sell.
 - **A saved fragment is a live sandbox, not a snapshot.** Until a checkpoint backend exists,
   nothing survives the daemon or the host. A `SIGSTOP`ped or cgroup-frozen fragment is still
   a task with an address space, not a stored image.
@@ -382,14 +389,17 @@ decisions D1-D16, and the resume design).
 ### Tier 1: Cold Start (Default)
 - **Command**: `phantom run alpine <cmd>`
 - **Mechanism**: Native engine (`engine/native.rs`): user/mount/PID/IPC/UTS namespaces, network ns when disabled, chroot, `/proc`, `/dev`, `/tmp`, then Landlock → capability drop → seccomp → `execve`. `--engine auto|native|bwrap` selects the backend; `bwrap` (`RootfsExecutor`) applies namespace isolation only and is never used for a profile that requires confinement.
-- **Performance**: ~3.1 ms measured (release, 40 samples, median); `--version` alone is 1.2 ms
+- **Performance**: ~5.9 ms measured on this host (release, 40 samples, median);
+  `--version` latency is unmeasured on this host
 - **Use Case**: Default, works reliably on all systems
 - **Status**: ✅ **Production Ready**
 
 ### Tier 2: Warm Fragments / Mother Fragments
 - **Command**: `phantom warm create alpine 3` then `phantom run --warm alpine <cmd>`
 - **Mechanism**: The daemon forks one long-lived, pre-sandboxed "mother fragment" at startup. The mother applies cgroup, userns/mount ns, chroot, tmpfs, Landlock, caps and seccomp **once**, then serves each request by forking and `exec`ing the child over a daemon↔mother socketpair. The security profile is bound at pool creation (`warm create -p`), and a mismatched `PHANTOM_PROFILE` is refused.
-- **Performance**: 3.1 ms median, the same as cold. In a 16-command burst, warm edges ahead once lock contention and hot-path fsync are eliminated: 11.8 ms wall on a pool of 1 and 10.9 ms on a pool of 4, against 12.6 ms cold. `warm create` costs 23.9 ms, a self-heal after a killed slot 28.1 ms.
+- **Performance**: ~6.1 ms measured on this host, the same as cold. Burst-edge numbers
+  from the earlier host (11.8/10.9/12.6 ms on pools of 1/4) are historical; `warm create`
+  23.9 ms and self-heal 28.1 ms are unmeasured here.
 - **Use Case**: Moving setup latency to pool-creation time, which only pays off when that setup is expensive (a large image or a heavy policy). For `alpine` it does not pay off today.
 - **Status**: 🚧 **Beta/Experimental** - Mother is pre-sandboxed (Phase 3.4/3.5) with the cold namespace set and procfs; stdio is passed over the socket (a client-owned pty when interactive), signals are relayed and dead-client slots are reclaimed. One command per fragment at a time (D5).
 
@@ -409,6 +419,9 @@ decisions D1-D16, and the resume design).
      copyable, the only rung where "save" means what people think it means. Tens of ms to
      restore, needs privileges, and the dump carries the fragment's seccomp and Landlock
      state, so the blob is trusted input. Currently absent.
+- **Storage**: sessions are isolated — each has its own on-disk layer
+  (`layers/session-<name>/upper`), removed on `session kill` or when the command exits;
+  the image is untouched.
 - **Why it is worth doing**: persistence, not latency — a shell with history, a REPL with
   state, a debugger mid-breakpoint, a long build. Then density: stopped address spaces rather
   than active CPU consumers.
@@ -419,8 +432,8 @@ decisions D1-D16, and the resume design).
 
 | Tier | Command | Status | Performance |
 |------|---------|--------|-------------|
-| **Cold** | `phantom run alpine` | ✅ Working | ~3.1 ms measured |
-| **Warm** | `phantom run --warm alpine` | 🚧 Beta/Experimental | ~3.1 ms measured; 11.8 ms (pool 1) / 10.9 ms (pool 4) in a 16-command burst vs 12.6 ms cold; falls back to cold if no slot is free |
+| **Cold** | `phantom run alpine` | ✅ Working | ~5.9 ms measured on this host (release, 40 samples) |
+| **Warm** | `phantom run --warm alpine` | 🚧 Beta/Experimental | ~6.1 ms measured on this host; burst-edge numbers from the earlier host are historical; falls back to cold if no slot is free |
 | **Resume / sessions** | `phantom session <cmd>` | 🚧 Beta/Partial | Rung 1 (attach/detach) + Rung 1.5 (pause/unpause: latency unmeasured on unprivileged host; 16 sessions in ~30–40 ms on 1 daemon; up to `max_sessions` per daemon) |
 | **`--zygote` spawn accelerator** | `phantom run --zygote alpine` | 🚧 Beta/Experimental | Sub-ms spawn in benchmarks; no security stack; falls back to cold |
 
@@ -540,8 +553,8 @@ See `docs/architecture/components/warm-exec-v2.md` for full implementation detai
 
 | Tier | Command | Status | Performance |
 |------|---------|--------|-------------|
-| **Cold** | `phantom run alpine` | ✅ Working | ~3.1 ms measured |
-| **Warm** | `phantom run --warm` | ⚠️ Beta | ~3.1 ms measured; 11.8 ms (pool 1) / 10.9 ms (pool 4) in a 16-command burst vs 12.6 ms cold |
+| **Cold** | `phantom run alpine` | ✅ Working | ~5.9 ms measured on this host |
+| **Warm** | `phantom run --warm` | ⚠️ Beta | ~6.1 ms measured on this host; burst numbers from the earlier host are historical |
 | **Resume / sessions** | `phantom session` | 🚧 Beta/Partial | Rungs 1 + 1.5 implemented (attach + pause/unpause); checkpoint absent |
 | **`--zygote` spawn accelerator** | `phantom run --zygote` | ⚠️ Beta | Sub-ms spawn (benchmarks); no security stack; falls back to cold |
 
@@ -556,9 +569,10 @@ See `docs/architecture/components/warm-exec-v2.md` for full implementation detai
 
 | Feature | Target | Actual | Notes |
 |---------|--------|--------|-------|
-| Cold start (Sandbox) | <25ms | ~3.1 ms | Default mode |
-| Cold start (Hardened) | <60ms | ~3.1 ms+ | Maximum security |
-| Warm start | <1ms | ~3.1 ms | Same as cold; not a throughput win |
+| Cold start (Sandbox) | <25ms | ~5.9 ms | Measured on this host (release, 40 samples); Default mode |
+| Cold start (Hardened) | <60ms | ~6 ms | Same path as Sandbox; hardened not separately measured on this host |
+| Warm start | <1ms | ~6.1 ms | Measured on this host; same as cold; not a throughput win |
+| Overlay mount + umount | — | ~0.12 ms | Measured on this host (fragment user+mount ns, incl. mkdirs, 100 iters) |
 | `--zygote` spawn | <1ms | <1ms | Spawn only; no sandbox applied, skipped when a policy is set |
 | Fragment resume (sessions) | — | 🚧 Beta/Partial | Rungs 1 + 1.5 (attach + pause) working; checkpoint absent |
 

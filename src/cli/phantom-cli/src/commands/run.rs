@@ -120,6 +120,14 @@ pub struct RunArgs {
     #[arg(long)]
     pub overlay: bool,
 
+    /// Size cap for the fragment's writable layer, in MiB
+    ///
+    /// Every fragment gets its own writable layer over a shared read-only
+    /// image. Writes past this cap fail with ENOSPC instead of filling the
+    /// host disk.
+    #[arg(long = "upper-size", default_value_t = crate::layer::DEFAULT_UPPER_SIZE_MB)]
+    pub upper_size: u64,
+
     /// OCI Runtime to use
     #[arg(long)]
     pub runtime: Option<String>,
@@ -201,6 +209,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         root,
         proot,
         overlay,
+        upper_size,
         runtime,
         profile,
         wasm,
@@ -652,8 +661,31 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         let exit_code = if choice == crate::engine::EngineChoice::Bwrap {
             executor_builder.execute(&final_command).await?
         } else {
+            // Per-fragment writable layer: a size-capped tmpfs stacked over the
+            // shared read-only image. The guard removes the (empty) directory
+            // when the run ends, including on the fallback path below.
+            let layer_paths = crate::layer::prepare(
+                crate::layer::run_layer_dir(&paths.layers()),
+                rootfs_path.clone(),
+                crate::layer::LayerKind::Tmpfs {
+                    size_mb: upper_size,
+                },
+            )
+            .context("Failed to prepare the fragment's writable layer")?;
+            let _layer_guard = crate::layer::LayerGuard {
+                paths: layer_paths.clone(),
+            };
+
             let spec = crate::engine::native::NativeSpec {
                 rootfs: rootfs_path.clone(),
+                layer: Some(crate::engine::native::LayerRuntime {
+                    paths: layer_paths,
+                    kind: crate::layer::LayerKind::Tmpfs {
+                        size_mb: upper_size,
+                    },
+                    // A read-only profile gets the image itself, bound read-only.
+                    read_only: !policy.file_write,
+                }),
                 command: final_command.clone(),
                 network: effective_network,
                 inside_uid,

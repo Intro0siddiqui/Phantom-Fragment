@@ -49,6 +49,11 @@ impl PhantomPaths {
         self.base.join("sessions")
     }
 
+    /// Per-fragment writable layers (upper/work/merged).
+    pub fn layers(&self) -> PathBuf {
+        self.base.join("layers")
+    }
+
     pub fn bin(&self) -> PathBuf {
         self.base.join("bin")
     }

@@ -272,6 +272,13 @@ pub fn kill(name: &str) -> Result<()> {
 
     let _ = store.remove(name);
 
+    // The daemon also removes this layer when the command exits; `kill` can run
+    // after the daemon is gone, so the client does it too. Idempotent.
+    crate::layer::remove(&crate::layer::session_layer_dir(
+        &crate::config::PhantomPaths::new().layers(),
+        name,
+    ));
+
     Ok(())
 }
 

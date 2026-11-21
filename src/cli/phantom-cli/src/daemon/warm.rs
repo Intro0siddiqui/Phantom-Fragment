@@ -46,6 +46,7 @@ use crate::engine::sandbox::{
     apply_child_landlock, drop_child_capabilities, resolve_child_policy, write_proc_file,
     ChildPolicy,
 };
+use crate::layer::{ChildLayer, LayerKind};
 
 // SAFETY: libc is required for signal masking before fork to prevent race conditions
 // where signals are delivered to the child before it can set up signal handlers.
@@ -753,6 +754,8 @@ pub struct DaemonConfig {
     pub mother_name: String,
     pub image: String,
     pub max_sessions: usize,
+    /// Where per-session writable layers live (`<base>/layers` by default).
+    pub layers_path: PathBuf,
 }
 
 /// Running child process tracking
@@ -774,6 +777,12 @@ struct MotherSetup {
     cgroup_procs: Option<CString>,
     /// Image root, as a C string for `chroot(2)`.
     rootfs: CString,
+    /// Per-mother writable layer. When present, the merged directory becomes
+    /// the root instead of the shared image.
+    layer: Option<ChildLayer>,
+    /// The path that becomes `/`, on the host side: the layer's merged
+    /// directory or the image root. Used for mount-point mkdir before chroot.
+    root_host: PathBuf,
     /// `"<uid> <uid> 1"` for `/proc/self/uid_map`.
     uid_map: CString,
     /// `"<gid> <gid> 1"` for `/proc/self/gid_map`.
@@ -783,8 +792,29 @@ struct MotherSetup {
 }
 
 impl MotherSetup {
-    fn prepare(config: &DaemonConfig, cgroup_name: &str) -> Result<(Self, Option<CgroupManager>)> {
+    /// Resolve everything the forked mother needs.
+    ///
+    /// `layer` is `(root, kind)`: the writable layer that becomes the mother's
+    /// root. It is built here, before the fork, so the child only mounts and
+    /// chroots. A missing image or a `/` rootfs (direct mode) means no layer and
+    /// the image root is used as before.
+    fn prepare(
+        config: &DaemonConfig,
+        cgroup_name: &str,
+        layer: Option<(PathBuf, LayerKind)>,
+    ) -> Result<(Self, Option<CgroupManager>)> {
         let policy = resolve_child_policy(&config.security_profile)?;
+
+        let (layer, root_host) = match layer {
+            Some((root, kind)) if config.rootfs_path != Path::new("/") => {
+                let paths = crate::layer::prepare(root, config.rootfs_path.clone(), kind)
+                    .context("Failed to prepare the warm layer")?;
+                let child = ChildLayer::new(&paths, kind, !policy.file_write)
+                    .context("Failed to describe the warm layer")?;
+                (Some(child), paths.merged.clone())
+            }
+            _ => (None, config.rootfs_path.clone()),
+        };
 
         let mut cgroup_manager = None;
         let mut cgroup_procs = None;
@@ -832,6 +862,8 @@ impl MotherSetup {
                 cgroup_procs,
                 rootfs: CString::new(config.rootfs_path.to_string_lossy().as_bytes())
                     .context("rootfs path contains a NUL byte")?,
+                layer,
+                root_host,
                 uid_map: CString::new(format!("{} {} 1", uid, uid))
                     .expect("generated uid map cannot contain a NUL byte"),
                 gid_map: CString::new(format!("{} {} 1", gid, gid))
@@ -1036,9 +1068,50 @@ fn prepare_namespaces(setup: &MotherSetup) -> Result<()> {
 /// The caller must already be inside the new PID namespace: mounting procfs
 /// requires the mounting process to belong to it.
 fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
+    // The writable layer is mounted first: the root switch below enters the
+    // overlay's merged directory, so anything the mother or its children write
+    // lands in the per-mother upper instead of the shared image. This has to
+    // happen before chroot(2), because after it the image path is unreachable.
+    if let Some(layer) = &setup.layer {
+        // SAFETY: inside the new user+mount namespaces, holding CAP_SYS_ADMIN.
+        if let Err(step) = unsafe { layer.mount_child() } {
+            anyhow::bail!(
+                "warm mother: {} failed: {}",
+                step,
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    let root = match &setup.layer {
+        Some(layer) => layer.merged(),
+        None => setup.rootfs.as_c_str(),
+    };
+
+    // Mount points for the tmpfs mounts below, created through the host path
+    // while it is still reachable (after chroot(2) it is not). `create_dir_all`
+    // returns quickly when the image already has them.
+    for dir in ["proc", "tmp", "run", "var/tmp", "dev/shm"] {
+        let _ = fs::create_dir_all(setup.root_host.join(dir));
+    }
+
+    // A read-only profile got the image bind-mounted read-only. Sealing must
+    // happen before the root switch, while the merged path still resolves on
+    // the host side.
+    if let Some(layer) = &setup.layer {
+        // SAFETY: remounts the bind mount created by `mount_child`.
+        if let Err(step) = unsafe { layer.seal_read_only() } {
+            anyhow::bail!(
+                "warm mother: {} failed: {}",
+                step,
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
     // Enter the image. Everything from here on runs inside the rootfs.
     // SAFETY: chroot(2) with a valid C string prepared in the parent.
-    if unsafe { libc::chroot(setup.rootfs.as_ptr()) } != 0 {
+    if unsafe { libc::chroot(root.as_ptr()) } != 0 {
         anyhow::bail!(
             "chroot({}) failed: {}",
             config.rootfs_path.display(),
@@ -1075,20 +1148,28 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
         }
     }
 
-    // tmpfs hygiene inside the new root. These mounts are not a security
+    // tmpfs hygiene inside the new root. `/run` and `/var/tmp` are included
+    // because a session's upper layer is on disk: without them a service's
+    // pidfile would be persisted forever. These mounts are not a security
     // boundary; failures are ignored.
-    for (dir, path) in [(c"/tmp", "/tmp"), (c"/dev/shm", "/dev/shm")] {
+    for (dir, path) in [
+        (c"/tmp", "/tmp"),
+        (c"/run", "/run"),
+        (c"/var/tmp", "/var/tmp"),
+        (c"/dev/shm", "/dev/shm"),
+    ] {
         if !Path::new(path).is_dir() {
             continue;
         }
-        // SAFETY: mount(2) with static C strings; failure is ignored.
+        // SAFETY: mount(2) with C strings and a static option string; failure
+        // is ignored.
         unsafe {
             libc::mount(
                 c"tmpfs".as_ptr(),
                 dir.as_ptr(),
                 c"tmpfs".as_ptr(),
                 0,
-                std::ptr::null(),
+                c"mode=1777".as_ptr().cast(),
             );
         }
     }
@@ -1616,8 +1697,9 @@ fn spawn_mother_process(
     config: &DaemonConfig,
     cgroup_name: &str,
     listener_fd: Option<RawFd>,
+    layer: Option<(PathBuf, LayerKind)>,
 ) -> Result<(Pid, UnixStream, Option<CgroupManager>)> {
-    let (mother_setup, mother_cgroup) = MotherSetup::prepare(config, cgroup_name)?;
+    let (mother_setup, mother_cgroup) = MotherSetup::prepare(config, cgroup_name, layer)?;
 
     let (daemon_sock, mother_sock) =
         UnixStream::pair().context("Failed to create daemon↔mother socketpair")?;
@@ -1716,8 +1798,20 @@ impl WarmDaemon {
 
         let default_cgroup = format!("phantom_warm_mother_{}", daemon_id);
         let listener_fd = listener.as_raw_fd();
-        let (mother_pid, mother_stream, mother_cgroup) =
-            spawn_mother_process(&config, &default_cgroup, Some(listener_fd))?;
+        // The pool shares one mother, so it shares one upper layer. The image
+        // stays read-only to every command in the pool; commands do not get
+        // private storage from each other (sessions do).
+        let (mother_pid, mother_stream, mother_cgroup) = spawn_mother_process(
+            &config,
+            &default_cgroup,
+            Some(listener_fd),
+            Some((
+                crate::layer::pool_layer_dir(&config.layers_path, &config.image),
+                LayerKind::Tmpfs {
+                    size_mb: crate::layer::DEFAULT_UPPER_SIZE_MB,
+                },
+            )),
+        )?;
         let metrics_port = config.metrics_port;
 
         let state = Arc::new(DaemonState {
@@ -1742,6 +1836,12 @@ impl WarmDaemon {
             for s in sessions {
                 if s.socket == state.config.socket_path {
                     let _ = SessionStore::delete_session(&s.name);
+                    // The session's layer is unreachable now: nothing can attach
+                    // to a session this daemon just dropped.
+                    crate::layer::remove(&crate::layer::session_layer_dir(
+                        &state.config.layers_path,
+                        &s.name,
+                    ));
                 }
             }
         }
@@ -2091,6 +2191,13 @@ impl WarmDaemon {
 impl Drop for WarmDaemon {
     fn drop(&mut self) {
         let _ = self.cleanup();
+        // The pool's writable layer lives in this daemon's mount namespace, so
+        // it is already unmounted by the time the mother is gone. Only the host
+        // directory is left to remove.
+        crate::layer::remove(&crate::layer::pool_layer_dir(
+            &self.state.config.layers_path,
+            &self.state.config.image,
+        ));
     }
 }
 
@@ -2335,8 +2442,17 @@ fn handle_session_exec(
     let payload = serialize_exec_request(&mother_request)?;
 
     let session_cgroup_name = format!("phantom_warm_mother_{}_{}", state.daemon_id, session_name);
-    let (mother_pid, mother_stream, mother_cgroup) =
-        spawn_mother_process(&state.config, &session_cgroup_name, None)?;
+    // A session keeps its writable layer on disk so files survive detach,
+    // attach and pause. Anything left by a crashed session is discarded first:
+    // the store says the session is dead, so its layer is garbage.
+    let session_layer = crate::layer::session_layer_dir(&state.config.layers_path, session_name);
+    crate::layer::remove(&session_layer);
+    let (mother_pid, mother_stream, mother_cgroup) = spawn_mother_process(
+        &state.config,
+        &session_cgroup_name,
+        None,
+        Some((session_layer, LayerKind::Disk)),
+    )?;
 
     write_message_with_fds(
         &mother_stream,
@@ -2581,6 +2697,24 @@ fn pty_drainer_loop(
     }
 }
 
+/// Reap a session mother, killing it only if it ignores the closed channel.
+///
+/// The mother owns the session's mount namespace, so its exit is the point at
+/// which the overlay no longer pins the layer's work directory.
+fn reap_mother(mother: Pid) {
+    for _ in 0..100 {
+        match nix::sys::wait::waitpid(mother, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
+            Ok(nix::sys::wait::WaitStatus::StillAlive) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Reaped, or already gone (ECHILD).
+            _ => return,
+        }
+    }
+    let _ = kill(mother, Signal::SIGKILL);
+    let _ = nix::sys::wait::waitpid(mother, None);
+}
+
 fn mother_waiter_loop(
     state: Arc<DaemonState>,
     session_name: String,
@@ -2602,13 +2736,26 @@ fn mother_waiter_loop(
         session_guard.remove(&session_name)
     };
 
+    // The mother holds this session's overlay mount. Close the protocol
+    // channel, then reap it: the layer below cannot be deleted while the
+    // mount still pins its work directory.
+    drop(mother_stream);
     if let Some(session) = session_opt {
         if let Some(cgroup) = session.mother_cgroup {
             let _ = cgroup.destroy();
         }
+        reap_mother(session.mother_pid);
     }
 
     let _ = SessionStore::set_dead(&session_name, exit_code);
+
+    // The command is gone, so is the reason to keep its writable layer. The
+    // namespace that held the mount died with the mother; only host files
+    // remain and they belong to nobody now.
+    crate::layer::remove(&crate::layer::session_layer_dir(
+        &state.config.layers_path,
+        &session_name,
+    ));
 
     let pool_path = crate::config::PhantomPaths::new()
         .fragment_pools()
@@ -2771,6 +2918,10 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
                         let exit_code = dead_meta.exit_code.unwrap_or(0);
                         let pid = dead_meta.command_pid;
                         let _ = SessionStore::delete_session(&session_name);
+                        crate::layer::remove(&crate::layer::session_layer_dir(
+                            &state.config.layers_path,
+                            &session_name,
+                        ));
                         session_guard.remove(&session_name);
                         send_response(
                             stream,
@@ -3972,6 +4123,7 @@ fn daemon_main(args: &[String]) -> anyhow::Result<()> {
         security_profile: args.profile,
         image: derived_image,
         max_sessions: args.max_sessions,
+        layers_path: crate::config::PhantomPaths::new().layers(),
     };
 
     let mut daemon = WarmDaemon::new(config)?;

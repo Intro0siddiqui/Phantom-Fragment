@@ -291,6 +291,12 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             if killed > 0 {
                 println!("{} Stopped {} daemon(s).", "→".yellow(), killed);
             }
+            // The daemons are SIGKILLed, so `Drop` never removes the pool
+            // layer; do it here instead.
+            crate::layer::remove(&crate::layer::pool_layer_dir(
+                &crate::config::PhantomPaths::new().layers(),
+                &image,
+            ));
             FragmentPool::remove(&image)?;
             println!("{} Fragment pool removed.", "✓".green().bold());
             Ok(())
@@ -304,7 +310,14 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             if pools_dir.exists() {
                 if let Ok(entries) = std::fs::read_dir(&pools_dir) {
                     for entry in entries.flatten() {
-                        let _ = kill_existing_daemons(&entry.path());
+                        let dir = entry.path();
+                        if let Some(image) = dir.file_name().and_then(|s| s.to_str()) {
+                            let _ = kill_existing_daemons(&dir);
+                            crate::layer::remove(&crate::layer::pool_layer_dir(
+                                &crate::config::PhantomPaths::new().layers(),
+                                image,
+                            ));
+                        }
                     }
                 }
             }
@@ -352,6 +365,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                 mother_name: "sandbox".to_string(),
                 image: image.clone(),
                 max_sessions: 16,
+                layers_path: crate::config::PhantomPaths::new().layers(),
             };
 
             let supervisor_config = SupervisorConfig {
@@ -648,6 +662,7 @@ pub(crate) fn start_daemon_in_rootfs(
         mother_name: profile.to_string(),
         image: image_name.to_string(),
         max_sessions,
+        layers_path: crate::config::PhantomPaths::new().layers(),
     };
 
     // Start the daemon in background

@@ -50,7 +50,8 @@ phantom run [OPTIONS] COMMAND...          # no image: host fork-exec
 | `--overlay` | | fuse-overlayfs + bwrap |
 | `--runtime <r>` | | hand the bundle to an OCI runtime |
 | `--wasm` | | run a `.wasm` module via Wasmtime |
-| `--warm` | | use a warm pool (beta; pty for interactive runs, one command per fragment) |
+| `--warm` | | use a warm pool (beta; pty for interactive runs, one command per fragment); the pool shares one upper layer per image |
+| `--upper-size <mib>` | | per-run upper layer cap for cold runs; default `512` (`DEFAULT_UPPER_SIZE_MB`) |
 | `--zygote` | | use the pre-fork spawn pool (skipped if a policy is set; not a sandbox, and not fragment resume) |
 | `--no-pull` | | do not pull the image if it is missing (unused by `--warm`: a warm fragment already owns its rootfs) |
 | `--verify` | | verify layer SHA256 on pull (unused by `--warm`, which pulls nothing) |
@@ -113,6 +114,9 @@ phantom session kill <name>
 
 *Note*: Sessions are live processes (or frozen address spaces) in memory. They die with
 their supervising daemon or host reboot; checkpoint/restore to disk is not implemented.
+Each session writes through its own on-disk layer, visible while alive at
+`~/.phantom/layers/session-<name>/upper`; it is removed on `session kill` or when the
+command exits, and the image is untouched.
 
 ## `phantom warm`
 
@@ -130,6 +134,10 @@ error, not a silent downgrade to cold.
 When creating a session, it consumes a slot entry in pool metadata; several sessions can
 share one daemon slot up to `--max-sessions`. Normal `phantom run --warm` skips any slot
 currently hosting active sessions, falling back to cold execution if all slots are occupied.
+
+Warm pools are shared sandboxes: every command in a pool writes through the pool's upper
+layer (`~/.phantom/layers/pool-<image>`); the image itself is never modified. Sessions are
+the exception — each gets an isolated `layers/session-<name>` layer.
 
 ## Exit codes
 

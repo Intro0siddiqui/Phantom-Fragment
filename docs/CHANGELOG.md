@@ -24,6 +24,24 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
   - Atomic per-session file registry in `<base>/sessions/<name>.json` with advisory file locking.
   - Idle freeze support via cgroups v2 `cgroup.freeze` (`--freeze-after <secs>`) when cgroup
     delegation is available. Checkpoint / disk persistence is absent.
+- **Per-fragment isolated storage** (three tiers; see `docs/architecture/components/warm-exec-v2.md`):
+  - Ephemeral cold-run tier: normal cold runs use a per-run upper (`layers/run-<ts>`,
+    `LayerKind::Tmpfs`), capped by the new `--upper-size` flag (default `512` MiB,
+    `DEFAULT_UPPER_SIZE_MB`); `/tmp`, `/run` and `/var/tmp` are per-fragment tmpfs mounts;
+    the layer is removed when the command exits.
+  - Persistent session tier: sessions use an on-disk layer (`layers/session-<name>`,
+    `LayerKind::Disk`), visible on the host at `~/.phantom/layers/session-<name>/upper`
+    while the session is alive; removed on `session kill`, on natural exit, on startup
+    reconcile and on `WarmDaemon::Drop`.
+  - Read-only profile tier: profiles with `file_write = false` bind the image read-only
+    into the merged view, sealed with `mount_setattr(2)` (classic `MS_REMOUNT` fallback
+    before kernel 5.12).
+  - Fail closed: when the overlay cannot be mounted the fragment fails; there is no
+    silent fallback to shared-rootfs behavior, and the image is never modified by runs
+    or sessions (verified: writes land in the upper, not the rootfs).
+  - Measured on this host (release build, `alpine` cached): cold start ~5.9 ms median
+    (40 samples), warm start ~6.1 ms, overlay mount + umount ~0.12 ms (100 iters);
+    `--upper-size 1` verified to cap the run upper (`dd` stops at ~1 MB).
 
 ### Fixed
 - **Host PID translation**: mother translates namespace PID to host PID via `pidfd` / `/proc/self/fdinfo/<fd>`
@@ -37,7 +55,7 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 - **Native cold engine** (`engine/native.rs`): user/mount/PID/IPC/UTS namespaces, network
   namespace when disabled, private root, `/proc`, `/tmp`, `/dev`, then Landlock,
   capability drop and seccomp in the command child immediately before `execve`. Default
-  for image runs; ~3.1 ms measured.
+  for image runs; ~5.9 ms measured on this host (release, 40 samples).
 - **`--engine auto|native|bwrap`** with classified fallback: `Unsupported` (namespace or
   mount primitive unavailable) may fall back to bwrap in `auto`; a Landlock, seccomp,
   capability or exec failure is `Fatal` and never falls back, and a profile that requires
@@ -67,6 +85,9 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 - **Cold start**: `ImagePuller::with_config` built a registry client (TLS roots) and an
   image store on every run, ~23 ms, even for an already-extracted rootfs. Both are now
   built inside `pull()`; cold fell from 39 ms.
+- **Warm pools are shared sandboxes**: commands in a pool write through the pool's
+  shared upper layer (`layers/pool-<image>`); the image itself is never modified.
+  Sessions are the isolated exception (see Added).
 - **CLI startup**: `#[tokio::main]` built a multi-thread runtime (one worker per core)
   before the command was parsed, though every command before dispatch is sequential and
   the warm daemon builds its own runtime. The CLI now runs on a current-thread runtime:

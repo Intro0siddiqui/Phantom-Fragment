@@ -7,7 +7,7 @@ A low-latency, rootless container runtime with measured cold starts and layered 
 **Phantom Fragment** is a specialized execution engine designed to bridge the gap between native process performance and container isolation. It is written primarily in **Rust**, with **Zig** used for low-level process and memory components, and it avoids a long-running daemon for normal cold execution.
 
 ### Core Value Proposition:
-- **Measured Performance**: ~3 ms cold start on the reference machine, versus ~224 ms for rootless podman (~72× faster).
+- **Measured Performance**: ~6 ms cold start on this host (release build, `alpine` cached), versus ~224 ms for rootless podman on the earlier host.
 - **Small Footprint**: ~19 MB binary, dynamically linked against glibc, OpenSSL and libseccomp; no daemon memory when no warm daemon is running.
 - **Layered Security**: The native cold engine and the warm path both apply seccomp, Landlock and capability dropping; only the warm path adds cgroups v2. The bubblewrap fallback applies namespace isolation only and is never used for a profile that requires confinement. BPF-LSM is optional, requires root, and is not attached to image fragments yet.
 - **Rootless by Design**: Normal execution uses user namespaces and a native sandbox, with `bubblewrap` as a fallback, without elevated privileges.
@@ -22,11 +22,13 @@ A low-latency, rootless container runtime with measured cold starts and layered 
 > - stdin/stdout/stderr work; interactive runs get a client-owned pty (raw mode, window resize).
 > - Sandbox setup is applied once, when the pool is created; a request only forks and execs.
 > - A fragment serves one command at a time, and it may fall back to cold start if no slot is free.
+> - Every fragment writes through its own overlay upper: cold runs use a per-run upper (`--upper-size`, default 512 MiB); sessions get their own on-disk layer; the image is never modified.
 
 | Metric | Phantom Fragment | Podman (rootless) | Notes |
 |--------|------------------|-------------------|-------|
-| **Cold Start** | **3.1 ms (measured)** | 224 ms | **~72× faster** |
-| **Warm Start (Beta/Experimental)** | **3.1 ms (measured)** | 224 ms | Same as cold; see below |
+| **Cold Start** | **5.9 ms (measured, this host)** | 224 ms | Podman not measured on this host |
+| **Warm Start (Beta/Experimental)** | **6.1 ms (measured)** | — | Same as cold; see below |
+| **Overlay Mount+Umount** | **0.12 ms (measured)** | — | Per-fragment overlay upper, this host |
 | **Binary Size** | **~19 MB** | — | Dynamically linked: glibc, OpenSSL, libseccomp |
 | **Daemon RSS** | **0 MB cold / ~16 MB RSS (~7.5 MB PSS) per idle warm pool** | — | Listener + supervisor + mother, 1 slot, measured |
 
@@ -60,8 +62,8 @@ Phantom Fragment utilizes a tiered isolation model, selecting the optimal execut
 
 ## 🚧 Beta / Partial Features
 
-- **Warm Fragments (Beta)**: Pre-sandboxed mother fragment per pool, forked and exec'd per request, with caller stdio passed over the socket and Ctrl+C relayed to the command. Multi-session concurrency supported per daemon, bounded by `max_sessions` (default 16, set at `warm create`); each session runs a live mother process (~10 MB RSS; ~17 MB including its shell), so 16 sessions is not free. May fall back to cold start.
-- **Fragment Sessions (Beta / Partial)**: Named sandboxed fragment sessions (`phantom session create|list|attach|pause|unpause|kill`). Rung 1 (live execution + `attach` with 64 KiB pty replay) and Rung 1.5 (`pause` and `unpause` via cgroups v2 `cgroup.freeze`) are implemented. Sessions do not survive host reboot or daemon death; checkpoint/restore to disk is not implemented.
+- **Warm Fragments (Beta)**: Pre-sandboxed mother fragment per pool, forked and exec'd per request, with caller stdio passed over the socket and Ctrl+C relayed to the command. The pool shares one upper layer per image; the image itself is never modified. Multi-session concurrency supported per daemon, bounded by `max_sessions` (default 16, set at `warm create`); each session runs a live mother process (~10 MB RSS; ~17 MB including its shell), so 16 sessions is not free. May fall back to cold start.
+- **Fragment Sessions (Beta / Partial)**: Named sandboxed fragment sessions (`phantom session create|list|attach|pause|unpause|kill`). Rung 1 (live execution + `attach` with 64 KiB pty replay) and Rung 1.5 (`pause` and `unpause` via cgroups v2 `cgroup.freeze`) are implemented. Sessions are isolated: each has its own on-disk layer (`~/.phantom/layers/session-<name>/upper`), removed on `session kill` or when the command exits. Sessions do not survive host reboot or daemon death; checkpoint/restore to disk is not implemented.
 - **Pre-fork Spawn Pool (Beta)**: `phantom run --zygote` uses a pre-forked pool, but it cannot apply seccomp or Landlock and silently falls back to normal execution when a security policy is requested. This is a spawn accelerator with a historical name; it has nothing to do with saving or resuming a fragment.
 - **BPF-LSM (Partial)**: Optional and requires kernel 5.7+ plus `CAP_SYS_ADMIN` (root); it degrades to no BPF-LSM enforcement otherwise. The unified privilege prompt can re-run the CLI under `sudo`, preserving `HOME` so the elevated run still sees the user's images, pools and config; the password is read by `sudo`, never by phantom.
 

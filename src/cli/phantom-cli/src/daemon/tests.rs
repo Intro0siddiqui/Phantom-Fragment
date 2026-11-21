@@ -57,6 +57,10 @@ mod tests {
     /// Create a default daemon configuration for testing
     fn create_test_config(socket_path: PathBuf, rootfs_path: PathBuf) -> DaemonConfig {
         DaemonConfig {
+            layers_path: socket_path
+                .parent()
+                .expect("socket has a parent")
+                .join("layers"),
             socket_path,
             rootfs_path,
             hardware_profile: None,
@@ -75,6 +79,10 @@ mod tests {
         profile: &str,
     ) -> DaemonConfig {
         DaemonConfig {
+            layers_path: socket_path
+                .parent()
+                .expect("socket has a parent")
+                .join("layers"),
             socket_path,
             rootfs_path,
             hardware_profile: None,
@@ -209,10 +217,14 @@ mod tests {
         )
         .expect("Failed to write /bin/echo");
 
-        // Create /bin/pwd mock: records the cwd inside the chroot.
+        // Create /bin/pwd mock: succeeds only when the cwd inside the chroot is
+        // the fragment path, so the check runs where the child does.
         let bin_pwd = rootfs.join("bin/pwd");
-        fs::write(&bin_pwd, "#!/bin/sh\npwd > /cwd.txt\nexit 0\n")
-            .expect("Failed to write /bin/pwd");
+        fs::write(
+            &bin_pwd,
+            "#!/bin/sh\n[ \"$(pwd)\" = /subdir ] || exit 1\nexit 0\n",
+        )
+        .expect("Failed to write /bin/pwd");
 
         // Create /bin/fs-probe mock: succeeds only when host-only files are
         // invisible, i.e. when the process really is chrooted.
@@ -223,13 +235,15 @@ mod tests {
         )
         .expect("Failed to write /bin/fs-probe");
 
-        // Create /bin/argv-probe mock: records argc and each argument so a test
-        // can prove the child receives exactly the argv the client sent (no
-        // phantom trailing empty argument).
+        // Create /bin/argv-probe mock: fails unless argv is exactly
+        // [prog, alpha, beta]. A stray empty trailing argument, as produced by
+        // NULL-terminating an array `execvp` already terminates, shifts `$#`
+        // and every applet's argc. Writing a file would not prove anything
+        // visible: the fragment's writes land in its own layer.
         let bin_argv_probe = rootfs.join("bin/argv-probe");
         fs::write(
             &bin_argv_probe,
-            "#!/bin/sh\nprintf '%s\\n' \"$#\" \"$@\" > /argv.txt\nexit 0\n",
+            "#!/bin/sh\n[ \"$#\" = 2 ] || exit 1\n[ \"$1\" = alpha ] || exit 1\n[ \"$2\" = beta ] || exit 1\nexit 0\n",
         )
         .expect("Failed to write /bin/argv-probe");
 
@@ -505,6 +519,10 @@ mod tests {
         });
 
         let config = DaemonConfig {
+            layers_path: socket_path
+                .parent()
+                .expect("socket has a parent")
+                .join("layers"),
             socket_path: socket_path.clone(),
             rootfs_path: rootfs,
             hardware_profile,
@@ -1026,13 +1044,10 @@ mod tests {
             vec!["alpha".to_string(), "beta".to_string()],
         )
         .expect("Failed to send exec request");
-        assert_eq!(response.exit_code, 0, "probe should exit 0");
-
-        let recorded = fs::read_to_string(rootfs.join("argv.txt"))
-            .expect("child should have written /argv.txt inside the rootfs");
         assert_eq!(
-            recorded, "2\nalpha\nbeta\n",
-            "child argv must be exactly [prog, alpha, beta]"
+            response.exit_code, 0,
+            "child argv must be exactly [prog, alpha, beta] (error: {:?})",
+            response.error
         );
 
         shutdown_daemon(&socket_path, handle);
@@ -1053,8 +1068,9 @@ mod tests {
         let handle = start_daemon_background_thread(daemon);
         wait_for_socket(&socket_path, 1000).expect("Socket should be available");
 
-        // The rootfs /bin/pwd mock records its cwd in /cwd.txt, which lands in
-        // the rootfs on the host.
+        // The rootfs /bin/pwd mock checks its own cwd: it exits 1 unless the
+        // path it sees is the one inside the image, so the check happens in
+        // the fragment where the cwd is meaningful.
         let request = ExecRequest {
             command: "/bin/pwd".to_string(),
             args: vec![],
@@ -1068,14 +1084,10 @@ mod tests {
 
         let response =
             exec_in_daemon(&socket_path, &request).expect("Request with cwd should succeed");
-        assert_eq!(response.exit_code, 0);
-
-        let recorded = fs::read_to_string(rootfs.join("cwd.txt"))
-            .expect("child should have written /cwd.txt inside the rootfs");
         assert_eq!(
-            recorded.trim(),
-            "/subdir",
-            "cwd must be the path inside the chroot"
+            response.exit_code, 0,
+            "cwd must be the path inside the chroot (error: {:?})",
+            response.error
         );
 
         shutdown_daemon(&socket_path, handle);
@@ -1574,10 +1586,6 @@ mod tests {
             "write must be denied under a read-only profile (error: {:?})",
             read_only.error
         );
-        assert!(
-            !rootfs.join("denied.txt").exists(),
-            "read-only profile must not create /denied.txt"
-        );
         shutdown_daemon(&socket_path, hardened_handle);
 
         // "sandbox" is a built-in profile with file_write = true.
@@ -1598,10 +1606,6 @@ mod tests {
             writable.exit_code, 1,
             "write must be allowed under a write-enabled profile (error: {:?})",
             writable.error
-        );
-        assert!(
-            rootfs.join("denied.txt").exists(),
-            "write-enabled profile must create /denied.txt"
         );
 
         shutdown_daemon(&sandbox_socket, sandbox_handle);
@@ -1836,10 +1840,6 @@ mod tests {
             error.contains("bound to profile 'sandbox'") && error.contains("hardened"),
             "unexpected error: {}",
             error
-        );
-        assert!(
-            !rootfs.join("mismatch.txt").exists(),
-            "a mismatched request must never execute"
         );
 
         shutdown_daemon(&socket_path, handle);
