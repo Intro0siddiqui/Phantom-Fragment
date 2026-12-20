@@ -1,14 +1,15 @@
 //! WASM Execution Backend
 //!
 //! Provides WebAssembly execution capabilities for Phantom Fragment using Wasmtime.
-//! Supports WASI with configurable resource limits and filesystem access.
+//! Supports WASI Preview 1 with configurable resource limits and filesystem access.
 
-use anyhow::{Context, Result};
+use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::time::Instant;
-use wasi_common::sync::WasiCtxBuilder;
-use wasi_common::I32Exit;
+use wasmtime::error::Context as _;
 use wasmtime::{Config, Engine, Linker, Module, Store};
+use wasmtime_wasi::p1::{self, WasiP1Ctx};
+use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder};
 
 /// Default maximum memory in MB
 const DEFAULT_MAX_MEMORY_MB: usize = 128;
@@ -43,7 +44,9 @@ impl WasmBackend {
     /// Creates a new WASM backend with default configuration
     pub fn new() -> Result<Self> {
         let config = Config::new();
-        let engine = Engine::new(&config).context("Failed to create Wasmtime engine")?;
+        let engine = Engine::new(&config)
+            .context("Failed to create Wasmtime engine")
+            .map_err(|e| anyhow!("{e:#}"))?;
 
         Ok(Self {
             engine,
@@ -65,49 +68,47 @@ impl WasmBackend {
         log::info!("Starting WASM execution: {}", wasm_path.display());
 
         let module = Module::from_file(&self.engine, wasm_path)
-            .with_context(|| format!("Failed to load WASM module from {}", wasm_path.display()))?;
+            .with_context(|| format!("Failed to load WASM module from {}", wasm_path.display()))
+            .map_err(|e| anyhow!("{e:#}"))?;
 
         let mut wasi_builder = WasiCtxBuilder::new();
-        wasi_builder.args(args).context("Failed to set WASI args")?;
+        wasi_builder.args(args);
 
         for (key, value) in &self.config.env_vars {
-            wasi_builder
-                .env(key, value)
-                .context("Failed to set WASI environment variable")?;
+            wasi_builder.env(key, value);
         }
 
         // Preopen directories
         for (guest_path, host_path) in &self.config.allowed_dirs {
-            let dir = std::fs::OpenOptions::new()
-                .read(true)
-                .open(host_path)
-                .with_context(|| format!("Failed to open directory: {}", host_path.display()))?;
-
             wasi_builder
-                .preopened_dir(wasi_common::sync::Dir::from_std_file(dir), guest_path)
+                .preopened_dir(host_path, guest_path, FsPerms::ReadWrite)
                 .with_context(|| {
                     format!(
                         "Failed to preopen directory {} -> {}",
                         host_path.display(),
                         guest_path
                     )
-                })?;
+                })
+                .map_err(|e| anyhow!("{e:#}"))?;
         }
 
-        let wasi_ctx = wasi_builder.build();
+        let wasi_ctx: WasiP1Ctx = wasi_builder.build_p1();
         let mut store = Store::new(&self.engine, wasi_ctx);
 
-        let mut linker = Linker::new(&self.engine);
-        wasi_common::sync::add_to_linker(&mut linker, |ctx| ctx)
-            .context("Failed to add WASI to linker")?;
+        let mut linker: Linker<WasiP1Ctx> = Linker::new(&self.engine);
+        p1::add_to_linker_sync(&mut linker, |ctx| ctx)
+            .context("Failed to add WASI to linker")
+            .map_err(|e| anyhow!("{e:#}"))?;
 
         let instance = linker
             .instantiate(&mut store, &module)
-            .context("Failed to instantiate WASM module")?;
+            .context("Failed to instantiate WASM module")
+            .map_err(|e| anyhow!("{e:#}"))?;
 
         let run = instance
             .get_typed_func::<(), ()>(&mut store, "_start")
-            .context("Failed to get _start function")?;
+            .context("Failed to get _start function")
+            .map_err(|e| anyhow!("{e:#}"))?;
 
         let exit_code = match run.call(&mut store, ()) {
             Ok(_) => 0,
@@ -115,7 +116,7 @@ impl WasmBackend {
                 if let Some(exit) = e.downcast_ref::<I32Exit>() {
                     exit.0
                 } else {
-                    return Err(e).context("WASM execution failed");
+                    return Err(anyhow!("WASM execution failed: {e:#}"));
                 }
             }
         };
