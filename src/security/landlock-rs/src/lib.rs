@@ -18,9 +18,18 @@ pub enum LandlockError {
     Restriction(String),
 }
 
-const ACCESS_READ: u64 = 0x1;
-const ACCESS_WRITE: u64 = 0x2;
-const ACCESS_EXECUTE: u64 = 0x4;
+const ACCESS_READ: u64 = 0x0001;
+const ACCESS_WRITE: u64 = 0x0002;
+const ACCESS_EXECUTE: u64 = 0x0004;
+const ACCESS_READ_DIR: u64 = 0x0008;
+const ACCESS_REMOVE: u64 = 0x0010;
+const ACCESS_MAKE_CHAR: u64 = 0x0020;
+const ACCESS_MAKE_BLOCK: u64 = 0x0040;
+const ACCESS_MAKE_REG: u64 = 0x0080;
+const ACCESS_MAKE_SOCK: u64 = 0x0100;
+const ACCESS_MAKE_FIFO: u64 = 0x0200;
+const ACCESS_MAKE_DIR: u64 = 0x0400;
+const ACCESS_MAKE_SYM: u64 = 0x0800;
 
 fn access_rights_to_flags(access_rights: u64, is_dir: bool) -> BitFlags<AccessFs> {
     let mut access: BitFlags<AccessFs> = BitFlags::empty();
@@ -47,6 +56,36 @@ fn access_rights_to_flags(access_rights: u64, is_dir: bool) -> BitFlags<AccessFs
                 | AccessFs::MakeSock
                 | AccessFs::MakeFifo
                 | AccessFs::MakeSym;
+        }
+    }
+
+    if is_dir {
+        if access_rights & ACCESS_READ_DIR != 0 {
+            access |= AccessFs::ReadDir;
+        }
+        if access_rights & ACCESS_REMOVE != 0 {
+            access |= AccessFs::RemoveDir | AccessFs::RemoveFile;
+        }
+        if access_rights & ACCESS_MAKE_CHAR != 0 {
+            access |= AccessFs::MakeChar;
+        }
+        if access_rights & ACCESS_MAKE_BLOCK != 0 {
+            access |= AccessFs::MakeBlock;
+        }
+        if access_rights & ACCESS_MAKE_REG != 0 {
+            access |= AccessFs::MakeReg;
+        }
+        if access_rights & ACCESS_MAKE_SOCK != 0 {
+            access |= AccessFs::MakeSock;
+        }
+        if access_rights & ACCESS_MAKE_FIFO != 0 {
+            access |= AccessFs::MakeFifo;
+        }
+        if access_rights & ACCESS_MAKE_DIR != 0 {
+            access |= AccessFs::MakeDir;
+        }
+        if access_rights & ACCESS_MAKE_SYM != 0 {
+            access |= AccessFs::MakeSym;
         }
     }
 
@@ -246,5 +285,76 @@ mod tests {
         assert!(access_rights_to_flags(ACCESS_WRITE, false).contains(AccessFs::WriteFile));
         assert!(!access_rights_to_flags(ACCESS_WRITE, false).contains(AccessFs::MakeDir));
         assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::MakeDir));
+        assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::RemoveDir));
+        assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::RemoveFile));
+        assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::MakeReg));
+        assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::MakeSock));
+        assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::MakeFifo));
+        assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::MakeSym));
+    }
+
+    #[test]
+    fn policy_dsl_extended_bits_map_to_flags_on_dirs() {
+        assert_eq!(access_rights_to_flags(ACCESS_READ_DIR, true), AccessFs::ReadDir);
+        assert_eq!(
+            access_rights_to_flags(ACCESS_REMOVE, true),
+            AccessFs::RemoveDir | AccessFs::RemoveFile
+        );
+        assert_eq!(access_rights_to_flags(ACCESS_MAKE_CHAR, true), AccessFs::MakeChar);
+        assert_eq!(access_rights_to_flags(ACCESS_MAKE_BLOCK, true), AccessFs::MakeBlock);
+        assert_eq!(access_rights_to_flags(ACCESS_MAKE_REG, true), AccessFs::MakeReg);
+        assert_eq!(access_rights_to_flags(ACCESS_MAKE_SOCK, true), AccessFs::MakeSock);
+        assert_eq!(access_rights_to_flags(ACCESS_MAKE_FIFO, true), AccessFs::MakeFifo);
+        assert_eq!(access_rights_to_flags(ACCESS_MAKE_DIR, true), AccessFs::MakeDir);
+        assert_eq!(access_rights_to_flags(ACCESS_MAKE_SYM, true), AccessFs::MakeSym);
+    }
+
+    #[test]
+    fn policy_dsl_dir_only_bits_gated_on_is_dir() {
+        let dir_only_cases = [
+            (ACCESS_READ_DIR, AccessFs::ReadDir),
+            (ACCESS_REMOVE, AccessFs::RemoveDir),
+            (ACCESS_REMOVE, AccessFs::RemoveFile),
+            (ACCESS_MAKE_CHAR, AccessFs::MakeChar),
+            (ACCESS_MAKE_BLOCK, AccessFs::MakeBlock),
+            (ACCESS_MAKE_REG, AccessFs::MakeReg),
+            (ACCESS_MAKE_SOCK, AccessFs::MakeSock),
+            (ACCESS_MAKE_FIFO, AccessFs::MakeFifo),
+            (ACCESS_MAKE_DIR, AccessFs::MakeDir),
+            (ACCESS_MAKE_SYM, AccessFs::MakeSym),
+        ];
+
+        for (mask, flag) in dir_only_cases {
+            let file_flags = access_rights_to_flags(mask, false);
+            assert!(!file_flags.contains(flag));
+            assert_eq!(file_flags, AccessFs::ReadFile | AccessFs::Execute);
+        }
+
+        let all_bits = ACCESS_READ
+            | ACCESS_WRITE
+            | ACCESS_EXECUTE
+            | ACCESS_READ_DIR
+            | ACCESS_REMOVE
+            | ACCESS_MAKE_CHAR
+            | ACCESS_MAKE_BLOCK
+            | ACCESS_MAKE_REG
+            | ACCESS_MAKE_SOCK
+            | ACCESS_MAKE_FIFO
+            | ACCESS_MAKE_DIR
+            | ACCESS_MAKE_SYM;
+        let combined_dir = access_rights_to_flags(all_bits, true);
+        assert!(combined_dir.contains(AccessFs::ReadFile));
+        assert!(combined_dir.contains(AccessFs::WriteFile));
+        assert!(combined_dir.contains(AccessFs::Execute));
+        assert!(combined_dir.contains(AccessFs::ReadDir));
+        assert!(combined_dir.contains(AccessFs::RemoveDir));
+        assert!(combined_dir.contains(AccessFs::RemoveFile));
+        assert!(combined_dir.contains(AccessFs::MakeChar));
+        assert!(combined_dir.contains(AccessFs::MakeBlock));
+        assert!(combined_dir.contains(AccessFs::MakeReg));
+        assert!(combined_dir.contains(AccessFs::MakeSock));
+        assert!(combined_dir.contains(AccessFs::MakeFifo));
+        assert!(combined_dir.contains(AccessFs::MakeDir));
+        assert!(combined_dir.contains(AccessFs::MakeSym));
     }
 }

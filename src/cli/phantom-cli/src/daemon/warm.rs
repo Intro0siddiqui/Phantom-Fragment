@@ -273,6 +273,7 @@ impl RingBuffer {
 pub struct ActiveSession {
     pub name: String,
     pub command_pid: u32,
+    pub command_pid_is_host: bool,
     pub mother_pid: nix::unistd::Pid,
     pub mother_cgroup: Option<CgroupManager>,
     pub pty_master: RawFd,
@@ -2429,6 +2430,48 @@ fn handle_session_exec(
     let pty = super::pty::PtySession::open_raw(None).context("Failed to allocate daemon PTY")?;
     let (master_fd, slave_fd) = pty.into_raw_parts();
 
+    struct FdGuard(Option<RawFd>);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            if let Some(fd) = self.0.take() {
+                if fd >= 0 {
+                    unsafe {
+                        libc::close(fd);
+                    }
+                }
+            }
+        }
+    }
+
+    struct MotherGuard {
+        pid: Option<Pid>,
+        cgroup: Option<CgroupManager>,
+    }
+    impl Drop for MotherGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.pid.take() {
+                let _ = kill(pid, Signal::SIGKILL);
+                let _ = nix::sys::wait::waitpid(pid, None);
+            }
+            if let Some(cgroup) = self.cgroup.take() {
+                let _ = cgroup.destroy();
+            }
+        }
+    }
+
+    struct FdVecGuard(Vec<RawFd>);
+    impl Drop for FdVecGuard {
+        fn drop(&mut self) {
+            if !self.0.is_empty() {
+                close_fds(&self.0);
+                self.0.clear();
+            }
+        }
+    }
+
+    let mut master_guard = FdGuard(Some(master_fd));
+    let slave_guard = FdGuard(Some(slave_fd));
+
     unsafe {
         let flags = libc::fcntl(master_fd, libc::F_GETFL, 0);
         libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
@@ -2467,6 +2510,10 @@ fn handle_session_exec(
         None,
         Some((session_layer, LayerKind::Disk)),
     )?;
+    let mut mother_guard = MotherGuard {
+        pid: Some(mother_pid),
+        cgroup: mother_cgroup,
+    };
 
     write_message_with_fds(
         &mother_stream,
@@ -2475,18 +2522,22 @@ fn handle_session_exec(
     )
     .context("Failed to send request to warm mother")?;
 
-    close_fds(&[slave_fd]);
+    drop(slave_guard);
 
-    let mut started_fds = Vec::new();
-    let started_msg = read_message_with_fds(&mother_stream, &mut started_fds)
+    let mut started_fds = FdVecGuard(Vec::new());
+    let started_msg = read_message_with_fds(&mother_stream, &mut started_fds.0)
         .context("Failed to read start confirmation from mother")?;
     let started_resp = parse_exec_response(&started_msg.payload)?;
-    let command_pid = if let Some(&pfd) = started_fds.first() {
+    let (command_pid, command_pid_is_host) = if let Some(&pfd) = started_fds.0.first() {
         let host_pid = extract_host_pid_from_pidfd(pfd);
-        close_fds(&started_fds);
-        host_pid.unwrap_or(started_resp.pid)
+        drop(started_fds);
+        match host_pid {
+            Some(pid) => (pid, true),
+            None => (started_resp.pid, false),
+        }
     } else {
-        started_resp.pid
+        drop(started_fds);
+        (started_resp.pid, false)
     };
 
     let now = std::time::SystemTime::now()
@@ -2524,9 +2575,11 @@ fn handle_session_exec(
         (None, None)
     };
 
+    let mother_cgroup = mother_guard.cgroup.take();
     let active = ActiveSession {
         name: session_name.to_string(),
         command_pid,
+        command_pid_is_host,
         mother_pid,
         mother_cgroup,
         pty_master: master_fd,
@@ -2550,6 +2603,11 @@ fn handle_session_exec(
         .lock()
         .unwrap()
         .insert(session_name.to_string(), active);
+
+    // Ownership of mother_pid, mother_cgroup, and master_fd has moved into
+    // active_sessions and the spawned drainer/waiter threads.
+    mother_guard.pid = None;
+    master_guard.0 = None;
 
     let state_drain = Arc::clone(state);
     let rb_drain = Arc::clone(&ring_buffer);
@@ -3089,28 +3147,20 @@ fn handle_signal(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
     };
 
     let session_guard = state.active_sessions.lock().unwrap();
-    if !target_name.is_empty() {
-        if let Some(session) = session_guard.get(&target_name) {
-            if session.command_pid > 0 {
-                unsafe {
-                    libc::kill(session.command_pid as i32, signo);
-                }
-            }
-            return send_response(
+    let session = if !target_name.is_empty() {
+        session_guard.get(&target_name)
+    } else {
+        session_guard.values().next()
+    };
+    if let Some(session) = session {
+        if !session.command_pid_is_host || session.command_pid == 0 {
+            return send_error(
                 stream,
-                MessageType::ExecResponse,
-                &ExecResponse {
-                    exit_code: 0,
-                    pid: session.command_pid,
-                    error: None,
-                },
+                "cannot safely signal session: host PID unavailable (no pidfd)",
             );
         }
-    } else if let Some(session) = session_guard.values().next() {
-        if session.command_pid > 0 {
-            unsafe {
-                libc::kill(session.command_pid as i32, signo);
-            }
+        unsafe {
+            libc::kill(session.command_pid as i32, signo);
         }
         return send_response(
             stream,

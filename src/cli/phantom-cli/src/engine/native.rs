@@ -381,33 +381,30 @@ fn read_all(fd: RawFd) -> Vec<u8> {
     out
 }
 
+fn write_raw(fd: RawFd, bytes: &[u8]) {
+    // SAFETY: writing to the pipe created before the fork; caller owns the slice.
+    unsafe {
+        libc::write(fd, bytes.as_ptr().cast(), bytes.len());
+    }
+}
+
 /// Report a setup failure to the parent and exit.
 ///
 /// `kind` is `b'U'` for "this host cannot provide the primitive" and `b'F'`
 /// for everything else.
 fn report(fd: RawFd, kind: u8, step: &str) -> ! {
-    let errno = std::io::Error::last_os_error();
-    let msg = format!("{}: {}", step, errno);
-    let mut buf = Vec::with_capacity(msg.len() + 2);
-    buf.push(kind);
-    buf.extend_from_slice(msg.as_bytes());
-    // SAFETY: writing to the pipe created before the fork.
-    unsafe {
-        libc::write(fd, buf.as_ptr().cast(), buf.len());
-        libc::_exit(SETUP_FAILED);
-    }
+    write_raw(fd, &[kind]);
+    write_raw(fd, step.as_bytes());
+    // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
+    unsafe { libc::_exit(SETUP_FAILED) };
 }
 
 /// Report a fatal (non-fallback) failure and exit.
 fn fatal(fd: RawFd, msg: &str) -> ! {
-    let mut buf = Vec::with_capacity(msg.len() + 1);
-    buf.push(b'F');
-    buf.extend_from_slice(msg.as_bytes());
-    // SAFETY: writing to the report pipe.
-    unsafe {
-        libc::write(fd, buf.as_ptr().cast(), buf.len());
-        libc::_exit(SETUP_FAILED);
-    }
+    write_raw(fd, &[b'F']);
+    write_raw(fd, msg.as_bytes());
+    // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
+    unsafe { libc::_exit(SETUP_FAILED) };
 }
 
 /// Values both fork children need, bundled to keep the fork entry points from
@@ -455,12 +452,10 @@ fn run_sandbox(
             report(report_fd, b'U', "write /proc/self/setgroups");
         }
     }
-    if let Err(e) = write_proc_file("/proc/self/uid_map", uid_map.as_bytes()) {
-        log::debug!("uid_map write failed: {}", e);
+    if write_proc_file("/proc/self/uid_map", uid_map.as_bytes()).is_err() {
         report(report_fd, b'U', "write /proc/self/uid_map");
     }
-    if let Err(e) = write_proc_file("/proc/self/gid_map", gid_map.as_bytes()) {
-        log::debug!("gid_map write failed: {}", e);
+    if write_proc_file("/proc/self/gid_map", gid_map.as_bytes()).is_err() {
         report(report_fd, b'U', "write /proc/self/gid_map");
     }
 
@@ -558,20 +553,13 @@ fn run_reaper(
         // Runtime directories stay writable even when the root is read-only.
         // They are per-fragment either way, so nothing here can leak.
         for dir in [&setup.run_dir, &setup.vartmp_dir] {
-            if libc::mount(
+            let _ = libc::mount(
                 c"tmpfs".as_ptr(),
                 dir.as_ptr(),
                 c"tmpfs".as_ptr(),
                 libc::MS_NOSUID | libc::MS_NODEV,
                 c"mode=1777".as_ptr().cast(),
-            ) != 0
-            {
-                log::warn!(
-                    "{} could not be mounted: {}",
-                    dir.to_string_lossy(),
-                    std::io::Error::last_os_error()
-                );
-            }
+            );
         }
         // procfs can only be mounted from the PID namespace that will own it,
         // which is why this happens here and not before the fork.
@@ -624,10 +612,6 @@ fn run_reaper(
         )
     };
     if devpts != 0 {
-        log::warn!(
-            "devpts newinstance unavailable ({}); binding the host /dev/pts read-only",
-            std::io::Error::last_os_error()
-        );
         // SAFETY: mount(2) with a static source and a valid target.
         if unsafe {
             libc::mount(
@@ -647,19 +631,13 @@ fn run_reaper(
     unsafe {
         libc::unlink(setup.ptmx.as_ptr());
         libc::symlink(c"pts/ptmx".as_ptr(), setup.ptmx.as_ptr());
-        if libc::mount(
+        let _ = libc::mount(
             c"tmpfs".as_ptr(),
             setup.devshm_dir.as_ptr(),
             c"tmpfs".as_ptr(),
             libc::MS_NOSUID | libc::MS_NODEV,
             c"mode=1777".as_ptr().cast(),
-        ) != 0
-        {
-            log::warn!(
-                "/dev/shm could not be mounted: {}",
-                std::io::Error::last_os_error()
-            );
-        }
+        );
     }
 
     if let Some((source, target)) = &setup.resolv {

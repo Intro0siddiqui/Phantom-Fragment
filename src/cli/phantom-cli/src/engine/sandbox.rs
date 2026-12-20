@@ -165,21 +165,13 @@ pub(crate) fn drop_child_capabilities(last_cap: libc::c_int) {
         inheritable: 0,
     }; 2];
     // SAFETY: capset takes a header and an array of two data words, matching
-    // _LINUX_CAPABILITY_VERSION_3.
-    let ret =
-        unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
-    if ret != 0 {
-        log::warn!("capset(clear) failed: {}", std::io::Error::last_os_error());
-    }
+    // _LINUX_CAPABILITY_VERSION_3. Errors are ignored here because this runs
+    // post-fork where logging can deadlock, and failure is non-fatal.
+    unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
 
     // no_new_privs is what makes the drop stick across execve.
     // SAFETY: prctl with PR_SET_NO_NEW_PRIVS takes the flag value as arg2.
-    if unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
-        log::warn!(
-            "PR_SET_NO_NEW_PRIVS failed: {}",
-            std::io::Error::last_os_error()
-        );
-    }
+    unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
 }
 
 /// Write a single value to a procfs control file.
@@ -187,8 +179,46 @@ pub(crate) fn drop_child_capabilities(last_cap: libc::c_int) {
 /// Used for `/proc/self/{setgroups,uid_map,gid_map}` after entering a user
 /// namespace. The kernel requires the mapping to be written in one call.
 pub(crate) fn write_proc_file(path: &str, data: &[u8]) -> std::io::Result<()> {
-    use std::io::Write as _;
+    let bytes = path.as_bytes();
+    let mut buf = [0u8; 128];
+    if bytes.len() >= buf.len() || bytes.contains(&0) {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    buf[..bytes.len()].copy_from_slice(bytes);
 
-    let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
-    file.write_all(data)
+    // SAFETY: `buf` is NUL-terminated and strictly owned by this stack frame.
+    let fd = unsafe { libc::open(buf.as_ptr().cast(), libc::O_WRONLY | libc::O_CLOEXEC) };
+    if fd < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+
+    let mut written = 0;
+    let res = loop {
+        if written == data.len() {
+            break Ok(());
+        }
+        // SAFETY: `fd` is a valid open descriptor and the slice stays in bounds.
+        let n = unsafe {
+            libc::write(
+                fd,
+                data[written..].as_ptr().cast(),
+                data.len() - written,
+            )
+        };
+        if n < 0 {
+            let err = std::io::Error::last_os_error();
+            if err.raw_os_error() == Some(libc::EINTR) {
+                continue;
+            }
+            break Err(err);
+        }
+        if n == 0 {
+            break Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
+        }
+        written += n as usize;
+    };
+
+    // SAFETY: `fd` was opened above and is closed exactly once.
+    unsafe { libc::close(fd) };
+    res
 }
