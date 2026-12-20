@@ -6,7 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 log = { workspace = true }
-nix = { version = "0.27", features = ["sched", "mount"] }
+nix = { version = "0.31", features = ["sched", "mount"] }
 futures = "0.3"
 rtnetlink = "0.23"
 netlink-packet-route = "0.33"

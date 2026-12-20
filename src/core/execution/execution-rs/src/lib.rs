@@ -361,7 +361,7 @@ impl AdaptiveEngine {
                         // Cannot log here - signal restoration failed in child
                         // Use minimal async-signal-safe output
                         let _ = nix::unistd::write(
-                            libc::STDERR_FILENO,
+                            std::io::stderr(),
                             b"fork: failed to restore signal mask\n",
                         );
                         libc::_exit(127);
@@ -370,7 +370,7 @@ impl AdaptiveEngine {
                     if let Err(e) = self.apply_security_policies(mode) {
                         // eprintln is NOT async-signal-safe, use write syscall
                         let msg = format!("Failed to apply security policies: {:?}\n", e);
-                        let _ = nix::unistd::write(libc::STDERR_FILENO, msg.as_bytes());
+                        let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
                         libc::_exit(1);
                     }
 
@@ -380,7 +380,7 @@ impl AdaptiveEngine {
                         // privilege checks were already done at CLI layer
                         if let Err(e) = manager.apply_container_security("fragment", policy, true) {
                             let msg = format!("Failed to apply security policy: {:?}\n", e);
-                            let _ = nix::unistd::write(libc::STDERR_FILENO, msg.as_bytes());
+                            let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
                             libc::_exit(1);
                         }
                     }
@@ -388,7 +388,7 @@ impl AdaptiveEngine {
                     if let Some(hw) = hardware {
                         if let Err(e) = self.apply_hardware_isolation(hw) {
                             let msg = format!("Failed to apply hardware isolation: {:?}\n", e);
-                            let _ = nix::unistd::write(libc::STDERR_FILENO, msg.as_bytes());
+                            let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
                             libc::_exit(1);
                         }
                     }

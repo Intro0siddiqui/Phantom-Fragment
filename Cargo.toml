@@ -71,7 +71,7 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 
 # System interaction
-nix = { version = "0.27", features = ["process", "sched", "mount"] }
+nix = { version = "0.31", features = ["process", "sched", "mount"] }
 libc = "0.2"
 
 

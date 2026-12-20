@@ -1602,7 +1602,7 @@ impl MotherWaiter {
         let _ = self.tx.send(result);
         let one: u64 = 1;
         // Non-blocking EAGAIN means a wakeup is already pending, which is fine.
-        let _ = nix::unistd::write(self.wake_fd.as_raw_fd(), &one.to_ne_bytes());
+        let _ = nix::unistd::write(&self.wake_fd, &one.to_ne_bytes());
     }
 }
 
@@ -1729,7 +1729,7 @@ fn await_mother_response_pipelined(
 
         if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let mut val = [0u8; std::mem::size_of::<u64>()];
-            let _ = nix::unistd::read(wake_raw, &mut val);
+            let _ = nix::unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(wake_raw) }, &mut val);
             match rx.try_recv() {
                 Ok(res) => return res,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1742,7 +1742,7 @@ fn await_mother_response_pipelined(
 
         if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let mut byte = [0u8; 1];
-            let (signo, eof) = match nix::unistd::read(client_fd, &mut byte) {
+            let (signo, eof) = match nix::unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(client_fd) }, &mut byte) {
                 Ok(n) if n > 0 => (byte[0], false),
                 _ => (libc::SIGKILL as u8, true),
             };
@@ -2703,10 +2703,10 @@ fn handle_session_exec(
     let pty_master = Arc::new(unsafe { OwnedFd::from_raw_fd(master_fd) });
     let slave_guard = FdGuard(Some(slave_fd));
 
-    if let Ok(flags) = nix::fcntl::fcntl(pty_master.as_raw_fd(), nix::fcntl::FcntlArg::F_GETFL) {
+    if let Ok(flags) = nix::fcntl::fcntl(&pty_master, nix::fcntl::FcntlArg::F_GETFL) {
         let mut oflags = nix::fcntl::OFlag::from_bits_truncate(flags);
         oflags.insert(nix::fcntl::OFlag::O_NONBLOCK);
-        let _ = nix::fcntl::fcntl(pty_master.as_raw_fd(), nix::fcntl::FcntlArg::F_SETFL(oflags));
+        let _ = nix::fcntl::fcntl(&pty_master, nix::fcntl::FcntlArg::F_SETFL(oflags));
     }
 
     let chroot_cwd = validate_and_translate_cwd(&state.config, request.cwd.as_deref())?;
@@ -3039,7 +3039,7 @@ fn pty_drainer_loop(
         if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
             let mut eof = false;
             loop {
-                match nix::unistd::read(master_fd, &mut buf) {
+                match nix::unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) }, &mut buf) {
                     Ok(0) => {
                         eof = true;
                         break;
@@ -3246,7 +3246,7 @@ fn run_attached_client_relay(
                     match relay.read(&mut inbuf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let _ = nix::unistd::write(master_fd, &inbuf[..n]);
+                            let _ = nix::unistd::write(unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) }, &inbuf[..n]);
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(_) => break,
@@ -3844,7 +3844,7 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i
         }
 
         if (pfds[1].revents & libc::POLLIN) != 0 {
-            match nix::unistd::read(relay_fd, &mut buf) {
+            match nix::unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(relay_fd) }, &mut buf) {
                 Ok(n) if n > 0 => {
                     let _ = std::io::stdout().write_all(&buf[..n]);
                     let _ = std::io::stdout().flush();
@@ -3854,7 +3854,7 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i
         }
 
         if (pfds[2].revents & libc::POLLIN) != 0 {
-            if let Ok(n) = nix::unistd::read(libc::STDIN_FILENO, &mut buf) {
+            if let Ok(n) = nix::unistd::read(std::io::stdin(), &mut buf) {
                 if n > 0 {
                     let _ = (&*relay).write_all(&buf[..n]);
                 }

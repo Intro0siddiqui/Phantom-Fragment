@@ -1614,7 +1614,7 @@ dependencies = [
  "log",
  "memory-rs",
  "network-rs",
- "nix 0.27.1",
+ "nix 0.31.3",
  "policy-dsl-rs",
  "seccomp-rs",
  "security-rs",
@@ -2209,7 +2209,7 @@ dependencies = [
  "flate2",
  "image-store-rs",
  "log",
- "nix 0.27.1",
+ "nix 0.31.3",
  "oci-registry-rs",
  "serde",
  "serde_json",
@@ -2292,7 +2292,7 @@ dependencies = [
  "memory-rs",
  "metrics-rs",
  "network-rs",
- "nix 0.27.1",
+ "nix 0.31.3",
  "phantom-migrate",
  "policy-dsl-rs",
  "predicates",
@@ -2786,23 +2786,11 @@ dependencies = [
  "ipnetwork",
  "log",
  "netlink-packet-route",
- "nix 0.27.1",
+ "nix 0.31.3",
  "rtnetlink",
  "serde",
  "thiserror 2.0.21",
  "tokio",
-]
-
-[[package]]
-name = "nix"
-version = "0.27.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2eb04e9c688eff1c89d72b407f168cf79bb9e867a9d3323ed6c01519eb9cc053"
-dependencies = [
- "bitflags 2.13.2",
- "cfg-if",
- "libc",
- "memoffset",
 ]
 
 [[package]]
@@ -2840,6 +2828,7 @@ dependencies = [
  "cfg-if",
  "cfg_aliases",
  "libc",
+ "memoffset",
 ]
 
 [[package]]
@@ -3200,7 +3189,7 @@ dependencies = [
  "memory-rs",
  "metrics-rs",
  "network-rs",
- "nix 0.27.1",
+ "nix 0.31.3",
  "oci-registry-rs",
  "phantom-build",
  "phantom-debug",
@@ -3263,7 +3252,7 @@ dependencies = [
  "criterion",
  "futures",
  "libc",
- "nix 0.27.1",
+ "nix 0.31.3",
  "procfs",
  "regex",
  "serde",
@@ -3285,7 +3274,7 @@ dependencies = [
  "clap",
  "env_logger",
  "log",
- "nix 0.27.1",
+ "nix 0.31.3",
  "phantom-build",
  "regex",
  "serde",
@@ -3949,7 +3938,7 @@ dependencies = [
  "libc",
  "libseccomp",
  "log",
- "nix 0.27.1",
+ "nix 0.31.3",
  "serde",
  "tokio",
  "types-rs",
@@ -5993,6 +5982,6 @@ dependencies = [
  "cc",
  "libc",
  "log",
- "nix 0.27.1",
+ "nix 0.31.3",
  "types-rs",
 ]

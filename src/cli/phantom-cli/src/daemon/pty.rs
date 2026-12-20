@@ -224,7 +224,7 @@ impl PtySession {
 
             if master_open && pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
             {
-                match unistd::read(master, &mut buf) {
+                match unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(master) }, &mut buf) {
                     Ok(n) if n > 0 => write_all(libc::STDOUT_FILENO, &buf[..n]),
                     // EOF or EIO means every slave is closed: the command is gone.
                     _ => master_open = false,
@@ -232,10 +232,10 @@ impl PtySession {
             }
 
             if stdin_open && pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                match unistd::read(libc::STDIN_FILENO, &mut buf) {
+                match unistd::read(std::io::stdin(), &mut buf) {
                     Ok(n) if n > 0 => {
                         if master_open {
-                            let _ = unistd::write(master, &buf[..n]);
+                            let _ = unistd::write(unsafe { std::os::fd::BorrowedFd::borrow_raw(master) }, &buf[..n]);
                         }
                     }
                     _ => stdin_open = false,
@@ -285,7 +285,7 @@ impl PtySession {
             if ready <= 0 {
                 return;
             }
-            match unistd::read(master, buf) {
+            match unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(master) }, buf) {
                 Ok(n) if n > 0 => write_all(libc::STDOUT_FILENO, &buf[..n]),
                 _ => return,
             }
@@ -312,7 +312,7 @@ impl Drop for PtySession {
 /// Write the whole buffer to a descriptor, retrying short writes and EINTR.
 fn write_all(fd: RawFd, mut data: &[u8]) {
     while !data.is_empty() {
-        match unistd::write(fd, data) {
+        match unistd::write(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }, data) {
             Ok(0) => return,
             Ok(n) => data = &data[n..],
             Err(Errno::EINTR) => continue,

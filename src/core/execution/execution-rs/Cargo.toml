@@ -16,7 +16,7 @@ landlock-rs = { path = "../../../security/landlock-rs" }
 capabilities-rs = { path = "../../../security/capabilities-rs" }
 network-rs = { path = "../../network-rs" }
 memory-rs = { path = "../../../memory/discipline/memory-rs" }
-nix = { version = "0.27", features = ["process", "fs"] }
+nix = { version = "0.31", features = ["process", "fs"] }
 libc = "0.2"
 log = "0.4"
 wasm-rs = { path = "../../wasm-rs" }

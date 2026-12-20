@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 libc = "0.2"
-nix = { version = "0.27", features = ["process", "sched", "signal"] }
+nix = { version = "0.31", features = ["process", "sched", "signal"] }
 log = "0.4"
 types-rs = { path = "../types/types-rs" }
 

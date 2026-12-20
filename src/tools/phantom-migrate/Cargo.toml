@@ -35,4 +35,4 @@ walkdir = "2.4"
 which = { workspace = true }
 
 # For mount operations (fallback extraction method)
-nix = { version = "0.27", features = ["mount", "user"] }
+nix = { version = "0.31", features = ["mount", "user"] }
