@@ -58,14 +58,7 @@ pub async fn exec(_ctx: CommandContext<'_>, command: NetworkCommands) -> Result<
             );
         }
         NetworkCommands::AddIp { interface, ip } => {
-            let (ip_addr, prefix_len) = if let Some(idx) = ip.find('/') {
-                let addr_str = &ip[..idx];
-                let prefix_str = &ip[idx + 1..];
-                let prefix: u8 = prefix_str.parse().unwrap_or(24);
-                (addr_str.parse::<std::net::IpAddr>()?, prefix)
-            } else {
-                (ip.parse::<std::net::IpAddr>()?, 24)
-            };
+            let (ip_addr, prefix_len) = parse_ip_cidr(&ip)?;
 
             println!(
                 "{} Adding IP {} to interface: {}",
@@ -105,4 +98,73 @@ pub async fn exec(_ctx: CommandContext<'_>, command: NetworkCommands) -> Result<
     }
 
     Ok(())
+}
+
+fn parse_ip_cidr(ip: &str) -> Result<(std::net::IpAddr, u8)> {
+    if let Some((addr_str, prefix_str)) = ip.split_once('/') {
+        let addr: std::net::IpAddr = addr_str
+            .parse()
+            .map_err(|e| anyhow::anyhow!("Invalid IP address '{}': {}", addr_str, e))?;
+        let prefix: u8 = prefix_str
+            .parse()
+            .map_err(|e| anyhow::anyhow!("Invalid CIDR prefix length '{}': {}", prefix_str, e))?;
+        let max_prefix = match addr {
+            std::net::IpAddr::V4(_) => 32,
+            std::net::IpAddr::V6(_) => 128,
+        };
+        if prefix > max_prefix {
+            anyhow::bail!(
+                "CIDR prefix length /{} out of range for {} (max /{})",
+                prefix,
+                addr,
+                max_prefix
+            );
+        }
+        Ok((addr, prefix))
+    } else {
+        let addr: std::net::IpAddr = ip
+            .parse()
+            .map_err(|e| anyhow::anyhow!("Invalid IP address '{}': {}", ip, e))?;
+        let default_prefix = match addr {
+            std::net::IpAddr::V4(_) => 24,
+            std::net::IpAddr::V6(_) => 64,
+        };
+        Ok((addr, default_prefix))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_ip_cidr;
+    use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
+
+    #[test]
+    fn parses_valid_ipv4_and_ipv6_cidr() {
+        assert_eq!(
+            parse_ip_cidr("192.168.1.10/24").unwrap(),
+            (IpAddr::V4(Ipv4Addr::new(192, 168, 1, 10)), 24)
+        );
+        assert_eq!(
+            parse_ip_cidr("10.0.0.1").unwrap(),
+            (IpAddr::V4(Ipv4Addr::new(10, 0, 0, 1)), 24)
+        );
+        assert_eq!(
+            parse_ip_cidr("fd00::1/64").unwrap(),
+            (IpAddr::V6("fd00::1".parse::<Ipv6Addr>().unwrap()), 64)
+        );
+        assert_eq!(
+            parse_ip_cidr("fd00::1").unwrap(),
+            (IpAddr::V6("fd00::1".parse::<Ipv6Addr>().unwrap()), 64)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_cidr_prefixes() {
+        assert!(parse_ip_cidr("192.168.1.10/abc").is_err());
+        assert!(parse_ip_cidr("192.168.1.10/").is_err());
+        assert!(parse_ip_cidr("192.168.1.10/33").is_err());
+        assert!(parse_ip_cidr("fd00::1/129").is_err());
+        assert!(parse_ip_cidr("192.168.1.10/24/16").is_err());
+        assert!(parse_ip_cidr("not-an-ip/24").is_err());
+    }
 }

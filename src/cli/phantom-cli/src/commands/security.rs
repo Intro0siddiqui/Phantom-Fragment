@@ -106,7 +106,12 @@ pub async fn exec(ctx: CommandContext<'_>, command: SecurityCommands) -> Result<
             min_severity,
             rootfs,
         } => {
-            print_header(&format!("Security Scan: {}", target));
+            let report_format = security_scanner::ReportFormat::from_str(&format);
+            let is_json = report_format == security_scanner::ReportFormat::Json;
+
+            if !is_json {
+                print_header(&format!("Security Scan: {}", target));
+            }
 
             // Determine rootfs path
             let rootfs_path = if let Some(path) = rootfs {
@@ -124,26 +129,37 @@ pub async fn exec(ctx: CommandContext<'_>, command: SecurityCommands) -> Result<
             };
 
             if !rootfs_path.exists() {
-                println!(
-                    "  {} Rootfs not found: {}",
-                    "Warning:".yellow(),
-                    rootfs_path.display()
-                );
-                println!();
-                println!("  {} To scan an image, first pull it:", "Info:".yellow());
-                println!("    phantom run {} <command>", target);
-                println!();
-                println!(
-                    "  {} Or specify rootfs path with --rootfs",
-                    "Note:".yellow()
-                );
-                return Ok(());
+                if is_json {
+                    let err_json = serde_json::json!({
+                        "error": "Rootfs not found",
+                        "target": target,
+                        "rootfs": rootfs_path.display().to_string(),
+                    });
+                    println!("{}", serde_json::to_string_pretty(&err_json)?);
+                } else {
+                    println!(
+                        "  {} Rootfs not found: {}",
+                        "Warning:".yellow(),
+                        rootfs_path.display()
+                    );
+                    println!();
+                    println!("  {} To scan an image, first pull it:", "Info:".yellow());
+                    println!("    phantom run {} <command>", target);
+                    println!();
+                    println!(
+                        "  {} Or specify rootfs path with --rootfs",
+                        "Note:".yellow()
+                    );
+                }
+                anyhow::bail!("Rootfs not found: {}", rootfs_path.display());
             }
 
-            println!("  {:<20} {}", "Target:".yellow(), target);
-            println!("  {:<20} {}", "Depth:".yellow(), depth);
-            println!("  {:<20} {}", "Rootfs:".yellow(), rootfs_path.display());
-            println!();
+            if !is_json {
+                println!("  {:<20} {}", "Target:".yellow(), target);
+                println!("  {:<20} {}", "Depth:".yellow(), depth);
+                println!("  {:<20} {}", "Rootfs:".yellow(), rootfs_path.display());
+                println!();
+            }
 
             // Create scanner configuration
             let scan_config = security_scanner::ScanConfig {
@@ -157,8 +173,10 @@ pub async fn exec(ctx: CommandContext<'_>, command: SecurityCommands) -> Result<
             // Create scanner and run scan
             let scanner = security_scanner::SecurityScanner::with_config(scan_config);
 
-            println!("  {} Running vulnerability scan...", "→".yellow());
-            println!();
+            if !is_json {
+                println!("  {} Running vulnerability scan...", "→".yellow());
+                println!();
+            }
 
             // Run the scan
             let scan_result = scanner
@@ -166,24 +184,22 @@ pub async fn exec(ctx: CommandContext<'_>, command: SecurityCommands) -> Result<
                 .await
                 .context("Scan failed")?;
 
-            // Generate report
-            let report_format = security_scanner::ReportFormat::from_str(&format);
+            // Generate and print report
             let report = security_scanner::ScanReport::new(scan_result.clone(), report_format);
-
-            // Print report
             println!("{}", report.generate());
 
-            // Exit with error code if critical vulnerabilities found
-            if scan_result.risk_level == security_scanner::RiskLevel::Critical
-                || scan_result.risk_level == security_scanner::RiskLevel::High
-            {
-                println!(
-                    "  {} Scan completed with {} risk level",
-                    "⚠".yellow(),
-                    scan_result.risk_level.to_string().red().bold()
-                );
-            } else {
-                println!("  {} Scan completed successfully", "✓".green().bold());
+            if !is_json {
+                if scan_result.risk_level == security_scanner::RiskLevel::Critical
+                    || scan_result.risk_level == security_scanner::RiskLevel::High
+                {
+                    println!(
+                        "  {} Scan completed with {} risk level",
+                        "⚠".yellow(),
+                        scan_result.risk_level.to_string().red().bold()
+                    );
+                } else {
+                    println!("  {} Scan completed successfully", "✓".green().bold());
+                }
             }
         }
 
