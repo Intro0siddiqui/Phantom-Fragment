@@ -38,7 +38,7 @@ indicatif = "0.17"
 tokio = { version = "1.35", features = ["full"] }
 
 # HTTP client for ADD instruction (URL downloads)
-reqwest = { version = "0.11", features = ["blocking"] }
+reqwest = { workspace = true, features = ["blocking"] }
 
 # Our crates
 image-store-rs = { path = "../../storage/image-store-rs" }

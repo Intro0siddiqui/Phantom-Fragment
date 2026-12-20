@@ -60,6 +60,7 @@ rust-version = "1.99.1"
 anyhow = "1.0"
 thiserror = "2"
 toml = "1"
+reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "query"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
