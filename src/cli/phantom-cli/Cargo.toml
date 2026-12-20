@@ -21,7 +21,7 @@ colored = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_yaml_ng = { workspace = true }
-toml = "0.8"
+toml = { workspace = true }
 reqwest = { version = "0.11", features = ["json"] }
 nix = { version = "0.27", features = ["user", "signal", "process", "socket", "dir", "env", "fs"] }
 which = { workspace = true }
@@ -34,7 +34,6 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 
 # HTTP server for metrics
-hyper = { version = "0.14", features = ["server", "tcp"] }
 
 # Debug library
 debug-rs = { path = "../../monitoring/debug/debug-rs", package = "phantom-debug" }

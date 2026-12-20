@@ -58,7 +58,8 @@ rust-version = "1.99.1"
 [workspace.dependencies]
 # Common dependencies
 anyhow = "1.0"
-thiserror = "1.0"
+thiserror = "2"
+toml = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["full"] }
@@ -84,9 +85,6 @@ cbindgen = "0.29"
 which = "8"
 keyring = { version = "3", features = ["async-secret-service", "tokio", "crypto-rust"] }
 serde_yaml_ng = "0.10"
-
-# HTTP server for metrics
-hyper = { version = "0.14", features = ["server", "tcp"] }
 
 [profile.release]
 opt-level = 3

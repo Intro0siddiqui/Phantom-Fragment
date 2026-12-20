@@ -6,7 +6,7 @@ edition.workspace = true
 [dependencies]
 types-rs = { path = "../../../core/types/types-rs" }
 policy-dsl-rs = { path = "../../policy-dsl-rs" }
-thiserror = "1.0"
+thiserror = { workspace = true }
 log = "0.4"
 anyhow = "1.0"
 caps = "0.5"

@@ -13,7 +13,7 @@ futures = "0.3"
 base64 = "0.21"
 sha2 = "0.10"
 log = "0.4"
-thiserror = "1.0"
+thiserror = { workspace = true }
 home = "0.5"
 which = { workspace = true }
 indicatif = "0.17"
