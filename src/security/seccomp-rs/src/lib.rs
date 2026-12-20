@@ -30,15 +30,22 @@ pub fn apply_profile(name: &str) -> Result<(), SeccompError> {
         return Ok(());
     }
 
-    // For hardened modes, use stricter default action
+    // Validate profile name before allocating ScmpFilterContext.
     let default_action = match name {
         "strict" | "hardened" => ScmpAction::Errno(libc::EPERM),
-        _ => ScmpAction::Allow,
+        "default" | "sandbox" => ScmpAction::Allow,
+        _ => return Err(SeccompError::UnknownProfile(name.to_string())),
     };
     let mut ctx = ScmpFilterContext::new(default_action)?;
 
     match name {
         "default" | "sandbox" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                let _ = ctx.add_arch(ScmpArch::X86);
+                let _ = ctx.add_arch(ScmpArch::X32);
+            }
+
             // Block dangerous syscalls while allowing most operations
             let blocked_syscalls = [
                 "ptrace",

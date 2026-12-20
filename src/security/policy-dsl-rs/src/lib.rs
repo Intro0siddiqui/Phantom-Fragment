@@ -121,7 +121,10 @@ impl PolicyCompiler {
             .get(policy_name)
             .ok_or_else(|| PhantomError::Internal(format!("Policy not found: {}", policy_name)))?;
 
-        let seccomp_filter = if !policy.seccomp.rules.is_empty() {
+        let seccomp_filter = if !policy.seccomp.rules.is_empty()
+            || (!policy.seccomp.default_action.is_empty()
+                && policy.seccomp.default_action != "allow")
+        {
             Some(self.compile_seccomp(&policy.seccomp)?)
         } else {
             None
@@ -138,13 +141,26 @@ impl PolicyCompiler {
 
     /// Compile seccomp rules to BPF bytecode
     fn compile_seccomp(&self, seccomp: &SeccompPolicy) -> Result<Vec<u8>, PhantomError> {
-        use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall};
+        use libseccomp::{
+            ScmpAction, ScmpArgCompare, ScmpCompareOp, ScmpFilterContext, ScmpSyscall,
+        };
+        use std::io::{Read, Seek};
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
 
         // Determine default action
         let default_action = match seccomp.default_action.as_str() {
             "allow" => ScmpAction::Allow,
             "kill" => ScmpAction::KillThread,
-            _ => ScmpAction::KillThread,
+            "trap" => ScmpAction::Trap,
+            "errno" => ScmpAction::Errno(1), // EPERM
+            "log" => ScmpAction::Log,
+            other => {
+                return Err(PhantomError::Internal(format!(
+                    "Invalid seccomp default_action: {}",
+                    other
+                )))
+            }
         };
 
         let mut ctx = ScmpFilterContext::new(default_action).map_err(|e| {
@@ -163,40 +179,94 @@ impl PolicyCompiler {
                 "trap" => ScmpAction::Trap,
                 "errno" => ScmpAction::Errno(1), // EPERM
                 "log" => ScmpAction::Log,
-                _ => ScmpAction::KillThread,
+                other => {
+                    return Err(PhantomError::Internal(format!(
+                        "Invalid seccomp rule action: {}",
+                        other
+                    )))
+                }
             };
 
-            ctx.add_rule(action, syscall).map_err(|e| {
-                PhantomError::Internal(format!("Failed to add seccomp rule: {}", e))
-            })?;
+            if rule.args.is_empty() {
+                ctx.add_rule(action, syscall).map_err(|e| {
+                    PhantomError::Internal(format!("Failed to add seccomp rule: {}", e))
+                })?;
+            } else {
+                let mut comparators = Vec::with_capacity(rule.args.len());
+                for arg in &rule.args {
+                    let cmp_op = match arg.op.as_str() {
+                        "eq" => ScmpCompareOp::Equal,
+                        "ne" => ScmpCompareOp::NotEqual,
+                        "gt" => ScmpCompareOp::Greater,
+                        "ge" => ScmpCompareOp::GreaterEqual,
+                        "lt" => ScmpCompareOp::Less,
+                        "le" => ScmpCompareOp::LessOrEqual,
+                        "masked_eq" => ScmpCompareOp::MaskedEqual(arg.value),
+                        other => {
+                            return Err(PhantomError::Internal(format!(
+                                "Invalid seccomp comparison op: {}",
+                                other
+                            )))
+                        }
+                    };
+                    comparators.push(ScmpArgCompare::new(arg.index, cmp_op, arg.value));
+                }
+                ctx.add_rule_conditional(action, syscall, &comparators)
+                    .map_err(|e| {
+                        PhantomError::Internal(format!(
+                            "Failed to add conditional seccomp rule: {}",
+                            e
+                        ))
+                    })?;
+            }
         }
 
-        // Workaround for missing export_bpf_mem in some libseccomp versions
-        use std::io::Read;
-        let temp_path =
-            std::env::temp_dir().join(format!("phantom_seccomp_{}.bpf", std::process::id()));
+        // Workaround for missing export_bpf_mem in some libseccomp versions.
+        // Create an exclusive temp file with a unique counter + PID + timestamp
+        // and ensure cleanup on drop.
+        struct TempFileGuard(std::path::PathBuf);
+        impl Drop for TempFileGuard {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
 
-        let file = std::fs::File::create(&temp_path).map_err(|e| {
+        static TEMP_COUNTER: AtomicU64 = AtomicU64::new(0);
+        let seq = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let ts = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let temp_path = std::env::temp_dir().join(format!(
+            "phantom_seccomp_{}_{}_{}.bpf",
+            std::process::id(),
+            ts,
+            seq
+        ));
+
+        let mut open_opts = std::fs::OpenOptions::new();
+        open_opts.read(true).write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            open_opts.mode(0o600);
+        }
+
+        let mut file = open_opts.open(&temp_path).map_err(|e| {
             PhantomError::Internal(format!("Failed to create temp BPF file: {}", e))
         })?;
+        let _guard = TempFileGuard(temp_path);
 
-        ctx.export_bpf(&file).map_err(|e| {
-            let _ = std::fs::remove_file(&temp_path);
-            PhantomError::Internal(format!("Failed to export BPF: {}", e))
-        })?;
+        ctx.export_bpf(&file)
+            .map_err(|e| PhantomError::Internal(format!("Failed to export BPF: {}", e)))?;
+
+        file.rewind()
+            .map_err(|e| PhantomError::Internal(format!("Failed to rewind BPF file: {}", e)))?;
 
         let mut bpf = Vec::new();
-        let mut file = std::fs::File::open(&temp_path).map_err(|e| {
-            let _ = std::fs::remove_file(&temp_path);
-            PhantomError::Internal(format!("Failed to reopen BPF file: {}", e))
-        })?;
+        file.read_to_end(&mut bpf)
+            .map_err(|e| PhantomError::Internal(format!("Failed to read BPF file: {}", e)))?;
 
-        file.read_to_end(&mut bpf).map_err(|e| {
-            let _ = std::fs::remove_file(&temp_path);
-            PhantomError::Internal(format!("Failed to read BPF file: {}", e))
-        })?;
-
-        let _ = std::fs::remove_file(&temp_path);
         Ok(bpf)
     }
 

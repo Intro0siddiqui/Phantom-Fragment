@@ -1,8 +1,5 @@
 const std = @import("std");
 const linux = std.os.linux;
-const c = @cImport({
-    @cInclude("sys/mman.h");
-});
 
 pub const KsmManager = struct {
     pub fn enable() !void {
@@ -17,10 +14,10 @@ pub const KsmManager = struct {
     }
 
     pub fn adviseMergeable(ptr: [*]u8, len: usize) !void {
-        const MADV_MERGEABLE = 12;
-        // We assume ptr is aligned to 4096 because BufferPool uses alignedAlloc
-        const aligned_ptr = @as(*align(4096) anyopaque, @ptrCast(@alignCast(ptr)));
-        if (c.madvise(aligned_ptr, len, MADV_MERGEABLE) != 0) {
+        const MADV_MERGEABLE: usize = 12;
+        const addr: usize = @intFromPtr(ptr);
+        const rc = linux.syscall3(.madvise, addr, len, MADV_MERGEABLE);
+        if (@as(isize, @bitCast(rc)) < 0) {
             return error.MadviseFailed;
         }
     }

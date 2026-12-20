@@ -48,7 +48,7 @@ fn get_command_for_image(
     paths: &PhantomPaths,
 ) -> (Vec<String>, Option<String>) {
     // Try to find image in rootfs
-    let simple_name = image_name.replace(":", "-").replace("/", "_");
+    let simple_name = image_name.replace(':', "_").replace('/', "_");
     let image_path = paths.rootfs().join(&simple_name);
 
     if let Some(config) = read_image_config(&image_path) {
@@ -172,6 +172,12 @@ pub struct RunArgs {
 }
 
 pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> {
+    if args.upper_size == 0 {
+        anyhow::bail!(
+            "--upper-size must be greater than 0 (Linux tmpfs treats size=0M as unlimited)"
+        );
+    }
+
     // ============ UNIFIED PRIVILEGE CHECK ============
     // Check security feature requirements BEFORE attempting to use them.
     // This ensures we only prompt ONCE for all features needing elevation.

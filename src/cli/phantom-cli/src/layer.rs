@@ -69,6 +69,11 @@ pub enum LayerKind {
 /// For `Tmpfs` only `root` is created: upper/work/merged are created by the
 /// child *after* the tmpfs is mounted, because the parent cannot mount it.
 pub fn prepare(root: PathBuf, lower: PathBuf, kind: LayerKind) -> Result<LayerPaths> {
+    if let LayerKind::Tmpfs { size_mb: 0 } = kind {
+        anyhow::bail!(
+            "upper_size_mb must be greater than 0 (Linux tmpfs treats size=0M as unlimited)"
+        );
+    }
     fs::create_dir_all(&root)
         .with_context(|| format!("Failed to create layer root {}", root.display()))?;
     let paths = LayerPaths::new(root, lower);
@@ -98,9 +103,11 @@ pub fn remove(root: &Path) {
     // EACCES instead of deleting the rest of the tree.
     let internal = root.join("work").join("work");
     if let Ok(meta) = fs::symlink_metadata(&internal) {
-        let mut perms: fs::Permissions = meta.permissions();
-        perms.set_mode(0o700);
-        let _ = fs::set_permissions(&internal, perms);
+        if !meta.file_type().is_symlink() {
+            let mut perms: fs::Permissions = meta.permissions();
+            perms.set_mode(0o700);
+            let _ = fs::set_permissions(&internal, perms);
+        }
     }
 
     const ATTEMPTS: u32 = 20;
@@ -119,16 +126,25 @@ pub fn remove(root: &Path) {
     }
 }
 
+fn sanitize_layer_name(raw: &str) -> String {
+    let sanitized = crate::fragment_pool::sanitize_image_name(raw).replace("..", "_");
+    if sanitized.is_empty() {
+        "_".to_string()
+    } else {
+        sanitized
+    }
+}
+
 /// The layer root for a named session.
 pub fn session_layer_dir(base: &Path, name: &str) -> PathBuf {
-    base.join(format!("session-{}", name))
+    base.join(format!("session-{}", sanitize_layer_name(name)))
 }
 
 /// The layer root shared by one warm pool mother. Named by image so a pool's
 /// layer is findable without the daemon id: `warm remove` kills the daemons
 /// with SIGKILL (no `Drop`), so the CLI can clean the layer by image name.
 pub fn pool_layer_dir(base: &Path, image: &str) -> PathBuf {
-    base.join(format!("pool-{}", image))
+    base.join(format!("pool-{}", sanitize_layer_name(image)))
 }
 
 /// A unique layer root for one cold run.
@@ -175,6 +191,11 @@ impl ChildLayer {
             CString::new(p.to_string_lossy().as_bytes()).context("layer path contains a NUL byte")
         };
         let (tmpfs_root, tmpfs_opts) = match kind {
+            LayerKind::Tmpfs { size_mb: 0 } => {
+                anyhow::bail!(
+                    "upper_size_mb must be greater than 0 (Linux tmpfs treats size=0M as unlimited)"
+                );
+            }
             LayerKind::Tmpfs { size_mb } => (
                 Some(cstr(&paths.root)?),
                 CString::new(format!("size={}M,mode=0755", size_mb))

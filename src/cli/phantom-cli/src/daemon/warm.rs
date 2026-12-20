@@ -512,12 +512,18 @@ pub fn read_message_with_fds(stream: &UnixStream, fds: &mut Vec<RawFd>) -> Resul
 
     // MSG_WAITALL blocks until the full header arrives, so a short read here is
     // a real framing error rather than a partial one.
-    let n = unsafe {
-        libc::recvmsg(
-            stream.as_raw_fd(),
-            &mut hdr,
-            libc::MSG_WAITALL | libc::MSG_CMSG_CLOEXEC,
-        )
+    let n = loop {
+        let rc = unsafe {
+            libc::recvmsg(
+                stream.as_raw_fd(),
+                &mut hdr,
+                libc::MSG_WAITALL | libc::MSG_CMSG_CLOEXEC,
+            )
+        };
+        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        break rc;
     };
     if n < 0 {
         return Err(std::io::Error::last_os_error()).context("Failed to read message header");
@@ -526,6 +532,7 @@ pub fn read_message_with_fds(stream: &UnixStream, fds: &mut Vec<RawFd>) -> Resul
         anyhow::bail!("Short message header: {} bytes", n);
     }
 
+    let fds_start = fds.len();
     // SAFETY: the control buffer was filled by the kernel; CMSG_* walk it within
     // msg_controllen.
     unsafe {
@@ -545,9 +552,11 @@ pub fn read_message_with_fds(stream: &UnixStream, fds: &mut Vec<RawFd>) -> Resul
 
     let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
     if magic != PROTOCOL_MAGIC {
+        close_fds(&fds.split_off(fds_start));
         anyhow::bail!("Invalid protocol magic: 0x{:08X}", magic);
     }
     if header[4] != PROTOCOL_VERSION {
+        close_fds(&fds.split_off(fds_start));
         if header[4] == 1 {
             let _ = send_v1_error(
                 stream,
@@ -559,6 +568,7 @@ pub fn read_message_with_fds(stream: &UnixStream, fds: &mut Vec<RawFd>) -> Resul
 
     let length = u32::from_le_bytes([header[6], header[7], header[8], header[9]]) as usize;
     if length > MAX_MESSAGE_SIZE {
+        close_fds(&fds.split_off(fds_start));
         anyhow::bail!(
             "Message payload length {} exceeds maximum {}",
             length,
@@ -568,9 +578,10 @@ pub fn read_message_with_fds(stream: &UnixStream, fds: &mut Vec<RawFd>) -> Resul
 
     let mut payload = vec![0u8; length];
     if length > 0 {
-        (&*stream)
-            .read_exact(&mut payload)
-            .context("Failed to read message payload")?;
+        if let Err(e) = (&*stream).read_exact(&mut payload) {
+            close_fds(&fds.split_off(fds_start));
+            return Err(e).context("Failed to read message payload");
+        }
     }
 
     Ok(Message {
@@ -1546,7 +1557,7 @@ pub struct DaemonState {
     pub failed_requests: Arc<AtomicU64>,
     pub total_response_time_ms: Arc<AtomicU64>,
     pub cgroup_active: Arc<AtomicBool>,
-    pub mother_pid: Pid,
+    pub mother_pid: AtomicI32,
     pub mother_fd: Arc<Mutex<Option<UnixStream>>>,
     pub mother_cgroup: Option<CgroupManager>,
     pub active_sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
@@ -1824,7 +1835,7 @@ impl WarmDaemon {
             failed_requests: Arc::new(AtomicU64::new(0)),
             total_response_time_ms: Arc::new(AtomicU64::new(0)),
             cgroup_active: Arc::new(AtomicBool::new(false)),
-            mother_pid,
+            mother_pid: AtomicI32::new(mother_pid.as_raw()),
             mother_fd: Arc::new(Mutex::new(Some(mother_stream))),
             mother_cgroup,
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1867,7 +1878,7 @@ impl WarmDaemon {
 
     #[allow(dead_code)]
     pub fn mother_pid(&self) -> u32 {
-        self.state.mother_pid.as_raw() as u32
+        self.state.mother_pid.load(Ordering::Relaxed) as u32
     }
 
     #[allow(dead_code)]
@@ -2140,10 +2151,11 @@ impl WarmDaemon {
     fn cleanup(&mut self) -> Result<()> {
         log::info!("Cleaning up warm daemon resources");
 
-        if self.state.mother_pid.as_raw() > 0 {
-            let _ =
-                nix::sys::signal::kill(self.state.mother_pid, nix::sys::signal::Signal::SIGKILL);
-            let _ = nix::sys::wait::waitpid(self.state.mother_pid, None);
+        let mother_raw = self.state.mother_pid.swap(0, Ordering::SeqCst);
+        if mother_raw > 0 {
+            let mother_pid = Pid::from_raw(mother_raw);
+            let _ = nix::sys::signal::kill(mother_pid, nix::sys::signal::Signal::SIGKILL);
+            let _ = nix::sys::wait::waitpid(mother_pid, None);
         }
 
         if let Some(mother_fd) = self.state.mother_fd.lock().unwrap().take() {
@@ -2204,7 +2216,9 @@ impl Drop for WarmDaemon {
 fn validate_and_translate_cwd(config: &DaemonConfig, cwd: Option<&str>) -> Result<String> {
     if let Some(cwd) = cwd {
         let cwd_path = PathBuf::from(cwd);
-        let canonical_cwd = cwd_path.canonicalize().unwrap_or_else(|_| cwd_path.clone());
+        let canonical_cwd = cwd_path
+            .canonicalize()
+            .with_context(|| format!("Failed to canonicalize cwd: {}", cwd))?;
         if !canonical_cwd.starts_with(&config.rootfs_path) {
             anyhow::bail!("cwd escapes rootfs boundary: {}", cwd);
         }
@@ -2564,7 +2578,15 @@ fn handle_session_exec(
     } else {
         let relay_client = client_relay_client.unwrap();
         let ack = Message::new(MessageType::Attach, vec![]);
-        write_message_with_fds(stream, &ack, &[relay_client.as_raw_fd()])?;
+        if let Err(e) = write_message_with_fds(stream, &ack, &[relay_client.as_raw_fd()]) {
+            let mut session_guard = state.active_sessions.lock().unwrap();
+            if let Some(session) = session_guard.get_mut(session_name) {
+                session.is_attached = false;
+                session.client_relay = None;
+                session.last_detached = Some(Instant::now());
+            }
+            return Err(e);
+        }
         drop(relay_client);
 
         run_attached_client_relay(state, stream, session_name)
@@ -2672,21 +2694,40 @@ fn pty_drainer_loop(
         }
 
         if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
-            let n =
-                unsafe { libc::read(master_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n > 0 {
-                let data = &buf[..n as usize];
-                ring_buffer.lock().unwrap().push(data);
+            let mut eof = false;
+            loop {
+                let n = unsafe {
+                    libc::read(master_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
+                };
+                if n > 0 {
+                    let data = &buf[..n as usize];
+                    ring_buffer.lock().unwrap().push(data);
 
-                let mut session_guard = state.active_sessions.lock().unwrap();
-                if let Some(session) = session_guard.get_mut(&session_name) {
-                    if let Some(ref mut relay) = session.client_relay {
-                        let _ = relay.write_all(data);
+                    let mut session_guard = state.active_sessions.lock().unwrap();
+                    if let Some(session) = session_guard.get_mut(&session_name) {
+                        if let Some(ref mut relay) = session.client_relay {
+                            let _ = relay.write_all(data);
+                        }
                     }
+                } else if n == 0 {
+                    eof = true;
+                    break;
+                } else {
+                    let err = std::io::Error::last_os_error().raw_os_error();
+                    if err == Some(libc::EAGAIN) || err == Some(libc::EWOULDBLOCK) {
+                        break;
+                    }
+                    if err == Some(libc::EINTR) {
+                        continue;
+                    }
+                    if err == Some(libc::EIO) {
+                        eof = true;
+                        break;
+                    }
+                    break;
                 }
-            } else if n == 0
-                || (n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EIO))
-            {
+            }
+            if eof {
                 break;
             }
         }
@@ -2948,7 +2989,8 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
 
         if session.is_frozen {
             if let Some(ref cg) = session.mother_cgroup {
-                let _ = cg.unfreeze();
+                cg.unfreeze()
+                    .map_err(|e| anyhow::anyhow!("failed to unfreeze cgroup: {:?}", e))?;
             }
             session.is_frozen = false;
         }
@@ -2988,7 +3030,15 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
     }
 
     let ack = Message::new(MessageType::Attach, vec![]);
-    write_message_with_fds(stream, &ack, &[relay_client.as_raw_fd()])?;
+    if let Err(e) = write_message_with_fds(stream, &ack, &[relay_client.as_raw_fd()]) {
+        let mut session_guard = state.active_sessions.lock().unwrap();
+        if let Some(session) = session_guard.get_mut(&session_name) {
+            session.is_attached = false;
+            session.client_relay = None;
+            session.last_detached = Some(Instant::now());
+        }
+        return Err(e);
+    }
     drop(relay_client);
 
     run_attached_client_relay(state, stream, &session_name)
@@ -3287,7 +3337,10 @@ pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Resu
     let response = read_message_with_fds(&stream, &mut fds)?;
 
     if response.msg_type == MessageType::Error {
-        let err_msg = String::from_utf8_lossy(&response.payload).to_string();
+        let err_msg = parse_exec_response(&response.payload)
+            .ok()
+            .and_then(|r| r.error)
+            .unwrap_or_else(|| String::from_utf8_lossy(&response.payload).to_string());
         anyhow::bail!("{}", err_msg);
     }
 
@@ -3308,9 +3361,11 @@ pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Resu
         let relay_fd = fds[0];
         let relay_stream = unsafe { UnixStream::from_raw_fd(relay_fd) };
         let _raw_guard = super::pty::RawTerminalGuard::enter();
-        let code = proxy_attached_session(&stream, &relay_stream)?;
-        if let Some(ref name) = request.session {
-            let _ = crate::session::SessionStore::delete_session(name);
+        let (code, exited) = proxy_attached_session(&stream, &relay_stream)?;
+        if exited {
+            if let Some(ref name) = request.session {
+                let _ = crate::session::SessionStore::delete_session(name);
+            }
         }
         Ok(ExecResponse {
             exit_code: code,
@@ -3328,7 +3383,10 @@ pub fn freeze_session(socket_path: &Path, session_name: &str) -> Result<()> {
     write_message(&mut stream, &msg)?;
     let resp = read_message(&mut stream)?;
     if resp.msg_type == MessageType::Error {
-        let err = String::from_utf8_lossy(&resp.payload).to_string();
+        let err = parse_exec_response(&resp.payload)
+            .ok()
+            .and_then(|r| r.error)
+            .unwrap_or_else(|| String::from_utf8_lossy(&resp.payload).to_string());
         anyhow::bail!("{}", err);
     }
     Ok(())
@@ -3341,7 +3399,10 @@ pub fn unfreeze_session(socket_path: &Path, session_name: &str) -> Result<()> {
     write_message(&mut stream, &msg)?;
     let resp = read_message(&mut stream)?;
     if resp.msg_type == MessageType::Error {
-        let err = String::from_utf8_lossy(&resp.payload).to_string();
+        let err = parse_exec_response(&resp.payload)
+            .ok()
+            .and_then(|r| r.error)
+            .unwrap_or_else(|| String::from_utf8_lossy(&resp.payload).to_string());
         anyhow::bail!("{}", err);
     }
     Ok(())
@@ -3359,11 +3420,16 @@ pub fn attach_session(socket_path: &Path, session_name: &str) -> Result<i32> {
     let response = read_message_with_fds(&stream, &mut fds)?;
 
     if response.msg_type == MessageType::Error {
-        let err_msg = String::from_utf8_lossy(&response.payload).to_string();
+        close_fds(&fds);
+        let err_msg = parse_exec_response(&response.payload)
+            .ok()
+            .and_then(|r| r.error)
+            .unwrap_or_else(|| String::from_utf8_lossy(&response.payload).to_string());
         anyhow::bail!("{}", err_msg);
     }
 
     if response.msg_type == MessageType::ExecResponse {
+        close_fds(&fds);
         let resp = parse_exec_response(&response.payload)?;
         println!("Session has exited with code {}", resp.exit_code);
         return Ok(resp.exit_code);
@@ -3375,15 +3441,19 @@ pub fn attach_session(socket_path: &Path, session_name: &str) -> Result<i32> {
     }
 
     let relay_fd = fds[0];
+    if fds.len() > 1 {
+        close_fds(&fds[1..]);
+    }
     let relay_stream = unsafe { UnixStream::from_raw_fd(relay_fd) };
 
     let _raw_guard = super::pty::RawTerminalGuard::enter();
 
-    proxy_attached_session(&stream, &relay_stream)
+    let (code, _exited) = proxy_attached_session(&stream, &relay_stream)?;
+    Ok(code)
 }
 
 #[allow(dead_code)]
-fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<i32> {
+fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i32, bool)> {
     let control_fd = control.as_raw_fd();
     let relay_fd = relay.as_raw_fd();
     let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
@@ -3445,7 +3515,7 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<i3
                 close_fds(&fds);
                 if msg.msg_type == MessageType::ExecResponse {
                     if let Ok(resp) = parse_exec_response(&msg.payload) {
-                        return Ok(resp.exit_code);
+                        return Ok((resp.exit_code, true));
                     }
                 }
             }
@@ -3481,7 +3551,7 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<i3
         }
     }
 
-    Ok(0)
+    Ok((0, false))
 }
 
 /// Validate command string for safety
@@ -3804,9 +3874,9 @@ pub fn exec_in_daemon(socket_path: &Path, request: &ExecRequest) -> Result<ExecR
             None => vec![libc::STDIN_FILENO, libc::STDOUT_FILENO, libc::STDERR_FILENO],
         };
         if let Err(e) = write_message_with_fds(&stream, &msg, &stdio) {
-            last_err = Some(anyhow::anyhow!("Failed to send request to daemon: {}", e));
-            std::thread::sleep(std::time::Duration::from_millis(50 * attempt as u64));
-            continue;
+            // D4: never retry once we have attempted to send the Exec frame, to
+            // avoid duplicate execution of non-idempotent commands.
+            return Err(anyhow::anyhow!("Failed to send request to daemon: {}", e));
         }
 
         // The daemon holds its own copy now; the client's would keep the pty
@@ -3816,29 +3886,14 @@ pub fn exec_in_daemon(socket_path: &Path, request: &ExecRequest) -> Result<ExecR
         }
 
         // Read the response, proxying the terminal while the command runs.
+        // D4: the request has already been handed to the daemon; return read/proxy
+        // failures directly instead of re-executing the command on a new connection.
         let response = match pty.as_mut() {
-            Some(session) => match session.proxy(&stream) {
-                Ok(msg) => msg,
-                Err(e) => {
-                    last_err = Some(anyhow::anyhow!(
-                        "Failed to read response from daemon: {}",
-                        e
-                    ));
-                    std::thread::sleep(std::time::Duration::from_millis(50 * attempt as u64));
-                    continue;
-                }
-            },
-            None => match read_message(&mut stream) {
-                Ok(msg) => msg,
-                Err(e) => {
-                    last_err = Some(anyhow::anyhow!(
-                        "Failed to read response from daemon: {}",
-                        e
-                    ));
-                    std::thread::sleep(std::time::Duration::from_millis(50 * attempt as u64));
-                    continue;
-                }
-            },
+            Some(session) => session
+                .proxy(&stream)
+                .map_err(|e| anyhow::anyhow!("Failed to read response from daemon: {}", e))?,
+            None => read_message(&mut stream)
+                .map_err(|e| anyhow::anyhow!("Failed to read response from daemon: {}", e))?,
         };
 
         if !matches!(

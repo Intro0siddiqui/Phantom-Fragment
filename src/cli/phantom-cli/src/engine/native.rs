@@ -151,6 +151,8 @@ struct RootSetup {
     ptmx: CString,
     /// `(host device node, target inside the image)`.
     dev_targets: Vec<(&'static CStr, CString)>,
+    /// `/etc` directory inside the image (ensured before creating `resolv.conf`).
+    etc_dir: CString,
     /// `(host resolv.conf, target inside the image)`.
     resolv: Option<(CString, CString)>,
 }
@@ -187,6 +189,7 @@ impl RootSetup {
         Ok(Self {
             rootfs: CString::new(root.to_string_lossy().as_bytes())
                 .map_err(|_| NativeFailure::Fatal("rootfs path contains a NUL byte".into()))?,
+            etc_dir: path("etc")?,
             proc_dir: path("proc")?,
             tmp_dir: path("tmp")?,
             run_dir: path("run")?,
@@ -660,8 +663,9 @@ fn run_reaper(
     }
 
     if let Some((source, target)) = &setup.resolv {
-        // SAFETY: open(2) and mount(2) with valid C strings.
+        // SAFETY: mkdir(2), open(2), and mount(2) with valid C strings; EEXIST is normal.
         unsafe {
+            libc::mkdir(setup.etc_dir.as_ptr(), 0o755);
             let created = libc::open(target.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
             if created < 0 {
                 report(report_fd, b'U', "create /etc/resolv.conf");

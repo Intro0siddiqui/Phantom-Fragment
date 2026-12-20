@@ -243,7 +243,7 @@ pub fn kill(name: &str) -> Result<()> {
     let meta = match store.load(name)? {
         Some(m) => m,
         None => {
-            return Ok(());
+            anyhow::bail!("Session '{}' not found", name);
         }
     };
 

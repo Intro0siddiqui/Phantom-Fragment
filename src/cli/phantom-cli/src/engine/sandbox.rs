@@ -17,6 +17,7 @@ const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
 /// Landlock access flags understood by `landlock-rs`'s rule encoding
 /// (`0x2` = write, `0x4` = execute; read is always implied).
+const LL_ACCESS_READ: u64 = 0x1;
 const LL_ACCESS_WRITE: u64 = 0x2;
 const LL_ACCESS_EXECUTE: u64 = 0x4;
 
@@ -81,9 +82,9 @@ pub(crate) fn apply_child_landlock(file_write: bool) -> std::result::Result<(), 
     };
 
     let access = if file_write {
-        LL_ACCESS_WRITE | LL_ACCESS_EXECUTE
+        LL_ACCESS_READ | LL_ACCESS_WRITE | LL_ACCESS_EXECUTE
     } else {
-        LL_ACCESS_EXECUTE
+        LL_ACCESS_READ | LL_ACCESS_EXECUTE
     };
 
     for path in ["/", "/tmp", "/dev/shm"] {
@@ -112,7 +113,7 @@ pub(crate) fn apply_child_landlock(file_write: bool) -> std::result::Result<(), 
         // A device that cannot be opened (e.g. `/dev/tty` without a controlling
         // terminal) is simply left out: no rule means access stays denied, which
         // is the safe direction.
-        if let Err(e) = ctx.add_rule(path, LL_ACCESS_WRITE) {
+        if let Err(e) = ctx.add_rule(path, LL_ACCESS_READ | LL_ACCESS_WRITE) {
             log::debug!("Landlock rule for {} skipped: {}", path, e);
         }
     }

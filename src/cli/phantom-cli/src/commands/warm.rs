@@ -146,6 +146,9 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             profile,
             max_sessions,
         } => {
+            if size == 0 {
+                anyhow::bail!("Pool size must be at least 1");
+            }
             print_header("Create Fragment Pool (experimental)");
             print_divider_full();
             println!("\n{} Creating fragment pool for: {}", "→".yellow(), image);
@@ -245,7 +248,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                 );
             } else {
                 println!(
-                    "{} Use 'phantom run {} <command>' to run commands",
+                    "{} Use 'phantom run --warm {} <command>' to run commands",
                     "→".cyan(),
                     image
                 );

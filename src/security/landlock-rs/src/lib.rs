@@ -18,12 +18,19 @@ pub enum LandlockError {
     Restriction(String),
 }
 
+const ACCESS_READ: u64 = 0x1;
 const ACCESS_WRITE: u64 = 0x2;
 const ACCESS_EXECUTE: u64 = 0x4;
 
-fn access_rights_to_flags(access_rights: u64) -> BitFlags<AccessFs> {
-    let mut access: BitFlags<AccessFs> = AccessFs::ReadFile | AccessFs::ReadDir;
+fn access_rights_to_flags(access_rights: u64, is_dir: bool) -> BitFlags<AccessFs> {
+    let mut access: BitFlags<AccessFs> = BitFlags::empty();
 
+    if access_rights & ACCESS_READ != 0 {
+        access |= AccessFs::ReadFile;
+        if is_dir {
+            access |= AccessFs::ReadDir;
+        }
+    }
     if access_rights & ACCESS_EXECUTE != 0 {
         access |= AccessFs::Execute;
     }
@@ -31,14 +38,16 @@ fn access_rights_to_flags(access_rights: u64) -> BitFlags<AccessFs> {
         // "Write" has to include the creation and removal rights: the ruleset
         // handles every ABI v1 access type, so a rule that only grants
         // WriteFile would still deny open(O_CREAT) and unlink(2).
-        access |= AccessFs::WriteFile
-            | AccessFs::RemoveDir
-            | AccessFs::RemoveFile
-            | AccessFs::MakeDir
-            | AccessFs::MakeReg
-            | AccessFs::MakeSock
-            | AccessFs::MakeFifo
-            | AccessFs::MakeSym;
+        access |= AccessFs::WriteFile;
+        if is_dir {
+            access |= AccessFs::RemoveDir
+                | AccessFs::RemoveFile
+                | AccessFs::MakeDir
+                | AccessFs::MakeReg
+                | AccessFs::MakeSock
+                | AccessFs::MakeFifo
+                | AccessFs::MakeSym;
+        }
     }
 
     if access.is_empty() {
@@ -88,7 +97,6 @@ impl LandlockContext {
 
         if let Some(ruleset) = ruleset_guard.take() {
             let path_obj = Path::new(path);
-            let access = access_rights_to_flags(access_rights);
 
             // We need to open the path to get a file descriptor.
             // Landlock requires an open file descriptor to identify the object.
@@ -101,6 +109,9 @@ impl LandlockContext {
                 }
             };
 
+            let is_dir = file.metadata().map(|m| m.is_dir()).unwrap_or(false);
+            let access = access_rights_to_flags(access_rights, is_dir);
+
             // PathBeneath::new takes (fd, access_mask)
             let rule = landlock::PathBeneath::new(file, access);
             match ruleset.add_rule(rule) {
@@ -109,11 +120,8 @@ impl LandlockContext {
                     Ok(())
                 }
                 Err(e) => {
-                    // In some builder patterns, if add_rule fails, the original ruleset
-                    // might be lost if it was consumed. However, Landlock's Result usually
-                    // doesn't return the original object on error.
-                    // Given we can't easily recover the original ruleset if consumed,
-                    // we log the fatal loss of context.
+                    // Note: landlock 0.4's RulesetCreated::add_rule consumes `self`
+                    // by value and does not return it in Err, so it cannot be restored here.
                     log::error!(
                         "CRITICAL: Ruleset lost due to add_rule failure for {}",
                         path
@@ -149,6 +157,7 @@ impl LandlockContext {
                 Ok(status) => {
                     if status.ruleset == RulesetStatus::NotEnforced {
                         log::warn!("Landlock ruleset was not enforced by the kernel");
+                        return Err("Landlock ruleset was not enforced by the kernel".to_string());
                     } else if !status.all_threads {
                         log::warn!(
                             "Landlock TSYNC unavailable (kernel ABI < 8); \
@@ -229,8 +238,13 @@ mod tests {
 
     #[test]
     fn access_rights_map_to_flags() {
-        assert!(access_rights_to_flags(0).contains(AccessFs::ReadFile));
-        assert!(access_rights_to_flags(ACCESS_EXECUTE).contains(AccessFs::Execute));
-        assert!(access_rights_to_flags(ACCESS_WRITE).contains(AccessFs::WriteFile));
+        assert!(access_rights_to_flags(0, false).contains(AccessFs::ReadFile));
+        assert!(access_rights_to_flags(ACCESS_READ, false).contains(AccessFs::ReadFile));
+        assert!(!access_rights_to_flags(ACCESS_READ, false).contains(AccessFs::ReadDir));
+        assert!(access_rights_to_flags(ACCESS_READ, true).contains(AccessFs::ReadDir));
+        assert!(access_rights_to_flags(ACCESS_EXECUTE, false).contains(AccessFs::Execute));
+        assert!(access_rights_to_flags(ACCESS_WRITE, false).contains(AccessFs::WriteFile));
+        assert!(!access_rights_to_flags(ACCESS_WRITE, false).contains(AccessFs::MakeDir));
+        assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::MakeDir));
     }
 }

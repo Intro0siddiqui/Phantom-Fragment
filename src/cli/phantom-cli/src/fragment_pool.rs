@@ -131,7 +131,7 @@ impl FragmentPool {
         let pool_size = pids.len();
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         let meta = FragmentPoolMeta {
@@ -366,7 +366,7 @@ impl FragmentPool {
                         .entry(pid)
                         .or_default()
                         .push(session_name.to_string());
-                    self.meta.busy_leases.insert(pid, pid);
+                    self.meta.busy_leases.insert(pid, std::process::id());
                     self.update_last_used();
                     self.save_locked()?;
                     return Ok(pid);
@@ -397,7 +397,7 @@ impl FragmentPool {
 
             if is_healthy {
                 self.meta.busy_pids.push(pid);
-                self.meta.busy_leases.insert(pid, pid);
+                self.meta.busy_leases.insert(pid, std::process::id());
                 self.meta
                     .sessions
                     .entry(pid)
@@ -487,7 +487,16 @@ impl FragmentPool {
                 self.meta.busy_pids.push(pid);
                 self.meta.busy_leases.insert(pid, std::process::id());
                 self.update_last_used();
-                let _ = self.save_locked();
+                if let Err(e) = self.save_locked() {
+                    log::error!(
+                        "Failed to persist pool state after acquiring PID {}: {}",
+                        pid,
+                        e
+                    );
+                    self.meta.busy_leases.remove(&pid);
+                    self.meta.busy_pids.pop();
+                    return None;
+                }
                 return Some(pid);
             } else {
                 log::warn!("Daemon PID {} is dead/unresponsive, purging from pool", pid);
@@ -495,7 +504,14 @@ impl FragmentPool {
                     nix::unistd::Pid::from_raw(pid as i32),
                     nix::sys::signal::Signal::SIGKILL,
                 );
-                let _ = self.save_locked();
+                if let Err(e) = self.save_locked() {
+                    log::error!(
+                        "Failed to persist pool state after purging PID {}: {}",
+                        pid,
+                        e
+                    );
+                    return None;
+                }
             }
         }
         None
@@ -575,6 +591,8 @@ impl FragmentPool {
         let dir = pool_dir(image);
 
         if dir.exists() {
+            let lock_path = dir.join(".meta.lock");
+            let _lock = PoolLock::acquire(&lock_path)?;
             fs::remove_dir_all(&dir)
                 .with_context(|| format!("Failed to remove fragment pool: {:?}", dir))?;
         }
@@ -587,6 +605,18 @@ impl FragmentPool {
         let pools_dir = paths.fragment_pools();
 
         if pools_dir.exists() {
+            let mut _locks = Vec::new();
+            if let Ok(entries) = fs::read_dir(&pools_dir) {
+                for entry in entries.flatten() {
+                    let entry_path = entry.path();
+                    if entry_path.is_dir() {
+                        let lock_path = entry_path.join(".meta.lock");
+                        if let Ok(lock) = PoolLock::acquire(&lock_path) {
+                            _locks.push(lock);
+                        }
+                    }
+                }
+            }
             fs::remove_dir_all(&pools_dir)
                 .with_context(|| format!("Failed to remove all fragment pools: {:?}", pools_dir))?;
         }
@@ -639,7 +669,7 @@ impl FragmentPool {
     fn update_last_used(&mut self) {
         self.meta.last_used = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
     }
 
@@ -649,7 +679,7 @@ impl FragmentPool {
     }
 }
 
-fn sanitize_image_name(image: &str) -> String {
+pub(crate) fn sanitize_image_name(image: &str) -> String {
     image
         .chars()
         .map(|c| {

@@ -5,7 +5,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use thiserror::Error;
 
@@ -33,11 +33,26 @@ pub struct CgroupManager {
 
 impl CgroupManager {
     pub fn new(path: &str) -> Self {
-        let mut full_path = PathBuf::from("/sys/fs/cgroup");
-        if path.starts_with("/") {
-            full_path = PathBuf::from(path);
+        let base = PathBuf::from("/sys/fs/cgroup");
+        let raw = Path::new(path);
+        let rel = if raw.is_absolute() {
+            raw.strip_prefix(&base).unwrap_or_else(|_| {
+                log::warn!("Rejecting cgroup path outside /sys/fs/cgroup: {}", path);
+                Path::new("")
+            })
         } else {
-            full_path.push(path);
+            raw
+        };
+
+        let mut full_path = base;
+        for component in rel.components() {
+            match component {
+                Component::Normal(c) => full_path.push(c),
+                Component::CurDir
+                | Component::ParentDir
+                | Component::RootDir
+                | Component::Prefix(_) => {}
+            }
         }
         Self { full_path }
     }
@@ -50,7 +65,15 @@ impl CgroupManager {
     }
 
     pub fn set_memory_limit(&self, limit_mb: u64) -> Result<(), CgroupError> {
-        let limit_bytes = limit_mb * 1024 * 1024;
+        let limit_bytes = limit_mb
+            .checked_mul(1024)
+            .and_then(|v| v.checked_mul(1024))
+            .ok_or_else(|| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "memory limit overflows u64 bytes",
+                )
+            })?;
         let path = self.full_path.join("memory.max");
 
         if !path.exists() {
@@ -82,7 +105,9 @@ impl CgroupManager {
         }
 
         let period = 100000u64;
-        let quota = cpu_count * period;
+        let quota = cpu_count.checked_mul(period).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "cpu quota overflows u64")
+        })?;
         let mut file = File::create(path)?;
         write!(file, "{} {}", quota, period)?;
         Ok(())
@@ -112,6 +137,34 @@ impl CgroupManager {
         Ok(())
     }
 
+    fn wait_for_frozen_state(&self, expected_frozen: bool) -> Result<(), CgroupError> {
+        let events_path = self.full_path.join("cgroup.events");
+        if !events_path.exists() {
+            return Ok(());
+        }
+
+        let target = if expected_frozen {
+            "frozen 1"
+        } else {
+            "frozen 0"
+        };
+        for _ in 0..20 {
+            let mut file = File::open(&events_path)?;
+            let mut content = String::new();
+            file.read_to_string(&mut content)?;
+            if content.lines().any(|line| line.trim() == target) {
+                return Ok(());
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("Timed out waiting for cgroup.events to report '{}'", target),
+        )
+        .into())
+    }
+
     /// Freeze all processes in this cgroup via cgroups v2 cgroup.freeze.
     pub fn freeze(&self) -> Result<(), CgroupError> {
         let path = self.full_path.join("cgroup.freeze");
@@ -124,7 +177,8 @@ impl CgroupManager {
         }
         let mut file = File::options().write(true).open(path)?;
         write!(file, "1")?;
-        Ok(())
+        drop(file);
+        self.wait_for_frozen_state(true)
     }
 
     /// Thaw/unfreeze all processes in this cgroup.
@@ -139,11 +193,20 @@ impl CgroupManager {
         }
         let mut file = File::options().write(true).open(path)?;
         write!(file, "0")?;
-        Ok(())
+        drop(file);
+        self.wait_for_frozen_state(false)
     }
 
     /// Check if this cgroup is currently frozen.
     pub fn is_frozen(&self) -> Result<bool, CgroupError> {
+        let events_path = self.full_path.join("cgroup.events");
+        if events_path.exists() {
+            let mut file = File::open(events_path)?;
+            let mut content = String::new();
+            file.read_to_string(&mut content)?;
+            return Ok(content.lines().any(|line| line.trim() == "frozen 1"));
+        }
+
         let path = self.full_path.join("cgroup.freeze");
         if !path.exists() {
             return Ok(false);
@@ -294,15 +357,31 @@ pub fn check_user_slice_status() -> UserSliceStatus {
     let path = Path::new(&slice_path);
 
     if !path.exists() {
-        // Check if parent directory exists and is writable
+        // Check if parent directory exists and is writable by the current user
         let parent = Path::new("/sys/fs/cgroup/user.slice");
-        if parent.exists()
-            && parent
+        if parent.exists() {
+            #[cfg(unix)]
+            let can_create = {
+                use std::os::unix::fs::MetadataExt;
+                match parent.metadata() {
+                    Ok(m) => {
+                        let mode = m.mode();
+                        uid == 0
+                            || (m.uid() == uid && (mode & 0o200 != 0))
+                            || (m.gid() == unsafe { libc::getgid() } && (mode & 0o020 != 0))
+                            || (mode & 0o002 != 0)
+                    }
+                    Err(_) => false,
+                }
+            };
+            #[cfg(not(unix))]
+            let can_create = parent
                 .metadata()
                 .map(|m| !m.permissions().readonly())
-                .unwrap_or(false)
-        {
-            return UserSliceStatus::CanCreate;
+                .unwrap_or(false);
+            if can_create {
+                return UserSliceStatus::CanCreate;
+            }
         }
         return UserSliceStatus::Unavailable;
     }
@@ -522,9 +601,24 @@ fn setup_cgroup_v2_user_slice() -> Result<(), CgroupError> {
     {
         // Note: chown requires root, so this may fail
         // If it fails, the slice might still be usable if delegation exists
-        let _ = Command::new("chown")
-            .args([format!("{}", uid), format!("{}", uid), slice_path.clone()])
-            .output();
+        match Command::new("chown")
+            .args([format!("{}:{}", uid, uid), slice_path.clone()])
+            .output()
+        {
+            Ok(output) if !output.status.success() => {
+                log::warn!(
+                    "Failed to chown {} to {}:{}: {}",
+                    slice_path,
+                    uid,
+                    uid,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Err(e) => {
+                log::warn!("Failed to execute chown on {}: {}", slice_path, e);
+            }
+            Ok(_) => {}
+        }
     }
 
     Ok(())
@@ -551,13 +645,24 @@ fn setup_cgroup_v1_user_slice() -> Result<(), CgroupError> {
         }
 
         // Try to set ownership
-        let _ = Command::new("chown")
-            .args([
-                format!("{}", uid),
-                format!("{}", uid),
-                controller_path.clone(),
-            ])
-            .output();
+        match Command::new("chown")
+            .args([format!("{}:{}", uid, uid), controller_path.clone()])
+            .output()
+        {
+            Ok(output) if !output.status.success() => {
+                log::warn!(
+                    "Failed to chown {} to {}:{}: {}",
+                    controller_path,
+                    uid,
+                    uid,
+                    String::from_utf8_lossy(&output.stderr).trim()
+                );
+            }
+            Err(e) => {
+                log::warn!("Failed to execute chown on {}: {}", controller_path, e);
+            }
+            Ok(_) => {}
+        }
     }
 
     Ok(())
@@ -594,7 +699,19 @@ mod tests {
         );
 
         let manager_abs = CgroupManager::new("/tmp/cgroup/test");
-        assert_eq!(manager_abs.full_path, PathBuf::from("/tmp/cgroup/test"));
+        assert_eq!(manager_abs.full_path, PathBuf::from("/sys/fs/cgroup"));
+
+        let manager_inside = CgroupManager::new("/sys/fs/cgroup/my_slice/sub");
+        assert_eq!(
+            manager_inside.full_path,
+            PathBuf::from("/sys/fs/cgroup/my_slice/sub")
+        );
+
+        let manager_trav = CgroupManager::new("../../etc/passwd");
+        assert_eq!(
+            manager_trav.full_path,
+            PathBuf::from("/sys/fs/cgroup/etc/passwd")
+        );
     }
 
     #[test]
