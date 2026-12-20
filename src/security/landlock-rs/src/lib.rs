@@ -1,10 +1,17 @@
 use landlock::{
-    Access, AccessFs, BitFlags, RestrictSelfAttr, Ruleset, RulesetAttr, RulesetCreatedAttr,
-    RulesetError, RulesetStatus, ABI,
+    Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
+    RestrictSelfAttr, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError, RulesetStatus, ABI,
 };
 use parking_lot::Mutex;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use thiserror::Error;
+
+/// Target Landlock ABI supported by this crate.
+///
+/// Combined with [`CompatLevel::BestEffort`], the kernel automatically
+/// downgrades unsupported access rights on older kernels (ABI v1–v4) while
+/// enforcing the full v1–v5 feature set on newer kernels.
+pub const TARGET_ABI: ABI = ABI::V5;
 
 #[derive(Error, Debug)]
 pub enum LandlockError {
@@ -30,6 +37,12 @@ const ACCESS_MAKE_SOCK: u64 = 0x0100;
 const ACCESS_MAKE_FIFO: u64 = 0x0200;
 const ACCESS_MAKE_DIR: u64 = 0x0400;
 const ACCESS_MAKE_SYM: u64 = 0x0800;
+/// ABI v2: Link or rename a file from or to a different directory (directory-only).
+pub const ACCESS_REFER: u64 = 0x1000;
+/// ABI v3: Truncate a file with `truncate(2)`, `ftruncate(2)`, `creat(2)`, or `O_TRUNC`.
+pub const ACCESS_TRUNCATE: u64 = 0x2000;
+/// ABI v5: Send `ioctl(2)` commands to a device file.
+pub const ACCESS_IOCTL_DEV: u64 = 0x4000;
 
 fn access_rights_to_flags(access_rights: u64, is_dir: bool) -> BitFlags<AccessFs> {
     let mut access: BitFlags<AccessFs> = BitFlags::empty();
@@ -44,10 +57,11 @@ fn access_rights_to_flags(access_rights: u64, is_dir: bool) -> BitFlags<AccessFs
         access |= AccessFs::Execute;
     }
     if access_rights & ACCESS_WRITE != 0 {
-        // "Write" has to include the creation and removal rights: the ruleset
-        // handles every ABI v1 access type, so a rule that only grants
-        // WriteFile would still deny open(O_CREAT) and unlink(2).
-        access |= AccessFs::WriteFile;
+        // "Write" has to include creation, removal, cross-dir rename (ABI v2
+        // Refer), and truncation (ABI v3 Truncate): the ruleset handles every
+        // ABI v1-v5 access type, so a rule that only grants WriteFile would
+        // still deny open(O_CREAT), open(O_TRUNC), unlink(2), and rename(2).
+        access |= AccessFs::WriteFile | AccessFs::Truncate;
         if is_dir {
             access |= AccessFs::RemoveDir
                 | AccessFs::RemoveFile
@@ -55,8 +69,16 @@ fn access_rights_to_flags(access_rights: u64, is_dir: bool) -> BitFlags<AccessFs
                 | AccessFs::MakeReg
                 | AccessFs::MakeSock
                 | AccessFs::MakeFifo
-                | AccessFs::MakeSym;
+                | AccessFs::MakeSym
+                | AccessFs::Refer;
         }
+    }
+
+    if access_rights & ACCESS_TRUNCATE != 0 {
+        access |= AccessFs::Truncate;
+    }
+    if access_rights & ACCESS_IOCTL_DEV != 0 {
+        access |= AccessFs::IoctlDev;
     }
 
     if is_dir {
@@ -87,6 +109,9 @@ fn access_rights_to_flags(access_rights: u64, is_dir: bool) -> BitFlags<AccessFs
         if access_rights & ACCESS_MAKE_SYM != 0 {
             access |= AccessFs::MakeSym;
         }
+        if access_rights & ACCESS_REFER != 0 {
+            access |= AccessFs::Refer;
+        }
     }
 
     if access.is_empty() {
@@ -96,20 +121,29 @@ fn access_rights_to_flags(access_rights: u64, is_dir: bool) -> BitFlags<AccessFs
     access
 }
 
+struct LandlockState {
+    pending_rules: Vec<(PathBuf, u64)>,
+    pending_net_rules: Vec<(u16, BitFlags<AccessNet>)>,
+    applied: bool,
+}
+
 pub struct LandlockContext {
-    // Ruleset in landlock crate is a builder that consumes itself on add_rule.
-    // We need to store it in a way we can update it.
-    // Since add_rule returns a new Ruleset (or Result<Ruleset>), we need to swap it.
-    ruleset: Mutex<Option<landlock::RulesetCreated>>,
+    // landlock 0.4's RulesetCreated::add_rule consumes `self` by value and does
+    // not return it on Err. Store pending rules here and build the Ruleset only
+    // in `apply()` so multiple `add_rule` calls can never lose or overwrite
+    // earlier rules.
+    state: Mutex<LandlockState>,
 }
 
 impl LandlockContext {
     pub fn new() -> Option<Self> {
-        let abi = ABI::V1;
-        let access_fs = AccessFs::from_all(abi);
+        let access_fs = AccessFs::from_all(TARGET_ABI);
 
-        // handle_access returns Result<RulesetAttr, RulesetError>
-        let attr = match Ruleset::default().handle_access(access_fs) {
+        // Probe kernel support using BestEffort compatibility for ABI v1-v5.
+        let attr = match Ruleset::default()
+            .set_compatibility(CompatLevel::BestEffort)
+            .handle_access(access_fs)
+        {
             Ok(a) => a,
             Err(e) => {
                 log::warn!("Failed to configure Landlock ruleset: {}", e);
@@ -117,98 +151,151 @@ impl LandlockContext {
             }
         };
 
-        // create returns Result<RulesetCreated, RulesetError>
-        let ruleset = match attr.create() {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!("Failed to create Landlock ruleset: {}", e);
-                return None;
-            }
-        };
+        if let Err(e) = attr.create() {
+            log::warn!("Failed to create Landlock ruleset: {}", e);
+            return None;
+        }
 
         Some(Self {
-            ruleset: Mutex::new(Some(ruleset)),
+            state: Mutex::new(LandlockState {
+                pending_rules: Vec::new(),
+                pending_net_rules: Vec::new(),
+                applied: false,
+            }),
         })
     }
 
+    /// Queue a filesystem rule for `path`.
+    ///
+    /// Rules are accumulated in memory and installed together when [`apply`] is
+    /// called, preventing `landlock 0.4`'s by-value `add_rule` API from losing
+    /// previously added rules on error.
     pub fn add_rule(&self, path: &str, access_rights: u64) -> Result<(), String> {
-        let mut ruleset_guard = self.ruleset.lock();
-
-        if let Some(ruleset) = ruleset_guard.take() {
-            let path_obj = Path::new(path);
-
-            // We need to open the path to get a file descriptor.
-            // Landlock requires an open file descriptor to identify the object.
-            let file = match std::fs::File::open(path_obj) {
-                Ok(f) => f,
-                Err(e) => {
-                    // Put the ruleset back before returning error
-                    *ruleset_guard = Some(ruleset);
-                    return Err(format!("Failed to open path {}: {}", path, e));
-                }
-            };
-
-            let is_dir = file.metadata().map(|m| m.is_dir()).unwrap_or(false);
-            let access = access_rights_to_flags(access_rights, is_dir);
-
-            // PathBeneath::new takes (fd, access_mask)
-            let rule = landlock::PathBeneath::new(file, access);
-            match ruleset.add_rule(rule) {
-                Ok(new_ruleset) => {
-                    *ruleset_guard = Some(new_ruleset);
-                    Ok(())
-                }
-                Err(e) => {
-                    // Note: landlock 0.4's RulesetCreated::add_rule consumes `self`
-                    // by value and does not return it in Err, so it cannot be restored here.
-                    log::error!(
-                        "CRITICAL: Ruleset lost due to add_rule failure for {}",
-                        path
-                    );
-                    Err(format!("Failed to add rule for {}: {}", path, e))
-                }
-            }
-        } else {
-            Err("Ruleset already applied or invalid".to_string())
+        let mut state = self.state.lock();
+        if state.applied {
+            return Err("Ruleset already applied or invalid".to_string());
         }
+
+        let path_obj = Path::new(path);
+        // Validate that the path can be opened now so callers relying on
+        // add_rule() errors for missing/unopenable paths keep the same behavior.
+        if let Err(e) = std::fs::File::open(path_obj) {
+            return Err(format!("Failed to open path {}: {}", path, e));
+        }
+
+        state.pending_rules.push((path_obj.to_path_buf(), access_rights));
+        Ok(())
+    }
+
+    /// Queue a Landlock ABI v4 TCP port rule (`BindTcp` / `ConnectTcp`).
+    ///
+    /// Network access restriction (`AccessNet::from_all(TARGET_ABI)`) is enabled
+    /// on the ruleset in [`apply`] only when at least one network rule is queued,
+    /// keeping existing filesystem-only callers unaffected.
+    pub fn add_net_rule(
+        &self,
+        port: u16,
+        allow_bind: bool,
+        allow_connect: bool,
+    ) -> Result<(), String> {
+        let mut state = self.state.lock();
+        if state.applied {
+            return Err("Ruleset already applied or invalid".to_string());
+        }
+
+        let mut net_access: BitFlags<AccessNet> = BitFlags::empty();
+        if allow_bind {
+            net_access |= AccessNet::BindTcp;
+        }
+        if allow_connect {
+            net_access |= AccessNet::ConnectTcp;
+        }
+        if net_access.is_empty() {
+            return Err(format!(
+                "No network access rights specified for TCP port {}",
+                port
+            ));
+        }
+
+        state.pending_net_rules.push((port, net_access));
+        Ok(())
+    }
+
+    /// Return the number of queued filesystem rules (excluding network rules).
+    pub fn pending_rule_count(&self) -> usize {
+        self.state.lock().pending_rules.len()
     }
 
     pub fn apply(&self) -> Result<(), String> {
-        let mut ruleset_guard = self.ruleset.lock();
-
-        if let Some(ruleset) = ruleset_guard.take() {
-            // Request process-wide enforcement (LANDLOCK_RESTRICT_SELF_TSYNC,
-            // available since ABI v8). The crate's default CompatLevel is
-            // BestEffort, so older kernels drop the flag instead of failing,
-            // which preserves the previous thread-scoped behaviour.
-            let ruleset = match ruleset.all_threads(true) {
-                Ok(ruleset) => ruleset,
-                Err(e) => {
-                    return Err(format!(
-                        "Failed to request all-thread Landlock restriction: {}",
-                        e
-                    ))
-                }
-            };
-
-            // restrict_self consumes RulesetCreated
-            match ruleset.restrict_self() {
-                Ok(status) => {
-                    if status.ruleset == RulesetStatus::NotEnforced {
-                        log::warn!("Landlock ruleset was not enforced by the kernel");
-                        return Err("Landlock ruleset was not enforced by the kernel".to_string());
-                    } else if !status.all_threads {
-                        log::warn!(
-                            "Landlock TSYNC unavailable (kernel ABI < 8); \
-                             only the calling thread is restricted"
-                        );
-                    }
-                    Ok(())
-                }
-                Err(e) => Err(format!("Failed to apply Landlock restriction: {}", e)),
+        let (pending_rules, pending_net_rules) = {
+            let mut state = self.state.lock();
+            if state.applied {
+                return Err("Ruleset already applied or invalid".to_string());
             }
-        } else {
-            Err("Ruleset already applied or invalid".to_string())
+            state.applied = true;
+            (
+                std::mem::take(&mut state.pending_rules),
+                std::mem::take(&mut state.pending_net_rules),
+            )
+        };
+
+        let access_fs = AccessFs::from_all(TARGET_ABI);
+        let mut attr = Ruleset::default()
+            .set_compatibility(CompatLevel::BestEffort)
+            .handle_access(access_fs)
+            .map_err(|e| format!("Failed to configure Landlock fs access: {}", e))?;
+
+        if !pending_net_rules.is_empty() {
+            let access_net = AccessNet::from_all(TARGET_ABI);
+            attr = attr
+                .handle_access(access_net)
+                .map_err(|e| format!("Failed to configure Landlock net access: {}", e))?;
+        }
+
+        let mut ruleset = attr
+            .create()
+            .map_err(|e| format!("Failed to create Landlock ruleset: {}", e))?;
+
+        for (path_buf, access_rights) in pending_rules {
+            let file = std::fs::File::open(&path_buf)
+                .map_err(|e| format!("Failed to open path {}: {}", path_buf.display(), e))?;
+            let is_dir = file.metadata().map(|m| m.is_dir()).unwrap_or(false);
+            let access = access_rights_to_flags(access_rights, is_dir);
+            let rule = PathBeneath::new(file, access);
+            ruleset = ruleset
+                .add_rule(rule)
+                .map_err(|e| format!("Failed to add rule for {}: {}", path_buf.display(), e))?;
+        }
+
+        for (port, net_access) in pending_net_rules {
+            let rule = NetPort::new(port, net_access);
+            ruleset = ruleset
+                .add_rule(rule)
+                .map_err(|e| format!("Failed to add net rule for port {}: {}", port, e))?;
+        }
+
+        // Request process-wide enforcement (LANDLOCK_RESTRICT_SELF_TSYNC,
+        // available since ABI v8). CompatLevel::BestEffort drops the flag on
+        // older kernels instead of failing.
+        let ruleset = ruleset
+            .all_threads(true)
+            .map_err(|e| format!("Failed to request all-thread Landlock restriction: {}", e))?;
+
+        // restrict_self consumes RulesetCreated. Fail closed on NotEnforced.
+        match ruleset.restrict_self() {
+            Ok(status) => {
+                if status.ruleset == RulesetStatus::NotEnforced {
+                    log::warn!("Landlock ruleset was not enforced by the kernel");
+                    return Err("Landlock ruleset was not enforced by the kernel".to_string());
+                } else if !status.all_threads {
+                    log::warn!(
+                        "Landlock TSYNC unavailable (kernel ABI < 8); \
+                         only the calling thread is restricted"
+                    );
+                }
+                Ok(())
+            }
+            Err(e) => Err(format!("Failed to apply Landlock restriction: {}", e)),
         }
     }
 }
@@ -283,7 +370,9 @@ mod tests {
         assert!(access_rights_to_flags(ACCESS_READ, true).contains(AccessFs::ReadDir));
         assert!(access_rights_to_flags(ACCESS_EXECUTE, false).contains(AccessFs::Execute));
         assert!(access_rights_to_flags(ACCESS_WRITE, false).contains(AccessFs::WriteFile));
+        assert!(access_rights_to_flags(ACCESS_WRITE, false).contains(AccessFs::Truncate));
         assert!(!access_rights_to_flags(ACCESS_WRITE, false).contains(AccessFs::MakeDir));
+        assert!(!access_rights_to_flags(ACCESS_WRITE, false).contains(AccessFs::Refer));
         assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::MakeDir));
         assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::RemoveDir));
         assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::RemoveFile));
@@ -291,6 +380,8 @@ mod tests {
         assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::MakeSock));
         assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::MakeFifo));
         assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::MakeSym));
+        assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::Refer));
+        assert!(access_rights_to_flags(ACCESS_WRITE, true).contains(AccessFs::Truncate));
     }
 
     #[test]
@@ -307,6 +398,89 @@ mod tests {
         assert_eq!(access_rights_to_flags(ACCESS_MAKE_FIFO, true), AccessFs::MakeFifo);
         assert_eq!(access_rights_to_flags(ACCESS_MAKE_DIR, true), AccessFs::MakeDir);
         assert_eq!(access_rights_to_flags(ACCESS_MAKE_SYM, true), AccessFs::MakeSym);
+        assert_eq!(access_rights_to_flags(ACCESS_REFER, true), AccessFs::Refer);
+        assert_eq!(access_rights_to_flags(ACCESS_TRUNCATE, true), AccessFs::Truncate);
+        assert_eq!(access_rights_to_flags(ACCESS_IOCTL_DEV, true), AccessFs::IoctlDev);
+    }
+
+    #[test]
+    fn abi_v2_to_v5_flags_map_correctly() {
+        // ABI v2: Refer is directory-only.
+        assert_eq!(access_rights_to_flags(ACCESS_REFER, true), AccessFs::Refer);
+        assert!(!access_rights_to_flags(ACCESS_REFER, false).contains(AccessFs::Refer));
+
+        // ABI v3: Truncate applies to both files and directories.
+        assert_eq!(access_rights_to_flags(ACCESS_TRUNCATE, false), AccessFs::Truncate);
+        assert_eq!(access_rights_to_flags(ACCESS_TRUNCATE, true), AccessFs::Truncate);
+
+        // ABI v5: IoctlDev applies to both files and directories.
+        assert_eq!(access_rights_to_flags(ACCESS_IOCTL_DEV, false), AccessFs::IoctlDev);
+        assert_eq!(access_rights_to_flags(ACCESS_IOCTL_DEV, true), AccessFs::IoctlDev);
+
+        assert_eq!(TARGET_ABI, ABI::V5);
+    }
+
+    #[test]
+    fn pending_rules_accumulate_and_survive_errors() {
+        let dir1 = TempDir::new("pending-1");
+        let dir2 = TempDir::new("pending-2");
+        let context = LandlockContext::new().expect("Landlock should be available on this kernel");
+
+        assert_eq!(context.pending_rule_count(), 0);
+
+        context
+            .add_rule(dir1.0.to_str().expect("not UTF-8"), ACCESS_READ)
+            .expect("first rule should queue");
+        assert_eq!(context.pending_rule_count(), 1);
+
+        // Failing add_rule must not lose previously queued rules.
+        let missing = context.add_rule("/nonexistent/phantom-landlock-path", ACCESS_READ);
+        assert!(missing.is_err());
+        assert_eq!(context.pending_rule_count(), 1);
+
+        context
+            .add_rule(
+                dir2.0.to_str().expect("not UTF-8"),
+                ACCESS_READ | ACCESS_WRITE | ACCESS_REFER | ACCESS_TRUNCATE | ACCESS_IOCTL_DEV,
+            )
+            .expect("second rule should queue");
+        assert_eq!(context.pending_rule_count(), 2);
+
+        // ABI v4 TCP network rules queue without affecting pending_rule_count().
+        assert!(context.add_net_rule(443, false, false).is_err());
+        context
+            .add_net_rule(443, false, true)
+            .expect("connect TCP rule should queue");
+        assert_eq!(context.pending_rule_count(), 2);
+    }
+
+    #[test]
+    fn abi_v5_ruleset_accepts_fs_and_net_rules_best_effort() {
+        let dir = TempDir::new("abi-v5-net");
+        let file = fs::File::open(&dir.0).expect("failed to open temporary directory");
+
+        // Never call restrict_self() in a unit test.
+        let ruleset = Ruleset::default()
+            .set_compatibility(CompatLevel::BestEffort)
+            .handle_access(AccessFs::from_all(TARGET_ABI))
+            .expect("failed to handle ABI v5 fs accesses")
+            .handle_access(AccessNet::from_all(TARGET_ABI))
+            .expect("failed to handle ABI v4/v5 net accesses")
+            .create()
+            .expect("failed to create ruleset")
+            .add_rule(PathBeneath::new(
+                file,
+                AccessFs::ReadFile
+                    | AccessFs::ReadDir
+                    | AccessFs::Refer
+                    | AccessFs::Truncate
+                    | AccessFs::IoctlDev,
+            ))
+            .expect("failed to add ABI v5 fs rule")
+            .add_rule(NetPort::new(8080, AccessNet::BindTcp | AccessNet::ConnectTcp))
+            .expect("failed to add ABI v4 net rule");
+
+        drop(ruleset);
     }
 
     #[test]
@@ -322,6 +496,7 @@ mod tests {
             (ACCESS_MAKE_FIFO, AccessFs::MakeFifo),
             (ACCESS_MAKE_DIR, AccessFs::MakeDir),
             (ACCESS_MAKE_SYM, AccessFs::MakeSym),
+            (ACCESS_REFER, AccessFs::Refer),
         ];
 
         for (mask, flag) in dir_only_cases {
@@ -341,7 +516,10 @@ mod tests {
             | ACCESS_MAKE_SOCK
             | ACCESS_MAKE_FIFO
             | ACCESS_MAKE_DIR
-            | ACCESS_MAKE_SYM;
+            | ACCESS_MAKE_SYM
+            | ACCESS_REFER
+            | ACCESS_TRUNCATE
+            | ACCESS_IOCTL_DEV;
         let combined_dir = access_rights_to_flags(all_bits, true);
         assert!(combined_dir.contains(AccessFs::ReadFile));
         assert!(combined_dir.contains(AccessFs::WriteFile));
@@ -356,5 +534,8 @@ mod tests {
         assert!(combined_dir.contains(AccessFs::MakeFifo));
         assert!(combined_dir.contains(AccessFs::MakeDir));
         assert!(combined_dir.contains(AccessFs::MakeSym));
+        assert!(combined_dir.contains(AccessFs::Refer));
+        assert!(combined_dir.contains(AccessFs::Truncate));
+        assert!(combined_dir.contains(AccessFs::IoctlDev));
     }
 }

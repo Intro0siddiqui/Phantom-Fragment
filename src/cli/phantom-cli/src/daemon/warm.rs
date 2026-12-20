@@ -663,12 +663,10 @@ impl<'a> PayloadReader<'a> {
     }
 }
 
-/// Parse the v1 exec payload into an [`ExecRequest`].
-///
-/// Shared by the daemon (client frames) and the mother (daemon frames) so both
-/// sides agree on the wire format. All reads go through [`PayloadReader`]: a
-/// truncated or malformed payload is rejected instead of panicking.
-fn parse_exec_request(payload: &[u8]) -> Result<ExecRequest> {
+/// Parse an exec payload along with an optional trailing 8-byte little-endian
+/// request ID used on the internal daemon↔mother socket for pipelined
+/// request/response demultiplexing.
+fn parse_exec_request_with_id(payload: &[u8]) -> Result<(ExecRequest, Option<u64>)> {
     let mut reader = PayloadReader::new(payload);
 
     let command = reader.read_string("command")?;
@@ -734,16 +732,34 @@ fn parse_exec_request(payload: &[u8]) -> Result<ExecRequest> {
         (None, None, false)
     };
 
-    Ok(ExecRequest {
-        command,
-        args,
-        env,
-        cwd,
-        hardware_profile,
-        session,
-        freeze_after,
-        detach,
-    })
+    let req_id = if reader.data.len().saturating_sub(reader.offset) >= 8 {
+        Some(reader.read_u64("req_id")?)
+    } else {
+        None
+    };
+
+    Ok((
+        ExecRequest {
+            command,
+            args,
+            env,
+            cwd,
+            hardware_profile,
+            session,
+            freeze_after,
+            detach,
+        },
+        req_id,
+    ))
+}
+
+/// Parse the v1 exec payload into an [`ExecRequest`].
+///
+/// Shared by the daemon (client frames) and the mother (daemon frames) so both
+/// sides agree on the wire format. All reads go through [`PayloadReader`]: a
+/// truncated or malformed payload is rejected instead of panicking.
+fn parse_exec_request(payload: &[u8]) -> Result<ExecRequest> {
+    parse_exec_request_with_id(payload).map(|(req, _)| req)
 }
 
 /// Warm fragment daemon configuration
@@ -1206,24 +1222,51 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
 /// Serve exec requests from the daemon forever.
 ///
 /// The mother is already chrooted, namespaced, Landlocked, capability-dropped
-/// and seccomp-filtered. Per request it only reads a frame, forks, waits, and
-/// writes the exit status back.
+/// and seccomp-filtered. Per request it reads a frame (or pops a pipelined
+/// frame buffered while waiting on the previous child), forks, waits, and
+/// writes the exit status back (echoing any optional `req_id` tag).
+///
+/// Because the mother is single-threaded and shares its PID namespace, child
+/// execution itself remains strictly sequential (FIFO); however, incoming
+/// `Exec` frames arriving while a child runs are queued instead of dropped so
+/// the daemon never holds a mutex across blocking child waits.
 fn mother_loop(mother_fd: RawFd) -> ! {
     // SAFETY: the fd was moved to MOTHER_SOCKET_FD in the child and is owned
     // by this stream for the rest of the process lifetime.
     let mut stream = unsafe { UnixStream::from_raw_fd(mother_fd) };
+    let mut pending_execs: VecDeque<(Message, Vec<RawFd>)> = VecDeque::new();
+    let mut pending_signals: HashMap<u64, u8> = HashMap::new();
 
     loop {
-        let mut fds: Vec<RawFd> = Vec::new();
-        let msg = match read_message_with_fds(&stream, &mut fds) {
-            Ok(msg) => msg,
-            Err(_) => unsafe { libc::_exit(127) },
+        let (msg, fds) = if let Some(queued) = pending_execs.pop_front() {
+            queued
+        } else {
+            let mut fds: Vec<RawFd> = Vec::new();
+            let msg = match read_message_with_fds(&stream, &mut fds) {
+                Ok(msg) => msg,
+                Err(_) => unsafe { libc::_exit(127) },
+            };
+            (msg, fds)
         };
 
         if msg.msg_type == MessageType::Signal {
             // A relayed interrupt that arrived after its request already
-            // finished. The command it was meant for is gone; dropping the
-            // frame keeps the next request from being rejected as malformed.
+            // finished. If it carries a target req_id, remember it only if a
+            // queued request matches; otherwise drop it cleanly.
+            if msg.payload.len() >= 9 {
+                let signo = msg.payload[0];
+                let target_id = u64::from_le_bytes([
+                    msg.payload[1],
+                    msg.payload[2],
+                    msg.payload[3],
+                    msg.payload[4],
+                    msg.payload[5],
+                    msg.payload[6],
+                    msg.payload[7],
+                    msg.payload[8],
+                ]);
+                pending_signals.insert(target_id, signo);
+            }
             close_fds(&fds);
             continue;
         }
@@ -1237,22 +1280,22 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                     msg.msg_type
                 )),
             };
-            if write_exec_response(&mut stream, &response).is_err() {
+            if write_exec_response_with_id(&mut stream, &response, None).is_err() {
                 unsafe { libc::_exit(127) };
             }
             close_fds(&fds);
             continue;
         }
 
-        let request = match parse_exec_request(&msg.payload) {
-            Ok(request) => request,
+        let (request, req_id) = match parse_exec_request_with_id(&msg.payload) {
+            Ok(parsed) => parsed,
             Err(e) => {
                 let response = ExecResponse {
                     exit_code: 127,
                     pid: 0,
                     error: Some(e.to_string()),
                 };
-                if write_exec_response(&mut stream, &response).is_err() {
+                if write_exec_response_with_id(&mut stream, &response, None).is_err() {
                     unsafe { libc::_exit(127) };
                 }
                 close_fds(&fds);
@@ -1268,6 +1311,12 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                 // The child inherited its own copies; the mother must not keep
                 // them or the client's terminal stays open for the pool's life.
                 close_fds(&fds);
+                if let Some(id) = req_id {
+                    if let Some(signo) = pending_signals.remove(&id) {
+                        let signal = Signal::try_from(signo as i32).unwrap_or(Signal::SIGTERM);
+                        let _ = kill(child, signal);
+                    }
+                }
                 if request.session.is_some() {
                     let pidfd =
                         unsafe { libc::syscall(libc::SYS_pidfd_open, child.as_raw(), 0) as RawFd };
@@ -1276,7 +1325,7 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                         pid: child.as_raw() as u32,
                         error: None,
                     };
-                    let started_payload = encode_exec_response(&started);
+                    let started_payload = encode_exec_response_with_id(&started, req_id);
                     let started_msg = Message::new(MessageType::ExecResponse, started_payload);
                     let fds_to_send = if pidfd >= 0 { vec![pidfd] } else { vec![] };
                     let write_res = write_message_with_fds(&stream, &started_msg, &fds_to_send);
@@ -1287,25 +1336,34 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                         unsafe { libc::_exit(127) };
                     }
                 }
-                let exit_code = wait_for_child_interruptible(child, &stream);
+                let exit_code = wait_for_child_interruptible(
+                    child,
+                    &stream,
+                    req_id,
+                    &mut pending_execs,
+                    &mut pending_signals,
+                );
                 let response = ExecResponse {
                     exit_code,
                     pid: child.as_raw() as u32,
                     error: None,
                 };
-                let w_res = write_exec_response(&mut stream, &response);
+                let w_res = write_exec_response_with_id(&mut stream, &response, req_id);
                 if w_res.is_err() {
                     unsafe { libc::_exit(127) };
                 }
             }
             Err(e) => {
                 close_fds(&fds);
+                if let Some(id) = req_id {
+                    pending_signals.remove(&id);
+                }
                 let response = ExecResponse {
                     exit_code: 127,
                     pid: 0,
                     error: Some(format!("mother fork failed: {}", e)),
                 };
-                if write_exec_response(&mut stream, &response).is_err() {
+                if write_exec_response_with_id(&mut stream, &response, req_id).is_err() {
                     unsafe { libc::_exit(127) };
                 }
             }
@@ -1391,7 +1449,13 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
 /// daemon relays the caller's Ctrl+C as a frame, and this loop turns it into a
 /// real signal. Without this the client's terminal interrupt would kill the CLI
 /// and leave the command running.
-fn wait_for_child_interruptible(child: Pid, stream: &UnixStream) -> i32 {
+fn wait_for_child_interruptible(
+    child: Pid,
+    stream: &UnixStream,
+    active_req_id: Option<u64>,
+    pending_execs: &mut VecDeque<(Message, Vec<RawFd>)>,
+    pending_signals: &mut HashMap<u64, u8>,
+) -> i32 {
     // A 50 ms poll cadence made every warm run wait up to a full tick for its
     // exit status — the dominant cost of a short command. A pidfd becomes
     // readable exactly when the child exits, so poll can block until either the
@@ -1399,7 +1463,14 @@ fn wait_for_child_interruptible(child: Pid, stream: &UnixStream) -> i32 {
     // no pidfd_open; there the old cadence remains as a fallback.
     // SAFETY: pidfd_open(2) takes (pid, flags); flags are 0.
     let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.as_raw(), 0) } as RawFd;
-    let code = wait_for_child_with_pidfd(child, stream, pidfd);
+    let code = wait_for_child_with_pidfd(
+        child,
+        stream,
+        pidfd,
+        active_req_id,
+        pending_execs,
+        pending_signals,
+    );
     if pidfd >= 0 {
         // SAFETY: the descriptor was created above and is owned here.
         unsafe {
@@ -1409,7 +1480,14 @@ fn wait_for_child_interruptible(child: Pid, stream: &UnixStream) -> i32 {
     code
 }
 
-fn wait_for_child_with_pidfd(child: Pid, stream: &UnixStream, pidfd: RawFd) -> i32 {
+fn wait_for_child_with_pidfd(
+    child: Pid,
+    stream: &UnixStream,
+    pidfd: RawFd,
+    active_req_id: Option<u64>,
+    pending_execs: &mut VecDeque<(Message, Vec<RawFd>)>,
+    pending_signals: &mut HashMap<u64, u8>,
+) -> i32 {
     let fd = stream.as_raw_fd();
     loop {
         match nix::sys::wait::waitpid(child, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
@@ -1460,40 +1538,168 @@ fn wait_for_child_with_pidfd(child: Pid, stream: &UnixStream, pidfd: RawFd) -> i
         match read_message_with_fds(stream, &mut fds) {
             Ok(msg) if msg.msg_type == MessageType::Signal => {
                 let signo = msg.payload.first().copied().unwrap_or(libc::SIGTERM as u8);
-                let signal = Signal::try_from(signo as i32).unwrap_or(Signal::SIGTERM);
-                let _ = kill(child, signal);
+                let target_id = if msg.payload.len() >= 9 {
+                    Some(u64::from_le_bytes([
+                        msg.payload[1],
+                        msg.payload[2],
+                        msg.payload[3],
+                        msg.payload[4],
+                        msg.payload[5],
+                        msg.payload[6],
+                        msg.payload[7],
+                        msg.payload[8],
+                    ]))
+                } else {
+                    None
+                };
+                if target_id.is_none() || target_id == active_req_id {
+                    let signal = Signal::try_from(signo as i32).unwrap_or(Signal::SIGTERM);
+                    let _ = kill(child, signal);
+                } else if let Some(id) = target_id {
+                    pending_signals.insert(id, signo);
+                }
+                close_fds(&fds);
             }
-            // Any other frame here would mean the daemon violated the
-            // one-request-at-a-time contract; ignore it rather than kill the
-            // command behind the caller's back.
-            Ok(_) => {}
-            Err(_) => return 127,
+            // Buffer pipelined Exec frames (and their stdio fds) for FIFO
+            // execution once the current child exits.
+            Ok(msg) if msg.msg_type == MessageType::Exec => {
+                pending_execs.push_back((msg, fds));
+            }
+            Ok(_) => {
+                close_fds(&fds);
+            }
+            Err(_) => {
+                close_fds(&fds);
+                return 127;
+            }
         }
-        close_fds(&fds);
     }
 }
 
-/// Wait for the mother's response while relaying client interrupts.
-///
-/// The daemon is single-request-at-a-time, so while a command runs there is
-/// exactly one thing the client can legitimately send: a single byte carrying
-/// the signal number of a terminal interrupt. Anything else on that socket is
-/// ignored. If the client disappears, the command is killed rather than left
-/// running with no one waiting for it.
-fn await_mother_response(mother: &UnixStream, client: &UnixStream) -> Result<Message> {
-    let mother_fd = mother.as_raw_fd();
-    let client_fd = client.as_raw_fd();
+/// Waiter registration for a pipelined non-session `Exec` request.
+struct MotherWaiter {
+    tx: std::sync::mpsc::SyncSender<Result<Message>>,
+    wake_fd: Arc<OwnedFd>,
+}
 
-    // Once the client is gone there is nothing left to relay. A closed socket
-    // stays readable (EOF) forever, so polling it again would emit one signal
-    // frame per iteration; the leftovers queue up in the mother and are read as
-    // the *next* request's first frame.
+impl MotherWaiter {
+    fn notify(self, result: Result<Message>) {
+        let _ = self.tx.send(result);
+        let one: u64 = 1;
+        // SAFETY: wake_fd is a valid eventfd; non-blocking EAGAIN means a
+        // wakeup is already pending, which is fine.
+        unsafe {
+            libc::write(
+                self.wake_fd.as_raw_fd(),
+                &one as *const u64 as *const libc::c_void,
+                std::mem::size_of::<u64>(),
+            );
+        }
+    }
+}
+
+/// Pending response channels for pipelined non-session `Exec` requests sent to
+/// the shared warm mother, keyed by `req_id`.
+type MotherPendingMap = HashMap<u64, MotherWaiter>;
+
+/// Dedicated reader/demultiplexer loop for the shared warm mother socket.
+///
+/// Continuously reads `ExecResponse` frames outside any write mutex and routes
+/// each response to the waiter registered under its trailing `req_id`. If the
+/// mother connection fails or closes, every pending waiter is immediately woken
+/// with an error so no caller can deadlock.
+fn mother_reader_loop(reader_stream: UnixStream, pending: Arc<Mutex<MotherPendingMap>>) {
+    let err_msg = loop {
+        let mut fds = Vec::new();
+        let msg = match read_message_with_fds(&reader_stream, &mut fds) {
+            Ok(msg) => {
+                close_fds(&fds);
+                msg
+            }
+            Err(e) => {
+                close_fds(&fds);
+                break format!("warm mother connection closed: {}", e);
+            }
+        };
+
+        let req_id = parse_exec_response_with_id(&msg.payload)
+            .ok()
+            .and_then(|(_, id)| id);
+
+        let waiter = {
+            let mut map = pending.lock().unwrap();
+            if let Some(id) = req_id {
+                map.remove(&id)
+            } else if map.len() == 1 {
+                let only_key = *map.keys().next().unwrap();
+                map.remove(&only_key)
+            } else {
+                None
+            }
+        };
+
+        if let Some(waiter) = waiter {
+            waiter.notify(Ok(msg));
+        }
+    };
+
+    let waiters: Vec<_> = {
+        let mut map = pending.lock().unwrap();
+        map.drain().map(|(_, w)| w).collect()
+    };
+    for waiter in waiters {
+        waiter.notify(Err(anyhow::anyhow!("{}", err_msg)));
+    }
+}
+
+/// Send a `req_id`-tagged `Signal` frame to the warm mother, briefly locking
+/// only the writer stream.
+fn send_mother_signal(
+    mother_writer: &Arc<Mutex<Option<UnixStream>>>,
+    req_id: u64,
+    signo: u8,
+) -> Result<()> {
+    let mut payload = Vec::with_capacity(9);
+    payload.push(signo);
+    payload.extend_from_slice(&req_id.to_le_bytes());
+    let msg = Message::new(MessageType::Signal, payload);
+
+    let guard = mother_writer.lock().unwrap();
+    let stream = guard.as_ref().context("warm mother is not running")?;
+    write_message_with_fds(stream, &msg, &[]).context("Failed to relay signal to warm mother")
+}
+
+/// Wait for a pipelined mother response on `rx` while relaying client
+/// interrupts tagged with `req_id`.
+///
+/// Uses an `eventfd` so the caller wakes immediately when `mother_reader_loop`
+/// delivers the response, with zero polling latency. Neither `mother_writer`
+/// nor `mother_pending` is held across the wait.
+fn await_mother_response_pipelined(
+    req_id: u64,
+    rx: std::sync::mpsc::Receiver<Result<Message>>,
+    wake_fd: &OwnedFd,
+    mother_writer: &Arc<Mutex<Option<UnixStream>>>,
+    mother_pending: &Arc<Mutex<MotherPendingMap>>,
+    client: &UnixStream,
+) -> Result<Message> {
+    let wake_raw = wake_fd.as_raw_fd();
+    let client_fd = client.as_raw_fd();
     let mut client_open = true;
 
     loop {
+        match rx.try_recv() {
+            Ok(res) => return res,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                mother_pending.lock().unwrap().remove(&req_id);
+                anyhow::bail!("warm mother reader disconnected before response arrived");
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+
         let mut pfds = [
             libc::pollfd {
-                fd: mother_fd,
+                fd: wake_raw,
                 events: libc::POLLIN,
                 revents: 0,
             },
@@ -1504,29 +1710,36 @@ fn await_mother_response(mother: &UnixStream, client: &UnixStream) -> Result<Mes
             },
         ];
 
-        // SAFETY: two valid pollfds; a negative timeout would block forever, so
-        // the 100 ms bound keeps the loop responsive to both sides.
-        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, 100) };
+        // SAFETY: two valid pollfds; blocks until response eventfd or client signal/EOF.
+        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
         if ready < 0 {
             if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
                 continue;
             }
             return Err(std::io::Error::last_os_error()).context("poll failed");
         }
-        if ready == 0 {
-            continue;
-        }
 
         if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            let mut fds = Vec::new();
-            let response = read_message_with_fds(mother, &mut fds)?;
-            close_fds(&fds);
-            return Ok(response);
+            let mut val: u64 = 0;
+            unsafe {
+                libc::read(
+                    wake_raw,
+                    &mut val as *mut u64 as *mut libc::c_void,
+                    std::mem::size_of::<u64>(),
+                );
+            }
+            match rx.try_recv() {
+                Ok(res) => return res,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    mother_pending.lock().unwrap().remove(&req_id);
+                    anyhow::bail!("warm mother reader disconnected before response arrived");
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+            }
         }
 
         if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let mut byte = [0u8; 1];
-            // SAFETY: one byte into a live buffer on a poll-readable socket.
             let n = unsafe {
                 libc::read(
                     client_fd,
@@ -1534,15 +1747,11 @@ fn await_mother_response(mother: &UnixStream, client: &UnixStream) -> Result<Mes
                     byte.len(),
                 )
             };
-            // n == 0 is EOF: the caller is gone, so stop the command and stop
-            // watching this socket.
             let signo = if n > 0 { byte[0] } else { libc::SIGKILL as u8 };
-            if n == 0 {
+            if n <= 0 {
                 client_open = false;
             }
-            let msg = Message::new(MessageType::Signal, vec![signo]);
-            write_message_with_fds(mother, &msg, &[])
-                .context("Failed to relay signal to warm mother")?;
+            send_mother_signal(mother_writer, req_id, signo)?;
         }
     }
 }
@@ -1560,6 +1769,9 @@ pub struct DaemonState {
     pub cgroup_active: Arc<AtomicBool>,
     pub mother_pid: AtomicI32,
     pub mother_fd: Arc<Mutex<Option<UnixStream>>>,
+    mother_writer: Arc<Mutex<Option<UnixStream>>>,
+    mother_next_req_id: AtomicU64,
+    mother_pending: Arc<Mutex<MotherPendingMap>>,
     pub mother_cgroup: Option<CgroupManager>,
     pub active_sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
 }
@@ -1826,6 +2038,18 @@ impl WarmDaemon {
         )?;
         let metrics_port = config.metrics_port;
 
+        let mother_writer_stream = mother_stream
+            .try_clone()
+            .context("Failed to clone warm mother stream for writer")?;
+        let mother_reader_stream = mother_stream
+            .try_clone()
+            .context("Failed to clone warm mother stream for reader")?;
+        let mother_pending: Arc<Mutex<MotherPendingMap>> = Arc::new(Mutex::new(HashMap::new()));
+        let mother_pending_reader = Arc::clone(&mother_pending);
+        std::thread::spawn(move || {
+            mother_reader_loop(mother_reader_stream, mother_pending_reader);
+        });
+
         let state = Arc::new(DaemonState {
             config,
             running: Arc::new(AtomicBool::new(true)),
@@ -1838,6 +2062,9 @@ impl WarmDaemon {
             cgroup_active: Arc::new(AtomicBool::new(false)),
             mother_pid: AtomicI32::new(mother_pid.as_raw()),
             mother_fd: Arc::new(Mutex::new(Some(mother_stream))),
+            mother_writer: Arc::new(Mutex::new(Some(mother_writer_stream))),
+            mother_next_req_id: AtomicU64::new(1),
+            mother_pending,
             mother_cgroup,
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
         });
@@ -2161,6 +2388,18 @@ impl WarmDaemon {
 
         if let Some(mother_fd) = self.state.mother_fd.lock().unwrap().take() {
             let _ = mother_fd.shutdown(std::net::Shutdown::Both);
+        }
+        let _ = self.state.mother_writer.lock().unwrap().take();
+        let waiters: Vec<_> = self
+            .state
+            .mother_pending
+            .lock()
+            .unwrap()
+            .drain()
+            .map(|(_, w)| w)
+            .collect();
+        for waiter in waiters {
+            waiter.notify(Err(anyhow::anyhow!("warm daemon shutting down")));
         }
 
         if let Some(ref cgroup) = self.state.mother_cgroup {
@@ -2696,21 +2935,69 @@ fn execute_command(
     }
     mother_request.cwd = Some(chroot_cwd);
 
-    let payload = serialize_exec_request(&mother_request)?;
-    let mut mother_guard = state.mother_fd.lock().unwrap();
-    let mother_stream = mother_guard
-        .as_mut()
-        .context("warm mother is not running")?;
+    let mut payload = serialize_exec_request(&mother_request)?;
+    let req_id = state.mother_next_req_id.fetch_add(1, Ordering::Relaxed);
+    payload.extend_from_slice(&req_id.to_le_bytes());
 
-    write_message_with_fds(
-        mother_stream,
-        &Message::new(MessageType::Exec, payload),
-        stdio,
+    let raw_eventfd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
+    if raw_eventfd < 0 {
+        return Err(std::io::Error::last_os_error()).context("Failed to create waiter eventfd");
+    }
+    let wake_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_eventfd) });
+    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Message>>(1);
+
+    struct PendingGuard<'a> {
+        pending: &'a Arc<Mutex<MotherPendingMap>>,
+        req_id: u64,
+        armed: bool,
+    }
+    impl Drop for PendingGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                self.pending.lock().unwrap().remove(&self.req_id);
+            }
+        }
+    }
+
+    state.mother_pending.lock().unwrap().insert(
+        req_id,
+        MotherWaiter {
+            tx,
+            wake_fd: Arc::clone(&wake_fd),
+        },
+    );
+    let mut pending_guard = PendingGuard {
+        pending: &state.mother_pending,
+        req_id,
+        armed: true,
+    };
+
+    // Only hold the writer lock for the duration of sendmsg, never while
+    // waiting for the child process to run or exit.
+    {
+        let mother_guard = state.mother_writer.lock().unwrap();
+        let mother_stream = mother_guard
+            .as_ref()
+            .context("warm mother is not running")?;
+        write_message_with_fds(
+            mother_stream,
+            &Message::new(MessageType::Exec, payload),
+            stdio,
+        )
+        .context("Failed to send request to warm mother")?;
+    }
+
+    let response = await_mother_response_pipelined(
+        req_id,
+        rx,
+        wake_fd.as_ref(),
+        &state.mother_writer,
+        &state.mother_pending,
+        client,
     )
-    .context("Failed to send request to warm mother")?;
+    .context("Failed to read response from warm mother")?;
+    pending_guard.armed = false;
 
-    let response = await_mother_response(mother_stream, client)
-        .context("Failed to read response from warm mother")?;
     if !matches!(
         response.msg_type,
         MessageType::ExecResponse | MessageType::Error
@@ -4058,8 +4345,15 @@ fn validate_exec_request(request: &ExecRequest) -> Result<()> {
 
 /// Encode an `ExecResponse` payload: [exit_code:4][pid:4][error_len:2][error]
 fn encode_exec_response(response: &ExecResponse) -> Vec<u8> {
+    encode_exec_response_with_id(response, None)
+}
+
+/// Encode an `ExecResponse` payload with an optional trailing 8-byte `req_id`
+/// for internal daemon↔mother pipelined demultiplexing.
+fn encode_exec_response_with_id(response: &ExecResponse, req_id: Option<u64>) -> Vec<u8> {
+    let extra = if req_id.is_some() { 8 } else { 0 };
     let mut payload =
-        Vec::with_capacity(10 + response.error.as_ref().map(|e| e.len()).unwrap_or(0));
+        Vec::with_capacity(10 + response.error.as_ref().map(|e| e.len()).unwrap_or(0) + extra);
     payload.extend_from_slice(&response.exit_code.to_le_bytes());
     payload.extend_from_slice(&response.pid.to_le_bytes());
 
@@ -4070,17 +4364,33 @@ fn encode_exec_response(response: &ExecResponse) -> Vec<u8> {
         payload.extend_from_slice(&0u16.to_le_bytes());
     }
 
+    if let Some(id) = req_id {
+        payload.extend_from_slice(&id.to_le_bytes());
+    }
+
     payload
 }
 
-/// Write an `ExecResponse` frame to the daemon↔mother channel.
-fn write_exec_response<W: Write>(writer: &mut W, response: &ExecResponse) -> Result<()> {
-    let msg = Message::new(MessageType::ExecResponse, encode_exec_response(response));
+/// Write an `ExecResponse` frame with an optional `req_id` to the daemon↔mother channel.
+fn write_exec_response_with_id<W: Write>(
+    writer: &mut W,
+    response: &ExecResponse,
+    req_id: Option<u64>,
+) -> Result<()> {
+    let msg = Message::new(
+        MessageType::ExecResponse,
+        encode_exec_response_with_id(response, req_id),
+    );
     write_message(writer, &msg)
 }
 
 /// Parse an `ExecResponse` payload: [exit_code:4][pid:4][error_len:2][error]
 fn parse_exec_response(payload: &[u8]) -> Result<ExecResponse> {
+    parse_exec_response_with_id(payload).map(|(resp, _)| resp)
+}
+
+/// Parse an `ExecResponse` payload and an optional trailing 8-byte `req_id`.
+fn parse_exec_response_with_id(payload: &[u8]) -> Result<(ExecResponse, Option<u64>)> {
     let mut reader = PayloadReader::new(payload);
 
     let exit_code = reader.read_u32("exit code")? as i32;
@@ -4093,11 +4403,20 @@ fn parse_exec_response(payload: &[u8]) -> Result<ExecResponse> {
         None
     };
 
-    Ok(ExecResponse {
-        exit_code,
-        pid,
-        error,
-    })
+    let req_id = if reader.data.len().saturating_sub(reader.offset) >= 8 {
+        Some(reader.read_u64("req_id")?)
+    } else {
+        None
+    };
+
+    Ok((
+        ExecResponse {
+            exit_code,
+            pid,
+            error,
+        },
+        req_id,
+    ))
 }
 
 /// Connect to running daemon and get metrics
