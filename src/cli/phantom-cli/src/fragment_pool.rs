@@ -250,10 +250,7 @@ impl FragmentPool {
             self.meta.available_pids.remove(pos);
         }
         // Force kill dead process if still lingering
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        );
+        kill_warm_daemon_pid(pid);
         self.save_locked()?;
         Ok(())
     }
@@ -408,10 +405,7 @@ impl FragmentPool {
                 return Ok(pid);
             } else {
                 log::warn!("Daemon PID {} is dead/unresponsive, purging from pool", pid);
-                let _ = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(pid as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+                kill_warm_daemon_pid(pid);
                 self.save_locked()?;
             }
         }
@@ -500,10 +494,7 @@ impl FragmentPool {
                 return Some(pid);
             } else {
                 log::warn!("Daemon PID {} is dead/unresponsive, purging from pool", pid);
-                let _ = nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(pid as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                );
+                kill_warm_daemon_pid(pid);
                 if let Err(e) = self.save_locked() {
                     log::error!(
                         "Failed to persist pool state after purging PID {}: {}",
@@ -701,6 +692,35 @@ pub(crate) fn pool_dir(image: &str) -> PathBuf {
     PhantomPaths::new()
         .fragment_pools()
         .join(sanitize_image_name(image))
+}
+
+/// Send SIGKILL to a pool daemon PID only if it is in the valid positive PID
+/// range and `/proc/<pid>/cmdline` confirms it is a warm daemon process.
+fn kill_warm_daemon_pid(pid: u32) {
+    if pid == 0 || pid > i32::MAX as u32 {
+        log::warn!("Refusing to SIGKILL invalid daemon PID {}", pid);
+        return;
+    }
+    let cmdline_path = format!("/proc/{}/cmdline", pid);
+    match fs::read(&cmdline_path) {
+        Ok(bytes) => {
+            let is_warm_daemon = bytes
+                .split(|&b| b == 0)
+                .any(|arg| arg == b"--internal-warm-daemon");
+            if !is_warm_daemon {
+                log::warn!(
+                    "Refusing to SIGKILL PID {}: cmdline does not contain --internal-warm-daemon",
+                    pid
+                );
+                return;
+            }
+        }
+        Err(_) => return,
+    }
+    let _ = nix::sys::signal::kill(
+        nix::unistd::Pid::from_raw(pid as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    );
 }
 
 #[cfg(test)]

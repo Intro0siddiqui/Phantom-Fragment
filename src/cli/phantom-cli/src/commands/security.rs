@@ -116,7 +116,7 @@ pub async fn exec(ctx: CommandContext<'_>, command: SecurityCommands) -> Result<
                 let home = std::env::var("HOME")
                     .or_else(|_| std::env::var("USERPROFILE"))
                     .unwrap_or_else(|_| ".".to_string());
-                let simple_name = target.replace(":", "-").replace("/", "_");
+                let simple_name = target.replace(":", "_").replace("/", "_");
                 PathBuf::from(&home)
                     .join(".phantom")
                     .join("rootfs")

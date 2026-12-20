@@ -10,9 +10,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use task_analyzer_rs::{Command as TaskCommand, Component, TaskAnalyzer};
 use tokio::time::sleep;
 
-/// Validate if a spawned PID is still alive by sending SIGCONT signal
+/// Validate if a spawned PID is still alive by sending null signal (0)
 ///
-/// Uses `nix::sys::signal::kill()` with `Signal::SIGCONT` to check process existence
+/// Uses `nix::sys::signal::kill()` with `None` to check process existence
 /// without affecting the process state.
 ///
 /// # Arguments
@@ -22,11 +22,13 @@ use tokio::time::sleep;
 /// * `true` - Process exists and is alive
 /// * `false` - Process does not exist (ESRCH error)
 fn validate_spawned_pid(pid: i32) -> bool {
-    match signal::kill(Pid::from_raw(pid), Signal::SIGCONT) {
-        Ok(_) => true,
-        Err(nix::errno::Errno::ESRCH) => false, // Process doesn't exist
-        Err(_) => true, // Other errors mean process exists but we may not have permission
+    if pid <= 0 {
+        return false;
     }
+    matches!(
+        signal::kill(Pid::from_raw(pid), None),
+        Ok(()) | Err(nix::errno::Errno::EPERM)
+    )
 }
 
 /// Validate spawned PID with retry logic and exponential backoff

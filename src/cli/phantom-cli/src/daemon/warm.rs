@@ -286,6 +286,7 @@ pub struct ActiveSession {
     pub profile: Option<String>,
     pub is_frozen: bool,
     pub client_relay: Option<UnixStream>,
+    pub exit_tx: Option<std::sync::mpsc::SyncSender<i32>>,
 }
 
 /// Binary message format:
@@ -529,9 +530,6 @@ pub fn read_message_with_fds(stream: &UnixStream, fds: &mut Vec<RawFd>) -> Resul
     if n < 0 {
         return Err(std::io::Error::last_os_error()).context("Failed to read message header");
     }
-    if (n as usize) < HEADER_SIZE {
-        anyhow::bail!("Short message header: {} bytes", n);
-    }
 
     let fds_start = fds.len();
     // SAFETY: the control buffer was filled by the kernel; CMSG_* walk it within
@@ -549,6 +547,11 @@ pub fn read_message_with_fds(stream: &UnixStream, fds: &mut Vec<RawFd>) -> Resul
             }
             cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
         }
+    }
+
+    if (n as usize) < HEADER_SIZE {
+        close_fds(&fds.split_off(fds_start));
+        anyhow::bail!("Short message header: {} bytes", n);
     }
 
     let magic = u32::from_le_bytes([header[0], header[1], header[2], header[3]]);
@@ -1527,10 +1530,13 @@ fn wait_for_child_with_pidfd(
         if ready == 0 {
             continue;
         }
-        if (pfds[1].revents & libc::POLLIN) == 0 {
-            // Either the child exited (pidfd readable; the next waitpid reaps
-            // it) or the socket hung up. Nothing to relay.
+        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
+            // Child exited (pidfd readable; the next waitpid reaps it).
             continue;
+        }
+        if (pfds[1].revents & libc::POLLIN) == 0 {
+            // Socket hung up or errored with no readable frame left.
+            return 127;
         }
 
         let mut fds = Vec::new();
@@ -1995,6 +2001,23 @@ impl WarmDaemon {
             })?;
         }
 
+        // Reconcile before binding: SessionStore::list() pings each session's
+        // socket, which would deadlock against our own bound-but-unaccepted listener.
+        let store = SessionStore::new();
+        if let Ok(sessions) = store.list() {
+            for s in sessions {
+                if s.socket == config.socket_path {
+                    let _ = SessionStore::delete_session(&s.name);
+                    // The session's layer is unreachable now: nothing can attach
+                    // to a session this daemon just dropped.
+                    crate::layer::remove(&crate::layer::session_layer_dir(
+                        &config.layers_path,
+                        &s.name,
+                    ));
+                }
+            }
+        }
+
         let listener = UnixListener::bind(&config.socket_path)
             .with_context(|| format!("Failed to bind to socket: {:?}", config.socket_path))?;
 
@@ -2062,22 +2085,6 @@ impl WarmDaemon {
             mother_cgroup,
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
         });
-
-        // Reconcile on daemon start: prune any stale sessions bound to this socket
-        let store = SessionStore::new();
-        if let Ok(sessions) = store.list() {
-            for s in sessions {
-                if s.socket == state.config.socket_path {
-                    let _ = SessionStore::delete_session(&s.name);
-                    // The session's layer is unreachable now: nothing can attach
-                    // to a session this daemon just dropped.
-                    crate::layer::remove(&crate::layer::session_layer_dir(
-                        &state.config.layers_path,
-                        &s.name,
-                    ));
-                }
-            }
-        }
 
         let mut daemon = Self {
             state,
@@ -2398,6 +2405,18 @@ impl WarmDaemon {
 
         if let Some(ref cgroup) = self.state.mother_cgroup {
             let _ = cgroup.destroy();
+        }
+
+        let sessions: Vec<ActiveSession> = {
+            let mut locked_sessions = self.state.active_sessions.lock().unwrap();
+            locked_sessions.drain().map(|(_, s)| s).collect()
+        };
+        for session in sessions {
+            let _ = kill(session.mother_pid, Signal::SIGKILL);
+            let _ = nix::sys::wait::waitpid(session.mother_pid, None);
+            if let Some(cgroup) = session.mother_cgroup {
+                let _ = cgroup.destroy();
+            }
         }
 
         if self.state.config.socket_path.exists() {
@@ -2808,7 +2827,7 @@ fn handle_session_exec(
     };
 
     let mother_cgroup = mother_guard.cgroup.take();
-    let active = ActiveSession {
+    let mut active = ActiveSession {
         name: session_name.to_string(),
         command_pid,
         command_pid_is_host,
@@ -2828,13 +2847,24 @@ fn handle_session_exec(
         profile: Some(state.config.security_profile.clone()),
         is_frozen: false,
         client_relay: client_relay_daemon,
+        exit_tx: None,
     };
 
-    state
-        .active_sessions
-        .lock()
-        .unwrap()
-        .insert(session_name.to_string(), active);
+    {
+        let mut sessions = state.active_sessions.lock().unwrap();
+        if sessions.len() >= state.config.max_sessions {
+            mother_guard.cgroup = active.mother_cgroup.take();
+            anyhow::bail!(
+                "Daemon active session capacity reached (max {})",
+                state.config.max_sessions
+            );
+        }
+        if sessions.contains_key(session_name) {
+            mother_guard.cgroup = active.mother_cgroup.take();
+            anyhow::bail!("Session '{}' already exists and is active", session_name);
+        }
+        sessions.insert(session_name.to_string(), active);
+    }
 
     // Ownership of mother_pid and mother_cgroup has moved into active_sessions.
     // pty_master is ref-counted via Arc<OwnedFd> and closes only after all
@@ -3109,6 +3139,9 @@ fn mother_waiter_loop(
         let mut session_guard = state.active_sessions.lock().unwrap();
         if let Some(session) = session_guard.get_mut(&session_name) {
             session.exit_code = Some(exit_code);
+            if let Some(tx) = session.exit_tx.take() {
+                let _ = tx.try_send(exit_code);
+            }
         }
         session_guard.remove(&session_name)
     };
@@ -3134,9 +3167,7 @@ fn mother_waiter_loop(
         &session_name,
     ));
 
-    let pool_path = crate::config::PhantomPaths::new()
-        .fragment_pools()
-        .join(&state.config.image);
+    let pool_path = crate::fragment_pool::pool_dir(&state.config.image);
     if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
         let _ = pool.release_session_pid(std::process::id(), &session_name);
     }
@@ -3148,21 +3179,80 @@ fn run_attached_client_relay(
     session_name: &str,
 ) -> Result<()> {
     let stream_fd = stream.as_raw_fd();
-    let (pty_master, command_pid) = {
-        let session_guard = state.active_sessions.lock().unwrap();
-        let s = session_guard.get(session_name).context("Session gone")?;
-        (Arc::clone(&s.pty_master), s.command_pid)
+    let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel::<i32>(1);
+    let (pty_master, command_pid, command_pid_is_host, already_exited) = {
+        let mut session_guard = state.active_sessions.lock().unwrap();
+        let Some(s) = session_guard.get_mut(session_name) else {
+            if let Ok(Some(meta)) = SessionStore::load_meta(session_name) {
+                if let Some(code) = meta.exit_code {
+                    send_response(
+                        stream,
+                        MessageType::ExecResponse,
+                        &ExecResponse {
+                            exit_code: code,
+                            pid: meta.command_pid,
+                            error: None,
+                        },
+                    )?;
+                    return Ok(());
+                }
+            }
+            anyhow::bail!("Session gone");
+        };
+        let exited = s.exit_code;
+        if exited.is_none() {
+            s.exit_tx = Some(exit_tx);
+        }
+        (
+            Arc::clone(&s.pty_master),
+            s.command_pid,
+            s.command_pid_is_host,
+            exited,
+        )
     };
+    if let Some(code) = already_exited {
+        send_response(
+            stream,
+            MessageType::ExecResponse,
+            &ExecResponse {
+                exit_code: code,
+                pid: command_pid,
+                error: None,
+            },
+        )?;
+        return Ok(());
+    }
     let master_fd = pty_master.as_raw_fd();
 
     loop {
         if !state.running.load(Ordering::SeqCst) {
             break;
         }
-        {
-            let session_guard = state.active_sessions.lock().unwrap();
-            if let Some(session) = session_guard.get(session_name) {
-                if let Some(code) = session.exit_code {
+        match exit_rx.try_recv() {
+            Ok(code) => {
+                send_response(
+                    stream,
+                    MessageType::ExecResponse,
+                    &ExecResponse {
+                        exit_code: code,
+                        pid: command_pid,
+                        error: None,
+                    },
+                )?;
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let maybe_code = {
+                    let session_guard = state.active_sessions.lock().unwrap();
+                    session_guard.get(session_name).and_then(|s| s.exit_code)
+                }
+                .or_else(|| {
+                    SessionStore::load_meta(session_name)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| m.exit_code)
+                });
+                if let Some(code) = maybe_code {
                     send_response(
                         stream,
                         MessageType::ExecResponse,
@@ -3172,11 +3262,10 @@ fn run_attached_client_relay(
                             error: None,
                         },
                     )?;
-                    break;
                 }
-            } else {
                 break;
             }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
 
         let mut pfds = [libc::pollfd {
@@ -3211,14 +3300,18 @@ fn run_attached_client_relay(
                             unsafe {
                                 libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
                             }
-                            let _ = kill(Pid::from_raw(command_pid as i32), Signal::SIGWINCH);
+                            if command_pid_is_host && command_pid > 0 {
+                                let _ = kill(Pid::from_raw(command_pid as i32), Signal::SIGWINCH);
+                            }
                         }
                     }
                     MessageType::Signal => {
                         close_fds(&fds);
                         if let Some(&signo) = msg.payload.first() {
-                            if let Ok(sig) = Signal::try_from(signo as i32) {
-                                let _ = kill(Pid::from_raw(command_pid as i32), sig);
+                            if command_pid_is_host && command_pid > 0 {
+                                if let Ok(sig) = Signal::try_from(signo as i32) {
+                                    let _ = kill(Pid::from_raw(command_pid as i32), sig);
+                                }
                             }
                         }
                     }
@@ -3265,6 +3358,7 @@ fn run_attached_client_relay(
         if let Some(session) = session_guard.get_mut(session_name) {
             session.is_attached = false;
             session.client_relay = None;
+            session.exit_tx = None;
             session.last_detached = Some(Instant::now());
             if session.exit_code.is_none() {
                 let _ = SessionStore::update_state(session_name, SessionState::Detached);
@@ -3658,6 +3752,7 @@ pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Resu
     let response = read_message_with_fds(&stream, &mut fds)?;
 
     if response.msg_type == MessageType::Error {
+        close_fds(&fds);
         let err_msg = parse_exec_response(&response.payload)
             .ok()
             .and_then(|r| r.error)
@@ -3666,6 +3761,7 @@ pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Resu
     }
 
     if request.detach {
+        close_fds(&fds);
         if response.msg_type == MessageType::ExecResponse {
             let resp = parse_exec_response(&response.payload)?;
             if let Some(err) = resp.error {
@@ -3680,6 +3776,9 @@ pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Resu
             anyhow::bail!("Invalid attach response from daemon");
         }
         let relay_fd = fds[0];
+        if fds.len() > 1 {
+            close_fds(&fds[1..]);
+        }
         let relay_stream = unsafe { UnixStream::from_raw_fd(relay_fd) };
         let _raw_guard = super::pty::RawTerminalGuard::enter();
         let (code, exited) = proxy_attached_session(&stream, &relay_stream)?;

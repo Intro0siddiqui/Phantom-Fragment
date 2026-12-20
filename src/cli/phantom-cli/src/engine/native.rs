@@ -209,6 +209,7 @@ impl RootSetup {
 /// The pointers are created before the fork so the children never allocate.
 struct Command {
     argv: Vec<CString>,
+    _envp: Vec<CString>,
     argv_ptrs: Vec<*const libc::c_char>,
     envp_ptrs: Vec<*const libc::c_char>,
 }
@@ -237,6 +238,7 @@ impl Command {
             argv_ptrs: null_terminated(&argv),
             envp_ptrs: null_terminated(&envp),
             argv,
+            _envp: envp,
         })
     }
 }
@@ -280,6 +282,11 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
         .map_err(|e| NativeFailure::Fatal(format!("pipe failed: {}", e)))?;
     let write_fd = write_pipe.as_raw_fd();
 
+    // Capture CLI PID before fork so the sandbox child can verify its parent
+    // after installing PR_SET_PDEATHSIG.
+    // SAFETY: getpid(2) is always safe.
+    let cli_pid = unsafe { libc::getpid() };
+
     let child = match unsafe { libc::fork() } {
         -1 => {
             return Err(NativeFailure::Fatal(format!(
@@ -288,6 +295,7 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
             )));
         }
         0 => run_sandbox(
+            cli_pid,
             write_fd,
             setup,
             child_layer,
@@ -428,6 +436,7 @@ struct SandboxCtx<'a> {
 /// This process stays in the host PID namespace; its child is PID 1 of the new
 /// one. It waits for that child and mirrors its status.
 fn run_sandbox(
+    cli_pid: libc::pid_t,
     report_fd: RawFd,
     setup: RootSetup,
     child_layer: Option<ChildLayer>,
@@ -435,6 +444,16 @@ fn run_sandbox(
     gid_map: CString,
     ctx: &SandboxCtx<'_>,
 ) -> ! {
+    // Die if the CLI exits unexpectedly. Checking getppid() immediately after
+    // prctl closes the race where the CLI exits before PR_SET_PDEATHSIG is set.
+    // SAFETY: prctl(2) and getppid(2) are async-signal-safe.
+    unsafe {
+        libc::prctl(PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+        if libc::getppid() != cli_pid {
+            libc::_exit(SETUP_FAILED);
+        }
+    }
+
     let mut flags = libc::CLONE_NEWUSER
         | libc::CLONE_NEWNS
         | libc::CLONE_NEWPID
@@ -505,6 +524,14 @@ fn run_reaper(
     child_layer: Option<ChildLayer>,
     ctx: &SandboxCtx<'_>,
 ) -> ! {
+    // Die with the sandbox child (which itself dies with the CLI). When PID 1
+    // of a PID namespace exits, the kernel kills every other process in that
+    // namespace. Note: inside a new PID namespace `getppid()` always returns 0
+    // for PID 1 because the parent lives in an outer PID namespace, so we do
+    // NOT compare `getppid()` against the sandbox child's host PID here.
+    // SAFETY: prctl with PR_SET_PDEATHSIG takes a signal number as arg2.
+    unsafe { libc::prctl(PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
+
     // The layer comes first: everything below writes into the fragment's own
     // upper, not into the shared image. A failure is fatal on purpose; falling
     // back would run the command against the image itself.
@@ -702,12 +729,6 @@ fn run_reaper(
         }
     }
 
-    // Die with the CLI. When the init process of a PID namespace exits, the
-    // kernel kills every other process in that namespace, so this is also what
-    // guarantees the command cannot outlive a crashed `phantom`.
-    // SAFETY: prctl with PR_SET_PDEATHSIG takes a signal number as arg2.
-    unsafe { libc::prctl(PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
-
     let child = match unsafe { libc::fork() } {
         -1 => report(report_fd, b'F', "fork command"),
         0 => run_command(report_fd, ctx.command, ctx.spec.policy, ctx.last_cap),
@@ -733,6 +754,32 @@ fn run_reaper(
     unsafe { libc::_exit(exit_code(status)) }
 }
 
+/// Write a decimal errno value into a stack buffer without heap allocation.
+fn write_errno(fd: RawFd, errno: i32) {
+    let mut buf = [0u8; 16];
+    let mut n = if errno < 0 {
+        errno.unsigned_abs()
+    } else {
+        errno as u32
+    };
+    let mut i = buf.len();
+    if n == 0 {
+        i -= 1;
+        buf[i] = b'0';
+    } else {
+        while n > 0 && i > 0 {
+            i -= 1;
+            buf[i] = b'0' + (n % 10) as u8;
+            n /= 10;
+        }
+    }
+    if errno < 0 && i > 0 {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    write_raw(fd, &buf[i..]);
+}
+
 /// Body of the command child: the security stack, then `execve`.
 fn run_command(
     report_fd: RawFd,
@@ -740,15 +787,21 @@ fn run_command(
     policy: ChildPolicy,
     last_cap: libc::c_int,
 ) -> ! {
-    if let Err(e) = apply_child_landlock(policy.file_write) {
-        fatal(report_fd, &format!("landlock: {}", e));
+    if let Err(step) = apply_child_landlock(policy.file_write) {
+        write_raw(report_fd, b"Flandlock: ");
+        write_raw(report_fd, step.as_bytes());
+        // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
+        unsafe { libc::_exit(SETUP_FAILED) };
     }
     if let Err(step) = drop_child_capabilities(last_cap) {
         fatal(report_fd, step);
     }
 
-    if let Err(e) = seccomp_rs::apply_profile(policy.seccomp) {
-        fatal(report_fd, &format!("seccomp '{}': {}", policy.seccomp, e));
+    if seccomp_rs::apply_profile(policy.seccomp).is_err() {
+        write_raw(report_fd, b"Fseccomp failed for profile: ");
+        write_raw(report_fd, policy.seccomp.as_bytes());
+        // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
+        unsafe { libc::_exit(SETUP_FAILED) };
     }
 
     // SAFETY: execve(2) with argv/envp built before the fork; it only returns on
@@ -759,11 +812,13 @@ fn run_command(
             command.argv_ptrs.as_ptr(),
             command.envp_ptrs.as_ptr(),
         );
-        let err = std::io::Error::last_os_error();
-        fatal(
-            report_fd,
-            &format!("exec {}: {}", command.argv[0].to_string_lossy(), err),
-        );
+        let errno = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        write_raw(report_fd, b"Fexec failed: ");
+        write_raw(report_fd, command.argv[0].as_bytes());
+        write_raw(report_fd, b" (errno ");
+        write_errno(report_fd, errno);
+        write_raw(report_fd, b")");
+        libc::_exit(SETUP_FAILED);
     }
 }
 

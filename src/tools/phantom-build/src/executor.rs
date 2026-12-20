@@ -674,12 +674,17 @@ impl BuildExecutor {
             log::info!("    ADD {} {}", source, destination);
             log::info!("      Downloading from URL...");
 
-            let client = reqwest::Client::new();
+            let client = reqwest::Client::builder()
+                .timeout(std::time::Duration::from_secs(60))
+                .build()
+                .context("Failed to create HTTP client")?;
             let response = client
                 .get(&source)
                 .send()
                 .await
-                .context(format!("Failed to download {}", source))?;
+                .context(format!("Failed to download {}", source))?
+                .error_for_status()
+                .context(format!("HTTP error downloading {}", source))?;
             let data = response
                 .bytes()
                 .await

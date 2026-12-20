@@ -33,7 +33,10 @@ pub async fn exec(_ctx: CommandContext<'_>, args: SearchArgs) -> Result<()> {
         "https://hub.docker.com/v2/search/repositories/?query={}",
         args.term
     );
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .context("Failed to create HTTP client")?;
 
     let resp = client
         .get(&url)
@@ -63,8 +66,9 @@ pub async fn exec(_ctx: CommandContext<'_>, args: SearchArgs) -> Result<()> {
 
     for result in search_resp.results.iter().take(10) {
         let official = if result.is_official { "[OK]" } else { "" };
-        let desc = if result.short_description.len() > 40 {
-            format!("{}...", &result.short_description[..37])
+        let desc = if result.short_description.chars().count() > 40 {
+            let truncated: String = result.short_description.chars().take(37).collect();
+            format!("{}...", truncated)
         } else {
             result.short_description.clone()
         };

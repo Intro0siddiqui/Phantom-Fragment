@@ -268,10 +268,25 @@ pub fn exec(ctx: CommandContext, args: DeleteArgs) -> anyhow::Result<()> {
         }
     }
 
-    // Show PID info if running
+    // Show PID info and terminate if running
     if let Some(pid) = fragment.pid {
         if fragment.status == FragmentStatus::Running {
-            println!("  {} Terminating PID {}", "→".yellow(), pid);
+            if pid > 0 && pid <= i32::MAX as u32 {
+                println!("  {} Terminating PID {}", "→".yellow(), pid);
+                match nix::sys::signal::kill(
+                    nix::unistd::Pid::from_raw(pid as i32),
+                    nix::sys::signal::Signal::SIGKILL,
+                ) {
+                    Ok(_) => {}
+                    Err(nix::errno::Errno::ESRCH) => {}
+                    Err(e) => warn(&format!("Failed to kill PID {}: {}", pid, e)),
+                }
+            } else {
+                warn(&format!(
+                    "Invalid PID {} for fragment '{}', skipping kill",
+                    pid, name
+                ));
+            }
         }
     }
 

@@ -190,6 +190,20 @@ impl ChildLayer {
         let cstr = |p: &Path| {
             CString::new(p.to_string_lossy().as_bytes()).context("layer path contains a NUL byte")
         };
+        let check_overlay_path = |p: &Path, label: &str| -> Result<()> {
+            let s = p.to_string_lossy();
+            if s.contains(',') || s.contains(':') {
+                anyhow::bail!(
+                    "layer {} path '{}' contains ',' or ':' which is invalid in overlayfs options",
+                    label,
+                    s
+                );
+            }
+            Ok(())
+        };
+        check_overlay_path(&paths.lower, "lower")?;
+        check_overlay_path(&paths.upper, "upper")?;
+        check_overlay_path(&paths.work, "work")?;
         let (tmpfs_root, tmpfs_opts) = match kind {
             LayerKind::Tmpfs { size_mb: 0 } => {
                 anyhow::bail!(

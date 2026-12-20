@@ -354,6 +354,10 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             };
 
             // Create supervisor config
+            let profile = pool_meta
+                .profile
+                .clone()
+                .unwrap_or_else(|| "sandbox".to_string());
             let daemon_config = DaemonConfig {
                 socket_path: socket_path.clone(),
                 rootfs_path: PathBuf::from(&pool_meta.rootfs_path),
@@ -364,10 +368,10 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                     memory_mb: 512,
                 }),
                 metrics_port: 9090,
-                security_profile: "sandbox".to_string(),
-                mother_name: "sandbox".to_string(),
+                security_profile: profile.clone(),
+                mother_name: profile,
                 image: image.clone(),
-                max_sessions: 16,
+                max_sessions: pool_meta.max_sessions,
                 layers_path: crate::config::PhantomPaths::new().layers(),
             };
 
@@ -509,6 +513,9 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
 
 /// Run warm vs cold start benchmark
 async fn run_benchmark(iterations: usize, size: usize) -> Result<()> {
+    if iterations == 0 {
+        anyhow::bail!("--iterations must be at least 1");
+    }
     use zygote_rs::ZygotePool;
 
     print_header("Zygote Pool Warm Up");
@@ -549,11 +556,18 @@ async fn run_benchmark(iterations: usize, size: usize) -> Result<()> {
             println!("\n{}", "═".repeat(40).dimmed());
             println!("{} Cold: {:.2}ms", "Cold:".red(), cold_avg);
             println!("{} Warm: {:.2}ms", "Warm:".green(), warm_avg);
-            println!(
-                "{} Speedup: {:.1}x",
-                "Speedup:".yellow(),
-                cold_avg / warm_avg
-            );
+            if warm_avg > 0.0 {
+                println!(
+                    "{} Speedup: {:.1}x",
+                    "Speedup:".yellow(),
+                    cold_avg / warm_avg
+                );
+            } else {
+                println!(
+                    "{} Speedup: N/A (warm average was 0.00ms)",
+                    "Speedup:".yellow()
+                );
+            }
             println!(
                 "{} Pool init overhead: {:.2}ms",
                 "Init:".dimmed(),

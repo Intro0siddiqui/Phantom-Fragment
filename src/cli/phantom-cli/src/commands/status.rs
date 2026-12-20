@@ -37,9 +37,16 @@ fn format_uptime(secs: u64) -> String {
 
 /// Check if PID is alive
 fn pid_exists(pid: u32) -> bool {
-    use nix::sys::signal::{self, Signal};
+    use nix::errno::Errno;
+    use nix::sys::signal;
     use nix::unistd::Pid;
-    signal::kill(Pid::from_raw(pid as i32), Signal::SIGCONT).is_ok()
+    if pid == 0 || pid > i32::MAX as u32 {
+        return false;
+    }
+    matches!(
+        signal::kill(Pid::from_raw(pid as i32), None),
+        Ok(()) | Err(Errno::EPERM)
+    )
 }
 
 /// Get process memory from /proc/<pid>/status

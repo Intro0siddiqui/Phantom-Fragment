@@ -23,6 +23,9 @@ pub struct BenchmarkArgs {
 use crate::commands::CommandContext;
 
 pub fn exec(_ctx: CommandContext, args: BenchmarkArgs) -> Result<()> {
+    if args.iterations == 0 {
+        anyhow::bail!("--iterations must be at least 1");
+    }
     print_header("Phantom Benchmark Suite");
 
     if args.comprehensive || (!args.io && !args.memory) {

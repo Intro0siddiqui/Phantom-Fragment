@@ -140,12 +140,12 @@ impl AdaptiveEngine {
     }
 
     pub fn select_mode(&self, risk: &RiskProfile, _perf: &PerformanceProfile) -> ExecutionMode {
-        if risk.untrusted_source || (risk.privileged_ops && risk.network_access) {
-            return ExecutionMode::Hardened;
-        }
-
         if risk.untrusted_source && !risk.privileged_ops {
             return ExecutionMode::Wasm;
+        }
+
+        if risk.untrusted_source || (risk.privileged_ops && risk.network_access) {
+            return ExecutionMode::Hardened;
         }
 
         self.default_mode
@@ -242,7 +242,7 @@ impl AdaptiveEngine {
         // installed there. Those calls must never run in the parent either:
         // doing so would restrict the CLI itself. Only take the fast path when
         // no per-container security policy was requested.
-        if security_policy.is_none() {
+        if mode == ExecutionMode::Sandbox && security_policy.is_none() && hardware.is_none() {
             if let Ok(mut guard) = self.zygote_pool.lock() {
                 if let Some(ref mut pool) = *guard {
                     if pool.available() > 0 {
@@ -367,10 +367,11 @@ impl AdaptiveEngine {
                         libc::_exit(127);
                     }
 
-                    if let Err(e) = self.apply_security_policies(mode) {
-                        // eprintln is NOT async-signal-safe, use write syscall
-                        let msg = format!("Failed to apply security policies: {:?}\n", e);
-                        let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
+                    if self.apply_security_policies(mode).is_err() {
+                        let _ = nix::unistd::write(
+                            std::io::stderr(),
+                            b"Failed to apply security policies\n",
+                        );
                         libc::_exit(1);
                     }
 
@@ -378,17 +379,24 @@ impl AdaptiveEngine {
                         let mut manager = SecurityManager::new();
                         // In the child process after fork, use graceful mode since
                         // privilege checks were already done at CLI layer
-                        if let Err(e) = manager.apply_container_security("fragment", policy, true) {
-                            let msg = format!("Failed to apply security policy: {:?}\n", e);
-                            let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
+                        if manager
+                            .apply_container_security("fragment", policy, true)
+                            .is_err()
+                        {
+                            let _ = nix::unistd::write(
+                                std::io::stderr(),
+                                b"Failed to apply security policy\n",
+                            );
                             libc::_exit(1);
                         }
                     }
 
                     if let Some(hw) = hardware {
-                        if let Err(e) = self.apply_hardware_isolation(hw) {
-                            let msg = format!("Failed to apply hardware isolation: {:?}\n", e);
-                            let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
+                        if self.apply_hardware_isolation(hw).is_err() {
+                            let _ = nix::unistd::write(
+                                std::io::stderr(),
+                                b"Failed to apply hardware isolation\n",
+                            );
                             libc::_exit(1);
                         }
                     }
@@ -459,33 +467,40 @@ impl AdaptiveEngine {
         let mut parts = command.split_whitespace();
         let program = match parts.next() {
             Some(p) => CString::new(p).unwrap_or_else(|_| {
-                log::error!("Invalid command: contains null byte");
-                std::process::exit(1);
+                let _ = nix::unistd::write(
+                    std::io::stderr(),
+                    b"Invalid command: contains null byte\n",
+                );
+                unsafe { libc::_exit(1) };
             }),
             None => {
-                log::error!("Empty command provided to exec_command");
-                std::process::exit(1);
+                let _ = nix::unistd::write(
+                    std::io::stderr(),
+                    b"Empty command provided to exec_command\n",
+                );
+                unsafe { libc::_exit(1) };
             }
         };
 
         let args: Vec<CString> = std::iter::once(program.clone())
             .chain(parts.map(|s| {
                 CString::new(s).unwrap_or_else(|_| {
-                    log::error!("Invalid argument: contains null byte");
-                    std::process::exit(1);
+                    let _ = nix::unistd::write(
+                        std::io::stderr(),
+                        b"Invalid argument: contains null byte\n",
+                    );
+                    unsafe { libc::_exit(1) };
                 })
             }))
             .collect();
 
-        log::info!("Executing: {:?}", command);
-
         match execvp(&program, &args) {
-            Err(e) => {
-                log::error!(
-                    "execvp failed for '{}': {} (hint: use 'phantom run <image> <command>' to execute commands)",
-                    program.to_string_lossy(), e
+            Err(_) => {
+                let _ = nix::unistd::write(
+                    std::io::stderr(),
+                    b"execvp failed (hint: use 'phantom run <image> <command>' to execute commands)\n",
                 );
-                std::process::exit(127);
+                unsafe { libc::_exit(127) };
             }
             Ok(_) => unreachable!("execvp should never return on success"),
         }
@@ -525,10 +540,12 @@ impl AdaptiveEngine {
         };
 
         if let Err(e) = drop_capabilities(&caps_to_drop) {
-            log::warn!("Failed to drop capabilities: {:?}", e);
-        } else {
-            log::info!("✅ Capabilities dropped for {:?} mode", mode);
+            return Err(PhantomError::Internal(format!(
+                "Failed to drop capabilities for {:?} mode: {:?}",
+                mode, e
+            )));
         }
+        log::info!("✅ Capabilities dropped for {:?} mode", mode);
         Ok(())
     }
 
@@ -536,8 +553,9 @@ impl AdaptiveEngine {
         let ctx = match landlock_rs::LandlockContext::new() {
             Some(c) => c,
             None => {
-                log::warn!("Landlock not available (requires kernel 5.13+)");
-                return Ok(());
+                return Err(PhantomError::Internal(
+                    "Landlock not available (requires kernel 5.13+)".to_string(),
+                ));
             }
         };
 
@@ -560,8 +578,9 @@ impl AdaptiveEngine {
         }
 
         if ctx.apply().is_err() {
-            log::warn!("Failed to apply Landlock ruleset");
-            return Ok(());
+            return Err(PhantomError::Internal(
+                "Failed to apply Landlock ruleset".to_string(),
+            ));
         }
 
         log::info!("✅ Landlock policy applied for {:?} mode", mode);
@@ -668,9 +687,11 @@ impl AdaptiveEngine {
             ExecutionMode::Wasm => "strict",
         };
 
-        if seccomp_rs::apply_profile(profile_name).is_err() {
-            log::warn!("Failed to apply seccomp profile (may not be supported)");
-            return Ok(());
+        if let Err(e) = seccomp_rs::apply_profile(profile_name) {
+            return Err(PhantomError::Internal(format!(
+                "Failed to apply seccomp profile '{}': {:?}",
+                profile_name, e
+            )));
         }
         log::info!("✅ Seccomp profile applied for {:?} mode", mode);
 
@@ -684,8 +705,10 @@ impl AdaptiveEngine {
                     log::info!("✅ Network namespace created for {:?} mode", mode);
                 }
                 None => {
-                    log::warn!("Failed to create network namespace (requires CAP_SYS_ADMIN)");
-                    return Ok(());
+                    return Err(PhantomError::Internal(format!(
+                        "Failed to create network namespace for {:?} mode (requires CAP_SYS_ADMIN)",
+                        mode
+                    )));
                 }
             }
         }
@@ -785,7 +808,7 @@ mod tests {
         };
         let perf = PerformanceProfile::default();
 
-        assert_eq!(engine.select_mode(&risk, &perf), ExecutionMode::Hardened);
+        assert_eq!(engine.select_mode(&risk, &perf), ExecutionMode::Wasm);
     }
 
     #[test]

@@ -70,10 +70,9 @@ pub(crate) fn seccomp_profile_for(profile: &crate::config::Profile) -> &'static 
 /// `/tmp` / `/dev/shm` are the tmpfs mounts created just before this call. A
 /// rule on `/` does not cover a separate mount, so the tmpfs roots get their own
 /// rule.
-pub(crate) fn apply_child_landlock(file_write: bool) -> std::result::Result<(), String> {
-    let ctx = landlock_rs::LandlockContext::new().ok_or_else(|| {
-        "Landlock unavailable or failed to initialize ruleset".to_string()
-    })?;
+pub(crate) fn apply_child_landlock(file_write: bool) -> std::result::Result<(), &'static str> {
+    let ctx = landlock_rs::LandlockContext::new()
+        .ok_or("Landlock unavailable or failed to initialize ruleset")?;
 
     let access = if file_write {
         LL_ACCESS_READ | LL_ACCESS_WRITE | LL_ACCESS_EXECUTE
@@ -86,7 +85,7 @@ pub(crate) fn apply_child_landlock(file_write: bool) -> std::result::Result<(), 
             continue;
         }
         ctx.add_rule(path, access)
-            .map_err(|e| format!("Landlock rule for {} failed: {}", path, e))?;
+            .map_err(|_| "Landlock rule failed")?;
     }
 
     // The standard device nodes live on their own mount, so the `/` rule does
@@ -106,14 +105,11 @@ pub(crate) fn apply_child_landlock(file_write: bool) -> std::result::Result<(), 
         }
         // A device that cannot be opened (e.g. `/dev/tty` without a controlling
         // terminal) is simply left out: no rule means access stays denied, which
-        // is the safe direction.
-        if let Err(e) = ctx.add_rule(path, LL_ACCESS_READ | LL_ACCESS_WRITE) {
-            log::debug!("Landlock rule for {} skipped: {}", path, e);
-        }
+        // is the safe direction. No logging here because this runs post-fork.
+        let _ = ctx.add_rule(path, LL_ACCESS_READ | LL_ACCESS_WRITE);
     }
 
-    ctx.apply()
-        .map_err(|e| format!("Landlock restrict_self failed: {}", e))
+    ctx.apply().map_err(|_| "Landlock restrict_self failed")
 }
 
 /// Drop the capability bounding set and clear the capability sets, then set

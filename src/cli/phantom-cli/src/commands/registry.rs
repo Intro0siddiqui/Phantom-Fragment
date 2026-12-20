@@ -238,7 +238,7 @@ pub async fn exec(_ctx: CommandContext<'_>, command: RegistryCommands) -> Result
             };
 
             // Save credentials
-            save_registry_credentials(&name, &username, &password)?;
+            save_registry_credentials(&name, &username, &password).await?;
 
             // Securely clear password from memory
             password.zeroize();
@@ -247,7 +247,7 @@ pub async fn exec(_ctx: CommandContext<'_>, command: RegistryCommands) -> Result
             println!("  {} Logged in to '{}' successfully", "✓".green(), name);
             println!();
             println!(
-                "  {} Credentials stored securely using Argon2 hashing",
+                "  {} Credentials stored securely using AES-256-GCM encryption",
                 "Info:".yellow()
             );
         }
@@ -574,15 +574,11 @@ fn save_registry_config(
     Ok(())
 }
 
-/// Save registry credentials securely using Argon2 hashing and AES-GCM encryption
-fn save_registry_credentials(name: &str, username: &str, password: &str) -> Result<()> {
+/// Save registry credentials securely using AES-256-GCM encryption
+async fn save_registry_credentials(name: &str, username: &str, password: &str) -> Result<()> {
     use aes_gcm::{
         aead::{Aead, KeyInit, OsRng as AeadOsRng},
         Aes256Gcm, Nonce,
-    };
-    use argon2::{
-        password_hash::{rand_core::OsRng, PasswordHasher, SaltString},
-        Argon2,
     };
     use rand::RngCore;
 
@@ -600,43 +596,37 @@ fn save_registry_credentials(name: &str, username: &str, password: &str) -> Resu
         std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700))?;
     }
 
-    // Generate a salt for Argon2 hashing
-    let salt = SaltString::generate(&mut OsRng);
-
-    // Hash the password with Argon2
-    let argon2 = Argon2::default();
-    let password_hash = argon2
-        .hash_password(password.as_bytes(), &salt)
-        .map_err(|e| anyhow::anyhow!("Failed to hash password with Argon2: {}", e))?
-        .to_string();
-
-    // Generate encryption key from a master key stored in system keyring
+    // Generate/retrieve master key from system keyring on a blocking thread
+    // to avoid keyring 3 async-secret-service + tokio current_thread deadlock
     let keyring_entry = format!("phantom-fragment-{}", name);
-    let master_key = match keyring::Entry::new("phantom-fragment", &keyring_entry) {
-        Ok(entry) => {
-            // Try to get existing key
-            match entry.get_password() {
-                Ok(key) => key,
-                Err(_) => {
-                    // Generate new key
-                    let mut key_bytes = [0u8; 32];
-                    AeadOsRng.fill_bytes(&mut key_bytes);
-                    use base64::{engine::general_purpose::STANDARD, Engine as _};
-                    let new_key = STANDARD.encode(key_bytes);
-                    // Store in keyring (best effort)
-                    let _ = entry.set_password(&new_key);
-                    new_key
-                }
-            }
-        }
-        Err(e) => {
-            // Return error if keyring is unavailable to avoid insecure circular encryption
-            return Err(anyhow::anyhow!(
+    let master_key = tokio::task::spawn_blocking(move || -> Result<String> {
+        let entry = keyring::Entry::new("phantom-fragment", &keyring_entry).map_err(|e| {
+            anyhow::anyhow!(
                 "System keyring unavailable and no secure fallback: {}",
                 e
-            ));
+            )
+        })?;
+        match entry.get_password() {
+            Ok(key) => Ok(key),
+            Err(keyring::Error::NoEntry) => {
+                // Generate new key
+                let mut key_bytes = [0u8; 32];
+                AeadOsRng.fill_bytes(&mut key_bytes);
+                use base64::{engine::general_purpose::STANDARD, Engine as _};
+                let new_key = STANDARD.encode(key_bytes);
+                entry
+                    .set_password(&new_key)
+                    .map_err(|e| anyhow::anyhow!("Failed to store master key in keyring: {}", e))?;
+                Ok(new_key)
+            }
+            Err(e) => Err(anyhow::anyhow!(
+                "Failed to read master key from keyring: {}",
+                e
+            )),
         }
-    };
+    })
+    .await
+    .map_err(|e| anyhow::anyhow!("Keyring task failed: {}", e))??;
 
     // Derive AES key from master key using SHA-256
     use sha2::{Digest, Sha256};
@@ -649,12 +639,12 @@ fn save_registry_credentials(name: &str, username: &str, password: &str) -> Resu
     AeadOsRng.fill_bytes(&mut nonce_bytes);
     let nonce = Nonce::from_slice(&nonce_bytes);
 
-    // Encrypt the password hash with AES-GCM
+    // Encrypt the actual password secret with AES-GCM
     let cipher = Aes256Gcm::new_from_slice(&aes_key)
         .map_err(|e| anyhow::anyhow!("Failed to initialize AES-GCM cipher: {}", e))?;
 
     let encrypted_data = cipher
-        .encrypt(nonce, password_hash.as_bytes())
+        .encrypt(nonce, password.as_bytes())
         .map_err(|e| anyhow::anyhow!("Failed to encrypt credentials: {}", e))?;
 
     // Encode encrypted data and nonce as base64
@@ -680,7 +670,7 @@ fn save_registry_credentials(name: &str, username: &str, password: &str) -> Resu
     config["credentials"][name] = serde_json::json!({
         "username": username,
         "encrypted_password": encrypted_b64,
-        "algorithm": "argon2-aes-gcm",
+        "algorithm": "aes-256-gcm",
         "version": 1,
     });
 
@@ -764,7 +754,10 @@ struct SearchResult {
 
 /// Search registry
 async fn search_registry(registry: &str, query: &str, limit: usize) -> Result<Vec<SearchResult>> {
-    let client = reqwest::Client::new();
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()
+        .context("Failed to create HTTP client")?;
 
     let url = match registry {
         "docker.io" => format!(

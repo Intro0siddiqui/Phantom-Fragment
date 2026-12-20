@@ -2,7 +2,7 @@ use crate::commands::CommandContext;
 use crate::fragment_registry::FragmentStatus;
 use crate::ui::print_header;
 use colored::*;
-use execution_rs::{AdaptiveEngine, ExecutionMode, PerformanceProfile, RiskProfile};
+use execution_rs::{AdaptiveEngine, ExecutionMode};
 use nix::sys::signal::{self, Signal};
 use nix::unistd::Pid;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -50,7 +50,7 @@ pub fn exec(ctx: CommandContext<'_>, args: RestartArgs) -> anyhow::Result<()> {
         println!("  {} Fragment is not running, starting...", "→".yellow());
     }
 
-    let _mode = parse_execution_mode(&fragment.mode);
+    let mode = parse_execution_mode(&fragment.mode);
     let profile = &fragment.profile;
 
     let (exec_mode, hardware) = if let Some(custom_profile) = config.get_profile(profile) {
@@ -59,10 +59,7 @@ pub fn exec(ctx: CommandContext<'_>, args: RestartArgs) -> anyhow::Result<()> {
             custom_profile.to_hardware_profile(),
         )
     } else {
-        let risk = RiskProfile::default();
-        let perf = PerformanceProfile::default();
-        let engine = AdaptiveEngine::new()?;
-        (engine.select_mode(&risk, &perf), None)
+        (mode, None)
     };
 
     let init_command = "sleep 999999999";
@@ -84,6 +81,11 @@ pub fn exec(ctx: CommandContext<'_>, args: RestartArgs) -> anyhow::Result<()> {
         Err(e) => {
             println!("{} Failed to spawn: {:?}", "✗".red().bold(), e);
             registry.update_status(&args.name, FragmentStatus::Failed)?;
+            return Err(anyhow::anyhow!(
+                "Failed to spawn fragment '{}': {:?}",
+                args.name,
+                e
+            ));
         }
     }
 
