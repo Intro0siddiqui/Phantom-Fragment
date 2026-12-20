@@ -274,7 +274,7 @@ impl ChildLayer {
             {
                 return Err("bind layer lower");
             }
-            return Ok(());
+            return self.seal_read_only();
         }
 
         let mounted = libc::mount(

@@ -457,90 +457,6 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
 
         ui::info("Rootfs:", &rootfs_path.display().to_string());
 
-        // Use zygote pool for ultra-fast execution if --zygote flag is passed
-        if zygote {
-            use zygote_rs::{ZygoteCommand, ZygotePool};
-
-            ui::info("Using zygote pool:", "for ultra-fast execution");
-
-            // The zygote child cannot apply seccomp/landlock/capabilities, and
-            // applying them here would restrict the CLI itself. Skip the pool
-            // and use the normal fork-exec path when a policy is requested.
-            if security_policy.is_some() {
-                ui::warn(
-                    "Security policy requested: zygote cannot apply seccomp/landlock, using normal execution",
-                );
-            } else {
-                // The zygote child uses execve, not execvp: a bare command
-                // name would fail with 126 instead of being looked up in PATH.
-                let program = final_command
-                    .first()
-                    .cloned()
-                    .unwrap_or_else(|| "/bin/sh".to_string());
-                match resolve_in_rootfs(&rootfs_path, &program) {
-                    Some(exec_path) => {
-                        // Try zygote pool execution
-                        match ZygotePool::new(4) {
-                            Ok(mut pool) => {
-                                // Build zygote command with rootfs
-                                let mut zygote_cmd = ZygoteCommand::new(exec_path)
-                                    .args(final_command.iter().skip(1).cloned().collect())
-                                    .cwd(
-                                        std::env::current_dir()
-                                            .map(|p| p.to_string_lossy().to_string())
-                                            .unwrap_or_else(|_| "/".to_string()),
-                                    )
-                                    .rootfs(rootfs_path.display().to_string())
-                                    .flags(0);
-
-                                // Inherit environment from parent
-                                for (key, value) in std::env::vars() {
-                                    zygote_cmd = zygote_cmd.env(&key, &value);
-                                }
-
-                                match pool.execute(zygote_cmd) {
-                                    Ok(status) => {
-                                        // `execute` returns a raw wait status; decode it
-                                        // or exit(42) would surface as 10752.
-                                        let exit_code = zygote_rs::decode_exit_status(status);
-                                        if exit_code != 0 {
-                                            ui::error_with_prefix(
-                                                "✗",
-                                                &format!("Command exited with code: {}", exit_code),
-                                            );
-                                            std::process::exit(exit_code);
-                                        }
-                                        return Ok(());
-                                    }
-                                    Err(e) => {
-                                        ui::warn(&format!(
-                                            "Zygote execution failed: {:?}, falling back to normal execution",
-                                            e
-                                        ));
-                                        // Fall through to normal execution below
-                                    }
-                                }
-                            }
-                            Err(e) => {
-                                ui::warn(&format!(
-                                    "Zygote pool unavailable: {:?}, falling back to normal execution",
-                                    e
-                                ));
-                                // Fall through to normal execution below
-                            }
-                        }
-                    }
-                    None => {
-                        ui::warn(&format!(
-                            "Command '{}' not found in fragment PATH, falling back to normal execution",
-                            program
-                        ));
-                        // Fall through to normal execution below
-                    }
-                }
-            }
-        }
-
         let effective_network = if let Some(p) = app_config.get_profile(&profile_name) {
             if !p.network {
                 ui::error_with_prefix(
@@ -555,6 +471,117 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         } else {
             network
         };
+
+        // Use zygote pool for ultra-fast execution if --zygote flag is passed
+        if zygote {
+            use zygote_rs::{ZygoteCommand, ZygotePool};
+
+            ui::info("Using zygote pool:", "for ultra-fast execution");
+
+            // The zygote protocol only carries exec_path, args, env, cwd, rootfs,
+            // and raw unshare flags. It cannot apply seccomp/landlock/capabilities,
+            // cgroup limits, uid/gid switches, writable upper-layer caps, or full
+            // network namespace setup. Fail closed instead of silently dropping
+            // requested isolation.
+            let mut unsupported = Vec::new();
+            if security_policy.is_some() {
+                unsupported.push(format!(
+                    "security policy for profile '{}' (seccomp/landlock/cgroups)",
+                    profile_name
+                ));
+            }
+            if !effective_network {
+                unsupported.push(
+                    "network isolation (pass --network to opt out, or omit --zygote)".to_string(),
+                );
+            }
+            if let Some(ref user) = effective_user {
+                unsupported.push(format!(
+                    "user '{}' (pass --root to opt out, or omit --zygote)",
+                    user
+                ));
+            }
+            if upper_size != crate::layer::DEFAULT_UPPER_SIZE_MB {
+                unsupported.push(format!(
+                    "--upper-size {} (only supported without --zygote)",
+                    upper_size
+                ));
+            }
+            if !unsupported.is_empty() {
+                anyhow::bail!(
+                    "--zygote cannot enforce requested isolation: {}; re-run without --zygote",
+                    unsupported.join("; ")
+                );
+            }
+
+            // The zygote child uses execve, not execvp: a bare command
+            // name would fail with 126 instead of being looked up in PATH.
+            let program = final_command
+                .first()
+                .cloned()
+                .unwrap_or_else(|| "/bin/sh".to_string());
+            match resolve_in_rootfs(&rootfs_path, &program) {
+                Some(exec_path) => {
+                    // Try zygote pool execution
+                    match ZygotePool::new(4) {
+                        Ok(mut pool) => {
+                            // Build zygote command with rootfs
+                            let mut zygote_cmd = ZygoteCommand::new(exec_path)
+                                .args(final_command.iter().skip(1).cloned().collect())
+                                .cwd(
+                                    std::env::current_dir()
+                                        .map(|p| p.to_string_lossy().to_string())
+                                        .unwrap_or_else(|_| "/".to_string()),
+                                )
+                                .rootfs(rootfs_path.display().to_string())
+                                .flags(0);
+
+                            // Inherit environment from parent
+                            for (key, value) in std::env::vars() {
+                                zygote_cmd = zygote_cmd.env(&key, &value);
+                            }
+
+                            match pool.execute(zygote_cmd) {
+                                Ok(status) => {
+                                    // `execute` returns a raw wait status; decode it
+                                    // or exit(42) would surface as 10752.
+                                    let exit_code = zygote_rs::decode_exit_status(status);
+                                    if exit_code != 0 {
+                                        ui::error_with_prefix(
+                                            "✗",
+                                            &format!("Command exited with code: {}", exit_code),
+                                        );
+                                        std::process::exit(exit_code);
+                                    }
+                                    return Ok(());
+                                }
+                                Err(e) => {
+                                    ui::warn(&format!(
+                                        "Zygote execution failed: {:?}, falling back to normal execution",
+                                        e
+                                    ));
+                                    // Fall through to normal execution below
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            ui::warn(&format!(
+                                "Zygote pool unavailable: {:?}, falling back to normal execution",
+                                e
+                            ));
+                            // Fall through to normal execution below
+                        }
+                    }
+                }
+                None => {
+                    ui::warn(&format!(
+                        "Command '{}' not found in fragment PATH, falling back to normal execution",
+                        program
+                    ));
+                    // Fall through to normal execution below
+                }
+            }
+        }
 
         // BPF-LSM is not attached to image fragments yet. Creating the handle
         // here only proves the kernel supports it; nothing would be enforced,
@@ -752,6 +779,16 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             use zygote_rs::{ZygoteCommand, ZygotePool};
 
             ui::info("Using zygote pool:", "for ultra-fast execution");
+
+            // The zygote child cannot apply seccomp/landlock/capabilities or
+            // cgroup limits, and applying them in the CLI would restrict the
+            // host process instead. Fail closed rather than bypassing the policy.
+            if security_policy.is_some() {
+                anyhow::bail!(
+                    "--zygote cannot enforce security policy for profile '{}' (seccomp/landlock/cgroups); re-run without --zygote",
+                    profile_name
+                );
+            }
 
             // Try zygote pool execution
             match ZygotePool::new(4) {

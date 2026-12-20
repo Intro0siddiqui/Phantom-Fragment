@@ -71,15 +71,9 @@ pub(crate) fn seccomp_profile_for(profile: &crate::config::Profile) -> &'static 
 /// rule on `/` does not cover a separate mount, so the tmpfs roots get their own
 /// rule.
 pub(crate) fn apply_child_landlock(file_write: bool) -> std::result::Result<(), String> {
-    let ctx = match landlock_rs::LandlockContext::new() {
-        Some(ctx) => ctx,
-        None => {
-            // Kernel without Landlock (< 5.13): nothing can be enforced, but
-            // that must not stop the command from running.
-            log::warn!("Landlock unavailable; warm child runs without filesystem confinement");
-            return Ok(());
-        }
-    };
+    let ctx = landlock_rs::LandlockContext::new().ok_or_else(|| {
+        "Landlock unavailable or failed to initialize ruleset".to_string()
+    })?;
 
     let access = if file_write {
         LL_ACCESS_READ | LL_ACCESS_WRITE | LL_ACCESS_EXECUTE
@@ -125,9 +119,9 @@ pub(crate) fn apply_child_landlock(file_write: bool) -> std::result::Result<(), 
 /// Drop the capability bounding set and clear the capability sets, then set
 /// `no_new_privs`.
 ///
-/// Defence in depth: the child is already unprivileged in the parent namespace,
-/// so a kernel or namespace that refuses these calls must not fail the exec.
-pub(crate) fn drop_child_capabilities(last_cap: libc::c_int) {
+/// Fails closed if clearing the capability sets or setting `no_new_privs`
+/// fails, without allocating or logging (safe to call post-fork).
+pub(crate) fn drop_child_capabilities(last_cap: libc::c_int) -> std::result::Result<(), &'static str> {
     /// `struct __user_cap_header_struct`
     #[repr(C)]
     struct CapHeader {
@@ -165,13 +159,19 @@ pub(crate) fn drop_child_capabilities(last_cap: libc::c_int) {
         inheritable: 0,
     }; 2];
     // SAFETY: capset takes a header and an array of two data words, matching
-    // _LINUX_CAPABILITY_VERSION_3. Errors are ignored here because this runs
-    // post-fork where logging can deadlock, and failure is non-fatal.
-    unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) };
+    // _LINUX_CAPABILITY_VERSION_3. No allocation or logging here because this
+    // runs post-fork where either can deadlock.
+    if unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) } != 0 {
+        return Err("capset failed");
+    }
 
     // no_new_privs is what makes the drop stick across execve.
     // SAFETY: prctl with PR_SET_NO_NEW_PRIVS takes the flag value as arg2.
-    unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) };
+    if unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+        return Err("prctl(PR_SET_NO_NEW_PRIVS) failed");
+    }
+
+    Ok(())
 }
 
 /// Write a single value to a procfs control file.

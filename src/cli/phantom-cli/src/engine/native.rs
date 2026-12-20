@@ -507,18 +507,24 @@ fn run_reaper(
         }
     }
 
+    let read_only =
+        !ctx.spec.policy.file_write || ctx.spec.layer.as_ref().is_some_and(|l| l.read_only);
+
     // Mount points must exist before the mounts. `mkdir` only, no allocation:
-    // this process was forked from a multi-threaded runtime.
+    // this process was forked from a multi-threaded runtime. Skip on read-only
+    // roots so we never mutate the shared lower image.
     // SAFETY: mkdir(2) with C strings; EEXIST is the normal case.
-    unsafe {
-        for dir in [
-            &setup.proc_dir,
-            &setup.tmp_dir,
-            &setup.run_dir,
-            &setup.vartmp_dir,
-            &setup.dev_dir,
-        ] {
-            libc::mkdir(dir.as_ptr(), 0o755);
+    if !read_only {
+        unsafe {
+            for dir in [
+                &setup.proc_dir,
+                &setup.tmp_dir,
+                &setup.run_dir,
+                &setup.vartmp_dir,
+                &setup.dev_dir,
+            ] {
+                libc::mkdir(dir.as_ptr(), 0o755);
+            }
         }
     }
 
@@ -641,23 +647,28 @@ fn run_reaper(
     }
 
     if let Some((source, target)) = &setup.resolv {
-        // SAFETY: mkdir(2), open(2), and mount(2) with valid C strings; EEXIST is normal.
+        // SAFETY: mkdir(2), open(2), access(2), and mount(2) with valid C strings; EEXIST is normal.
+        // Skip creation on read-only roots so we never mutate the shared lower image.
         unsafe {
-            libc::mkdir(setup.etc_dir.as_ptr(), 0o755);
-            let created = libc::open(target.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
-            if created < 0 {
-                report(report_fd, b'U', "create /etc/resolv.conf");
+            if !read_only {
+                libc::mkdir(setup.etc_dir.as_ptr(), 0o755);
+                let created = libc::open(target.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
+                if created < 0 {
+                    report(report_fd, b'U', "create /etc/resolv.conf");
+                }
+                libc::close(created);
             }
-            libc::close(created);
-            if libc::mount(
-                source.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                libc::MS_BIND,
-                std::ptr::null(),
-            ) != 0
-            {
-                report(report_fd, b'U', "bind /etc/resolv.conf");
+            if !read_only || libc::access(target.as_ptr(), libc::F_OK) == 0 {
+                if libc::mount(
+                    source.as_ptr(),
+                    target.as_ptr(),
+                    std::ptr::null(),
+                    libc::MS_BIND,
+                    std::ptr::null(),
+                ) != 0
+                {
+                    report(report_fd, b'U', "bind /etc/resolv.conf");
+                }
             }
         }
     }
@@ -724,7 +735,9 @@ fn run_command(
     if let Err(e) = apply_child_landlock(policy.file_write) {
         fatal(report_fd, &format!("landlock: {}", e));
     }
-    drop_child_capabilities(last_cap);
+    if let Err(step) = drop_child_capabilities(last_cap) {
+        fatal(report_fd, step);
+    }
 
     if let Err(e) = seccomp_rs::apply_profile(policy.seccomp) {
         fatal(report_fd, &format!("seccomp '{}': {}", policy.seccomp, e));

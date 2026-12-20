@@ -26,7 +26,7 @@ use anyhow::{Context, Result};
 use std::collections::{HashMap, VecDeque};
 use std::fs;
 use std::io::{Read, Write};
-use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, RawFd};
+use std::os::fd::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::{Path, PathBuf};
@@ -276,7 +276,7 @@ pub struct ActiveSession {
     pub command_pid_is_host: bool,
     pub mother_pid: nix::unistd::Pid,
     pub mother_cgroup: Option<CgroupManager>,
-    pub pty_master: RawFd,
+    pub pty_master: Arc<OwnedFd>,
     pub ring_buffer: Arc<Mutex<RingBuffer>>,
     pub is_attached: bool,
     pub freeze_after: Option<u64>,
@@ -1191,7 +1191,7 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
     // Landlock and the capability drop need no privileges; the seccomp filter
     // goes last so it cannot block the remaining setup syscalls.
     apply_child_landlock(setup.policy.file_write).map_err(anyhow::Error::msg)?;
-    drop_child_capabilities(setup.last_cap);
+    drop_child_capabilities(setup.last_cap).map_err(anyhow::Error::msg)?;
 
     seccomp_rs::apply_profile(setup.policy.seccomp).with_context(|| {
         format!(
@@ -2469,12 +2469,12 @@ fn handle_session_exec(
         }
     }
 
-    let mut master_guard = FdGuard(Some(master_fd));
+    let pty_master = Arc::new(unsafe { OwnedFd::from_raw_fd(master_fd) });
     let slave_guard = FdGuard(Some(slave_fd));
 
     unsafe {
-        let flags = libc::fcntl(master_fd, libc::F_GETFL, 0);
-        libc::fcntl(master_fd, libc::F_SETFL, flags | libc::O_NONBLOCK);
+        let flags = libc::fcntl(pty_master.as_raw_fd(), libc::F_GETFL, 0);
+        libc::fcntl(pty_master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
     }
 
     let chroot_cwd = validate_and_translate_cwd(&state.config, request.cwd.as_deref())?;
@@ -2582,7 +2582,7 @@ fn handle_session_exec(
         command_pid_is_host,
         mother_pid,
         mother_cgroup,
-        pty_master: master_fd,
+        pty_master: Arc::clone(&pty_master),
         ring_buffer: Arc::clone(&ring_buffer),
         is_attached: !request.detach,
         freeze_after: request.freeze_after,
@@ -2604,22 +2604,23 @@ fn handle_session_exec(
         .unwrap()
         .insert(session_name.to_string(), active);
 
-    // Ownership of mother_pid, mother_cgroup, and master_fd has moved into
-    // active_sessions and the spawned drainer/waiter threads.
+    // Ownership of mother_pid and mother_cgroup has moved into active_sessions.
+    // pty_master is ref-counted via Arc<OwnedFd> and closes only after all
+    // holders (active_sessions, drainer, attached relay) drop their clones.
     mother_guard.pid = None;
-    master_guard.0 = None;
 
     let state_drain = Arc::clone(state);
     let rb_drain = Arc::clone(&ring_buffer);
     let drain_name = session_name.to_string();
+    let drain_master = Arc::clone(&pty_master);
     std::thread::spawn(move || {
-        pty_drainer_loop(state_drain, drain_name, master_fd, rb_drain);
+        pty_drainer_loop(state_drain, drain_name, drain_master, rb_drain);
     });
 
     let state_waiter = Arc::clone(state);
     let waiter_name = session_name.to_string();
     std::thread::spawn(move || {
-        mother_waiter_loop(state_waiter, waiter_name, master_fd, mother_stream);
+        mother_waiter_loop(state_waiter, waiter_name, mother_stream);
     });
 
     if request.detach {
@@ -2726,11 +2727,15 @@ fn execute_command(
 fn pty_drainer_loop(
     state: Arc<DaemonState>,
     session_name: String,
-    master_fd: RawFd,
+    pty_master: Arc<OwnedFd>,
     ring_buffer: Arc<Mutex<RingBuffer>>,
 ) {
+    let master_fd = pty_master.as_raw_fd();
     let mut buf = [0u8; 4096];
     loop {
+        if !state.running.load(Ordering::SeqCst) {
+            break;
+        }
         let mut pfd = libc::pollfd {
             fd: master_fd,
             events: libc::POLLIN,
@@ -2817,7 +2822,6 @@ fn reap_mother(mother: Pid) {
 fn mother_waiter_loop(
     state: Arc<DaemonState>,
     session_name: String,
-    pty_master: RawFd,
     mut mother_stream: UnixStream,
 ) {
     let final_resp = match read_message(&mut mother_stream) {
@@ -2862,12 +2866,6 @@ fn mother_waiter_loop(
     if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
         let _ = pool.release_session_pid(std::process::id(), &session_name);
     }
-
-    if pty_master >= 0 {
-        unsafe {
-            libc::close(pty_master);
-        }
-    }
 }
 
 fn run_attached_client_relay(
@@ -2876,11 +2874,12 @@ fn run_attached_client_relay(
     session_name: &str,
 ) -> Result<()> {
     let stream_fd = stream.as_raw_fd();
-    let (master_fd, command_pid) = {
+    let (pty_master, command_pid) = {
         let session_guard = state.active_sessions.lock().unwrap();
         let s = session_guard.get(session_name).context("Session gone")?;
-        (s.pty_master, s.command_pid)
+        (Arc::clone(&s.pty_master), s.command_pid)
     };
+    let master_fd = pty_master.as_raw_fd();
 
     loop {
         if !state.running.load(Ordering::SeqCst) {
@@ -3057,7 +3056,7 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
         session.last_detached = None;
 
         (
-            session.pty_master,
+            Arc::clone(&session.pty_master),
             session.command_pid,
             Arc::clone(&session.ring_buffer),
         )
