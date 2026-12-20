@@ -147,6 +147,8 @@ pub struct SecurityPolicy {
 #[derive(Debug, Clone, Default)]
 pub struct CgroupPolicy {
     pub pids_limit: Option<u32>,
+    pub memory_limit_mb: Option<u64>,
+    pub cpu_quota: Option<f32>,
     pub io_limits: Option<IoLimits>,
 }
 
@@ -530,6 +532,15 @@ impl SecurityManager {
         container_id: &str,
         policy: &SecurityPolicy,
     ) -> Result<(), PhantomError> {
+        let cgroups = &policy.cgroups;
+        if cgroups.pids_limit.is_none()
+            && cgroups.memory_limit_mb.is_none()
+            && cgroups.cpu_quota.is_none()
+            && cgroups.io_limits.is_none()
+        {
+            return Ok(());
+        }
+
         info!("Applying cgroup limits for container: {}", container_id);
 
         let manager = CgroupManager::new(container_id);
@@ -546,32 +557,47 @@ impl SecurityManager {
 
         info!("  Cgroup created: {}", container_id);
 
-        if let Some(limit) = policy.cgroups.pids_limit {
-            if let Err(e) = manager.set_pid_limit(limit) {
-                log::warn!(
-                    "  Failed to set PID limit: {}. Continuing without PID limit.",
-                    e
-                );
-            } else {
-                info!("  PID limit set to {}", limit);
-            }
+        if let Some(limit_mb) = cgroups.memory_limit_mb {
+            manager.set_memory_limit(limit_mb).map_err(|e| {
+                PhantomError::Internal(format!(
+                    "Failed to set memory limit ({} MB): {}",
+                    limit_mb, e
+                ))
+            })?;
+            info!("  Memory limit set to {} MB", limit_mb);
         }
 
-        if let Some(ref io_limits) = policy.cgroups.io_limits {
-            if let Ok(meta) = std::fs::metadata(".") {
-                let dev = meta.st_dev();
-                let major = libc::major(dev) as u32;
-                let minor = libc::minor(dev) as u32;
+        if let Some(cpu_quota) = cgroups.cpu_quota {
+            manager.set_cpu_quota(cpu_quota).map_err(|e| {
+                PhantomError::Internal(format!("Failed to set CPU quota ({}): {}", cpu_quota, e))
+            })?;
+            info!("  CPU quota set to {}", cpu_quota);
+        }
 
-                if let Err(e) = manager.set_io_limit(major, minor, io_limits.clone()) {
-                    log::warn!(
-                        "  Failed to set I/O limits: {}. Continuing without I/O limits.",
-                        e
-                    );
-                } else {
-                    info!("  I/O limits set for device {}:{}", major, minor);
-                }
-            }
+        if let Some(limit) = cgroups.pids_limit {
+            manager.set_pid_limit(limit).map_err(|e| {
+                PhantomError::Internal(format!("Failed to set PID limit ({}): {}", limit, e))
+            })?;
+            info!("  PID limit set to {}", limit);
+        }
+
+        if let Some(ref io_limits) = cgroups.io_limits {
+            let meta = std::fs::metadata(".").map_err(|e| {
+                PhantomError::Internal(format!("Failed to inspect working directory device: {}", e))
+            })?;
+            let dev = meta.st_dev();
+            let major = libc::major(dev) as u32;
+            let minor = libc::minor(dev) as u32;
+
+            manager
+                .set_io_limit(major, minor, io_limits.clone())
+                .map_err(|e| {
+                    PhantomError::Internal(format!(
+                        "Failed to set I/O limits for device {}:{}: {}",
+                        major, minor, e
+                    ))
+                })?;
+            info!("  I/O limits set for device {}:{}", major, minor);
         }
 
         info!("✅ Cgroup limits applied");
@@ -625,6 +651,8 @@ mod tests {
             capabilities: vec!["CAP_NET_ADMIN".to_string()],
             cgroups: CgroupPolicy {
                 pids_limit: Some(100),
+                memory_limit_mb: None,
+                cpu_quota: None,
                 io_limits: None,
             },
         };

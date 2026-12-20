@@ -113,6 +113,47 @@ impl CgroupManager {
         Ok(())
     }
 
+    pub fn set_cpu_quota(&self, cpu_quota: f32) -> Result<(), CgroupError> {
+        if !cpu_quota.is_finite() || cpu_quota < 0.0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("invalid cpu quota: {} (must be finite and >= 0)", cpu_quota),
+            )
+            .into());
+        }
+
+        let path = self.full_path.join("cpu.max");
+
+        if !path.exists() {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "cpu.max not found (cgroup v2 cpu controller missing)",
+            )
+            .into());
+        }
+
+        if cpu_quota == 0.0 {
+            let mut file = File::create(path)?;
+            write!(file, "max")?;
+            return Ok(());
+        }
+
+        let period = 100_000u64;
+        let quota_f64 = (cpu_quota as f64) * (period as f64);
+        if !quota_f64.is_finite() || quota_f64 < 1.0 || quota_f64 > u64::MAX as f64 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("cpu quota {} out of range for period {}", cpu_quota, period),
+            )
+            .into());
+        }
+
+        let quota = quota_f64.round() as u64;
+        let mut file = File::create(path)?;
+        write!(file, "{} {}", quota, period)?;
+        Ok(())
+    }
+
     pub fn set_cpu_weight(&self, weight: u64) -> Result<(), CgroupError> {
         let path = self.full_path.join("cpu.weight");
 

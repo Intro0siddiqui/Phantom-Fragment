@@ -295,6 +295,8 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             capabilities: vec![],
             cgroups: CgroupPolicy {
                 pids_limit: app_config.security.pids_limit,
+                memory_limit_mb: None,
+                cpu_quota: None,
                 io_limits: None,
             },
         })
@@ -306,6 +308,8 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             capabilities: vec![],
             cgroups: CgroupPolicy {
                 pids_limit: app_config.security.pids_limit,
+                memory_limit_mb: None,
+                cpu_quota: None,
                 io_limits: None,
             },
         })

@@ -84,6 +84,7 @@ pub struct CompiledPolicy {
     pub name: String,
     pub seccomp_filter: Option<Vec<u8>>, // BPF bytecode
     pub landlock_rules: Vec<CompiledLandlockRule>,
+    pub cgroups: Option<CgroupPolicy>,
 }
 
 #[derive(Debug, Clone)]
@@ -131,12 +132,36 @@ impl PolicyCompiler {
         };
 
         let landlock_rules = self.compile_landlock(&policy.landlock)?;
+        let cgroups = self.compile_cgroups(&policy.cgroups)?;
 
         Ok(CompiledPolicy {
             name: policy.name.clone(),
             seccomp_filter,
             landlock_rules,
+            cgroups,
         })
+    }
+
+    /// Validate and preserve cgroup resource limits
+    fn compile_cgroups(&self, cgroups: &CgroupPolicy) -> Result<Option<CgroupPolicy>, PhantomError> {
+        if cgroups.pids_limit.is_none()
+            && cgroups.memory_limit_mb.is_none()
+            && cgroups.cpu_quota.is_none()
+            && cgroups.io_limits.is_none()
+        {
+            return Ok(None);
+        }
+
+        if let Some(quota) = cgroups.cpu_quota {
+            if !quota.is_finite() || quota < 0.0 {
+                return Err(PhantomError::Internal(format!(
+                    "Invalid cgroup cpu_quota: {} (must be finite and >= 0)",
+                    quota
+                )));
+            }
+        }
+
+        Ok(Some(cgroups.clone()))
     }
 
     /// Compile seccomp rules to BPF bytecode
@@ -399,5 +424,41 @@ landlock:
 
         assert_eq!(compiled.landlock_rules.len(), 2);
         assert!(compiled.landlock_rules[0].access_mask > 0);
+        assert!(compiled.cgroups.is_none());
+    }
+
+    #[test]
+    fn test_cgroups_compilation() {
+        let yaml = r#"
+name: resource-policy
+version: "1.0"
+cgroups:
+  pids_limit: 64
+  memory_limit_mb: 256
+  cpu_quota: 0.5
+"#;
+
+        let mut compiler = PolicyCompiler::new();
+        compiler.load_yaml(yaml).unwrap();
+        let compiled = compiler.compile("resource-policy").unwrap();
+
+        let cgroups = compiled.cgroups.expect("cgroups should be preserved");
+        assert_eq!(cgroups.pids_limit, Some(64));
+        assert_eq!(cgroups.memory_limit_mb, Some(256));
+        assert_eq!(cgroups.cpu_quota, Some(0.5));
+    }
+
+    #[test]
+    fn test_cgroups_invalid_cpu_quota() {
+        let yaml = r#"
+name: bad-cpu-policy
+version: "1.0"
+cgroups:
+  cpu_quota: -1.0
+"#;
+
+        let mut compiler = PolicyCompiler::new();
+        compiler.load_yaml(yaml).unwrap();
+        assert!(compiler.compile("bad-cpu-policy").is_err());
     }
 }
