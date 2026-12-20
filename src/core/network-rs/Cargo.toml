@@ -8,8 +8,8 @@ anyhow = { workspace = true }
 log = { workspace = true }
 nix = { version = "0.27", features = ["sched", "mount"] }
 futures = "0.3"
-rtnetlink = "0.13"
-netlink-packet-route = "0.17"
+rtnetlink = "0.23"
+netlink-packet-route = "0.33"
 tokio = { version = "1", features = ["full"] }
 serde = { workspace = true }
 ipnetwork = "0.20"

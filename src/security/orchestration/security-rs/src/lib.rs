@@ -1,6 +1,6 @@
 use anyhow::Result;
 #[cfg(feature = "bpf-lsm")]
-use aya::Bpf;
+use aya::Ebpf;
 use cgroups_rs::{CgroupManager, IoLimits, UserSliceStatus};
 use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall};
 use log::{info, warn};
@@ -256,7 +256,7 @@ impl RuntimeSecurityMonitor {
     }
 
     #[cfg(feature = "bpf-lsm")]
-    fn initialize_bpf_monitor(&mut self, _container_id: &str) -> Result<aya::Bpf, PhantomError> {
+    fn initialize_bpf_monitor(&mut self, _container_id: &str) -> Result<aya::Ebpf, PhantomError> {
         let bpf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("bpf/monitor.o");
 
         if !bpf_path.exists() {
@@ -270,7 +270,7 @@ impl RuntimeSecurityMonitor {
             PhantomError::Internal(format!("Failed to read BPF object file: {}", e))
         })?;
 
-        aya::Bpf::load(&bpf_bytes[..]).map_err(|e| {
+        aya::Ebpf::load(&bpf_bytes[..]).map_err(|e| {
             PhantomError::Internal(format!("Failed to load BPF runtime monitor: {}", e))
         })
     }
@@ -404,7 +404,7 @@ impl SecurityManager {
         // Load embedded BPF object
         info!("Loading embedded BPF-LSM policy: {}", policy.name);
         let bpf_bytes = include_bytes!("../bpf/monitor.o");
-        let mut bpf = Bpf::load(bpf_bytes).map_err(|e| {
+        let mut bpf = Ebpf::load(bpf_bytes).map_err(|e| {
             PhantomError::Internal(format!("Failed to load BPF from memory: {}", e))
         })?;
 
@@ -450,7 +450,7 @@ impl SecurityManager {
                 })?;
 
                 // Set policy to 1 (Strict/Malicious Context) for this PID
-                hash_map.insert(pid, 1, 0).map_err(|e| {
+                hash_map.insert(&pid, &1, 0).map_err(|e| {
                     PhantomError::Internal(format!("Failed to update policy map: {:?}", e))
                 })?;
 

@@ -27,7 +27,7 @@ pub struct BpfProgramLoader {
     capability: BpfCapability,
     loaded_programs: Vec<String>,
     bpf_state: Arc<BpfState>,
-    bpf_instance: Option<Arc<Mutex<Option<aya::Bpf>>>>,
+    bpf_instance: Option<Arc<Mutex<Option<aya::Ebpf>>>>,
 }
 
 /// Shared state for BPF operations
@@ -175,14 +175,14 @@ impl BpfProgramLoader {
     #[cfg(target_os = "linux")]
     fn load_with_aya(&mut self, name: &str, bytecode: &[u8]) -> Result<()> {
         use aya::programs::Lsm;
-        use aya::{Bpf, Btf};
+        use aya::{Btf, Ebpf};
         use std::convert::TryInto;
 
         info!("Loading BPF program '{}' using aya", name);
 
         // Load BPF object into kernel
         let mut bpf =
-            Bpf::load(bytecode).map_err(|e| anyhow::anyhow!("Failed to load BPF object: {}", e))?;
+            Ebpf::load(bytecode).map_err(|e| anyhow::anyhow!("Failed to load BPF object: {}", e))?;
 
         info!("BPF object loaded successfully");
 
@@ -263,7 +263,7 @@ impl BpfProgramLoader {
 
     /// Pin the policy map to /sys/fs/bpf for persistence
     #[cfg(target_os = "linux")]
-    fn pin_policy_map(&self, bpf: &mut aya::Bpf) -> Result<()> {
+    fn pin_policy_map(&self, bpf: &mut aya::Ebpf) -> Result<()> {
         let pin_path = "/sys/fs/bpf/phantom_policy_map";
 
         // Ensure /sys/fs/bpf exists and is mounted

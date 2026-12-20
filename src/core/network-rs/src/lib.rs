@@ -4,9 +4,9 @@
 
 use anyhow::{anyhow, Result};
 use futures::stream::TryStreamExt;
-use netlink_packet_route::link::nlas::Nla;
+use netlink_packet_route::link::LinkAttribute;
 use nix::sched::{unshare, CloneFlags};
-use rtnetlink::{new_connection, Handle};
+use rtnetlink::{new_connection, Handle, LinkUnspec, LinkVeth};
 use std::net::IpAddr;
 
 pub struct NetworkNamespace {
@@ -50,8 +50,8 @@ impl NetworkNamespace {
                 let mut links = handle.link().get().execute();
                 while let Some(link) = links.try_next().await? {
                     let mut is_loopback = false;
-                    for nla in &link.nlas {
-                        if let Nla::IfName(name) = nla {
+                    for nla in &link.attributes {
+                        if let LinkAttribute::IfName(name) = nla {
                             if name == "lo" {
                                 is_loopback = true;
                                 break;
@@ -60,7 +60,11 @@ impl NetworkNamespace {
                     }
 
                     if is_loopback {
-                        handle.link().set(link.header.index).up().execute().await?;
+                        handle
+                            .link()
+                            .set(LinkUnspec::new_with_index(link.header.index).up().build())
+                            .execute()
+                            .await?;
                         log::info!("Loopback interface (lo) brought up successfully");
                         return Ok(());
                     }
@@ -92,8 +96,8 @@ impl NetworkManager {
         let mut names = Vec::new();
 
         while let Some(link) = links.try_next().await? {
-            for nla in link.nlas {
-                if let Nla::IfName(name) = nla {
+            for nla in link.attributes {
+                if let LinkAttribute::IfName(name) = nla {
                     names.push(name);
                 }
             }
@@ -106,8 +110,8 @@ impl NetworkManager {
         let mut links = self.handle.link().get().execute();
         while let Some(link) = links.try_next().await? {
             let mut found = false;
-            for nla in &link.nlas {
-                if let Nla::IfName(n) = nla {
+            for nla in &link.attributes {
+                if let LinkAttribute::IfName(n) = nla {
                     if n == name {
                         found = true;
                         break;
@@ -118,8 +122,7 @@ impl NetworkManager {
             if found {
                 self.handle
                     .link()
-                    .set(link.header.index)
-                    .up()
+                    .set(LinkUnspec::new_with_index(link.header.index).up().build())
                     .execute()
                     .await?;
                 return Ok(());
@@ -133,8 +136,8 @@ impl NetworkManager {
         let mut links = self.handle.link().get().execute();
         while let Some(link) = links.try_next().await? {
             let mut found = false;
-            for nla in &link.nlas {
-                if let Nla::IfName(n) = nla {
+            for nla in &link.attributes {
+                if let LinkAttribute::IfName(n) = nla {
                     if n == interface {
                         found = true;
                         break;
@@ -158,8 +161,7 @@ impl NetworkManager {
     pub async fn create_veth_pair(&self, host_name: &str, peer_name: &str) -> Result<()> {
         self.handle
             .link()
-            .add()
-            .veth(host_name.to_string(), peer_name.to_string())
+            .add(LinkVeth::new(host_name, peer_name).build())
             .execute()
             .await?;
         Ok(())

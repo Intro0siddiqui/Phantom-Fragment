@@ -15,7 +15,7 @@ libc = "0.2"
 colored = { version = "2.0", optional = true }
 
 # Aya for actual BPF loading
-aya = { version = "0.12", features = ["async_tokio"] }
+aya = "0.16"
 
 [build-dependencies]
 # Build script to compile BPF C code
