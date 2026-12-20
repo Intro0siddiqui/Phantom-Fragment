@@ -1874,7 +1874,9 @@ mod tests {
             .parse()
             .expect("session id should be numeric in /proc/<pid>/stat");
 
-        let current_sid = unsafe { libc::getsid(0) as u32 };
+        let current_sid = nix::unistd::getsid(None)
+            .expect("getsid(None) should succeed")
+            .as_raw() as u32;
         assert!(
             session_id == pid || session_id == current_sid,
             "daemon session id {} should either be its own pid {} or match current session {}",

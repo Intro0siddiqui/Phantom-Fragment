@@ -594,11 +594,9 @@ pub fn read_message_with_fds(stream: &UnixStream, fds: &mut Vec<RawFd>) -> Resul
 /// Close a set of received descriptors, ignoring errors.
 pub(crate) fn close_fds(fds: &[RawFd]) {
     for fd in fds {
-        // SAFETY: the caller owns these descriptors; closing an already-closed
-        // fd returns EBADF, which is ignored.
-        unsafe {
-            libc::close(*fd);
-        }
+        // The caller owns these descriptors; closing an already-closed fd
+        // returns EBADF, which is ignored.
+        let _ = nix::unistd::close(*fd);
     }
 }
 
@@ -1476,10 +1474,7 @@ fn wait_for_child_interruptible(
         pending_signals,
     );
     if pidfd >= 0 {
-        // SAFETY: the descriptor was created above and is owned here.
-        unsafe {
-            libc::close(pidfd);
-        }
+        let _ = nix::unistd::close(pidfd);
     }
     code
 }
@@ -1606,15 +1601,8 @@ impl MotherWaiter {
     fn notify(self, result: Result<Message>) {
         let _ = self.tx.send(result);
         let one: u64 = 1;
-        // SAFETY: wake_fd is a valid eventfd; non-blocking EAGAIN means a
-        // wakeup is already pending, which is fine.
-        unsafe {
-            libc::write(
-                self.wake_fd.as_raw_fd(),
-                &one as *const u64 as *const libc::c_void,
-                std::mem::size_of::<u64>(),
-            );
-        }
+        // Non-blocking EAGAIN means a wakeup is already pending, which is fine.
+        let _ = nix::unistd::write(self.wake_fd.as_raw_fd(), &one.to_ne_bytes());
     }
 }
 
@@ -1740,14 +1728,8 @@ fn await_mother_response_pipelined(
         }
 
         if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-            let mut val: u64 = 0;
-            unsafe {
-                libc::read(
-                    wake_raw,
-                    &mut val as *mut u64 as *mut libc::c_void,
-                    std::mem::size_of::<u64>(),
-                );
-            }
+            let mut val = [0u8; std::mem::size_of::<u64>()];
+            let _ = nix::unistd::read(wake_raw, &mut val);
             match rx.try_recv() {
                 Ok(res) => return res,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1760,15 +1742,11 @@ fn await_mother_response_pipelined(
 
         if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let mut byte = [0u8; 1];
-            let n = unsafe {
-                libc::read(
-                    client_fd,
-                    byte.as_mut_ptr() as *mut libc::c_void,
-                    byte.len(),
-                )
+            let (signo, eof) = match nix::unistd::read(client_fd, &mut byte) {
+                Ok(n) if n > 0 => (byte[0], false),
+                _ => (libc::SIGKILL as u8, true),
             };
-            let signo = if n > 0 { byte[0] } else { libc::SIGKILL as u8 };
-            if n <= 0 {
+            if eof {
                 client_open = false;
             }
             send_mother_signal(mother_writer, req_id, signo)?;
@@ -1981,16 +1959,12 @@ fn spawn_mother_process(
             sandbox_mother(config, &mother_setup)
         }
         Ok(ForkResult::Parent { child }) => {
-            unsafe {
-                libc::close(mother_fd);
-            }
+            let _ = nix::unistd::close(mother_fd);
             child
         }
         Err(e) => {
-            unsafe {
-                libc::close(daemon_fd);
-                libc::close(mother_fd);
-            }
+            let _ = nix::unistd::close(daemon_fd);
+            let _ = nix::unistd::close(mother_fd);
             if let Some(cgroup) = mother_cgroup {
                 let _ = cgroup.destroy();
             }
@@ -2694,9 +2668,7 @@ fn handle_session_exec(
         fn drop(&mut self) {
             if let Some(fd) = self.0.take() {
                 if fd >= 0 {
-                    unsafe {
-                        libc::close(fd);
-                    }
+                    let _ = nix::unistd::close(fd);
                 }
             }
         }
@@ -2731,9 +2703,10 @@ fn handle_session_exec(
     let pty_master = Arc::new(unsafe { OwnedFd::from_raw_fd(master_fd) });
     let slave_guard = FdGuard(Some(slave_fd));
 
-    unsafe {
-        let flags = libc::fcntl(pty_master.as_raw_fd(), libc::F_GETFL, 0);
-        libc::fcntl(pty_master.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+    if let Ok(flags) = nix::fcntl::fcntl(pty_master.as_raw_fd(), nix::fcntl::FcntlArg::F_GETFL) {
+        let mut oflags = nix::fcntl::OFlag::from_bits_truncate(flags);
+        oflags.insert(nix::fcntl::OFlag::O_NONBLOCK);
+        let _ = nix::fcntl::fcntl(pty_master.as_raw_fd(), nix::fcntl::FcntlArg::F_SETFL(oflags));
     }
 
     let chroot_cwd = validate_and_translate_cwd(&state.config, request.cwd.as_deref())?;
@@ -3066,35 +3039,29 @@ fn pty_drainer_loop(
         if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
             let mut eof = false;
             loop {
-                let n = unsafe {
-                    libc::read(master_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len())
-                };
-                if n > 0 {
-                    let data = &buf[..n as usize];
-                    ring_buffer.lock().unwrap().push(data);
-
-                    let mut session_guard = state.active_sessions.lock().unwrap();
-                    if let Some(session) = session_guard.get_mut(&session_name) {
-                        if let Some(ref mut relay) = session.client_relay {
-                            let _ = relay.write_all(data);
-                        }
-                    }
-                } else if n == 0 {
-                    eof = true;
-                    break;
-                } else {
-                    let err = std::io::Error::last_os_error().raw_os_error();
-                    if err == Some(libc::EAGAIN) || err == Some(libc::EWOULDBLOCK) {
-                        break;
-                    }
-                    if err == Some(libc::EINTR) {
-                        continue;
-                    }
-                    if err == Some(libc::EIO) {
+                match nix::unistd::read(master_fd, &mut buf) {
+                    Ok(0) => {
                         eof = true;
                         break;
                     }
-                    break;
+                    Ok(n) => {
+                        let data = &buf[..n];
+                        ring_buffer.lock().unwrap().push(data);
+
+                        let mut session_guard = state.active_sessions.lock().unwrap();
+                        if let Some(session) = session_guard.get_mut(&session_name) {
+                            if let Some(ref mut relay) = session.client_relay {
+                                let _ = relay.write_all(data);
+                            }
+                        }
+                    }
+                    Err(nix::errno::Errno::EAGAIN) => break,
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(nix::errno::Errno::EIO) => {
+                        eof = true;
+                        break;
+                    }
+                    Err(_) => break,
                 }
             }
             if eof {
@@ -3243,15 +3210,15 @@ fn run_attached_client_relay(
                             };
                             unsafe {
                                 libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
-                                libc::kill(command_pid as i32, libc::SIGWINCH);
                             }
+                            let _ = kill(Pid::from_raw(command_pid as i32), Signal::SIGWINCH);
                         }
                     }
                     MessageType::Signal => {
                         close_fds(&fds);
                         if let Some(&signo) = msg.payload.first() {
-                            unsafe {
-                                libc::kill(command_pid as i32, signo as i32);
+                            if let Ok(sig) = Signal::try_from(signo as i32) {
+                                let _ = kill(Pid::from_raw(command_pid as i32), sig);
                             }
                         }
                     }
@@ -3279,9 +3246,7 @@ fn run_attached_client_relay(
                     match relay.read(&mut inbuf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let _ = unsafe {
-                                libc::write(master_fd, inbuf.as_ptr() as *const libc::c_void, n)
-                            };
+                            let _ = nix::unistd::write(master_fd, &inbuf[..n]);
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(_) => break,
@@ -3465,8 +3430,8 @@ fn handle_signal(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
                 "cannot safely signal session: host PID unavailable (no pidfd)",
             );
         }
-        unsafe {
-            libc::kill(session.command_pid as i32, signo);
+        if let Ok(sig) = Signal::try_from(signo) {
+            let _ = kill(Pid::from_raw(session.command_pid as i32), sig);
         }
         return send_response(
             stream,
@@ -3812,7 +3777,7 @@ pub fn attach_session(socket_path: &Path, session_name: &str) -> Result<i32> {
 fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i32, bool)> {
     let control_fd = control.as_raw_fd();
     let relay_fd = relay.as_raw_fd();
-    let is_tty = unsafe { libc::isatty(libc::STDIN_FILENO) == 1 };
+    let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
 
     let mut buf = [0u8; 4096];
     let mut last_ws: libc::winsize = unsafe { std::mem::zeroed() };
@@ -3879,26 +3844,20 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i
         }
 
         if (pfds[1].revents & libc::POLLIN) != 0 {
-            let n =
-                unsafe { libc::read(relay_fd, buf.as_mut_ptr() as *mut libc::c_void, buf.len()) };
-            if n > 0 {
-                let _ = std::io::stdout().write_all(&buf[..n as usize]);
-                let _ = std::io::stdout().flush();
-            } else {
-                break;
+            match nix::unistd::read(relay_fd, &mut buf) {
+                Ok(n) if n > 0 => {
+                    let _ = std::io::stdout().write_all(&buf[..n]);
+                    let _ = std::io::stdout().flush();
+                }
+                _ => break,
             }
         }
 
         if (pfds[2].revents & libc::POLLIN) != 0 {
-            let n = unsafe {
-                libc::read(
-                    libc::STDIN_FILENO,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
-            if n > 0 {
-                let _ = (&*relay).write_all(&buf[..n as usize]);
+            if let Ok(n) = nix::unistd::read(libc::STDIN_FILENO, &mut buf) {
+                if n > 0 {
+                    let _ = (&*relay).write_all(&buf[..n]);
+                }
             }
         }
 

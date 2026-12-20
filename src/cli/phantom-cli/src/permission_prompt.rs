@@ -14,13 +14,13 @@
 use colored::Colorize;
 use security_rs::{PrivilegeChoice, PrivilegeRequirements, SecurityFeature};
 use std::ffi::{OsStr, OsString};
-use std::io::{self, Write};
+use std::io::{self, IsTerminal, Write};
 use std::path::Path;
 use std::process::Command;
 
 /// Check if running in an interactive terminal
 fn is_interactive() -> bool {
-    unsafe { libc::isatty(libc::STDIN_FILENO) == 1 }
+    io::stdin().is_terminal()
 }
 
 /// Show unified permission prompt for all security features that need elevation

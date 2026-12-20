@@ -389,30 +389,44 @@ impl ZygotePool {
         result
     }
 
+    /// Convert a [`nix::sys::wait::WaitStatus`] back to a raw Linux wait status word.
+    fn wait_status_to_raw(status: nix::sys::wait::WaitStatus) -> i32 {
+        use nix::sys::wait::WaitStatus;
+        match status {
+            WaitStatus::Exited(_, code) => code << 8,
+            WaitStatus::Signaled(_, sig, core_dumped) => {
+                (sig as i32) | if core_dumped { 0x80 } else { 0 }
+            }
+            WaitStatus::Stopped(_, sig) => ((sig as i32) << 8) | 0x7f,
+            WaitStatus::Continued(_) => 0xffff,
+            WaitStatus::PtraceEvent(_, sig, event) => ((event as i32) << 16) | ((sig as i32) << 8) | 0x7f,
+            WaitStatus::PtraceSyscall(_) => ((libc::SIGTRAP | 0x80) << 8) | 0x7f,
+            WaitStatus::StillAlive => 0,
+        }
+    }
+
     /// Block until `pid` exits and return its raw wait status.
     ///
     /// Note: only usable for processes that are direct children of this
     /// process. Processes executed by a zygote are children of the zygote;
     /// their status is returned by [`ZygotePool::send_command`] instead.
     pub fn wait(&mut self, pid: i32) -> Result<i32, PhantomError> {
-        let mut status: i32 = 0;
+        use nix::errno::Errno;
+        use nix::sys::wait::{waitpid, WaitStatus};
+        use nix::unistd::Pid;
+
         loop {
-            // SAFETY: waitpid only writes `status` on success.
-            let waited = unsafe { libc::waitpid(pid, &mut status, 0) };
-            if waited == pid {
-                return Ok(status);
-            }
-            if waited < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    continue;
+            match waitpid(Pid::from_raw(pid), None) {
+                Ok(WaitStatus::StillAlive) => continue,
+                Ok(ws) => return Ok(Self::wait_status_to_raw(ws)),
+                Err(Errno::EINTR) => continue,
+                Err(err) => {
+                    return Err(PhantomError::Internal(format!(
+                        "waitpid({}) failed: {}",
+                        pid, err
+                    )));
                 }
-                return Err(PhantomError::Internal(format!(
-                    "waitpid({}) failed: {}",
-                    pid, err
-                )));
             }
-            // waitpid without WNOHANG cannot return 0; retry defensively.
         }
     }
 
@@ -422,24 +436,22 @@ impl ZygotePool {
     /// it has exited, and an error if it is not a waitable child (for example
     /// a zygote-executed grandchild).
     pub fn wait_no_hang(&mut self, pid: i32) -> Result<Option<i32>, PhantomError> {
-        let mut status: i32 = 0;
+        use nix::errno::Errno;
+        use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+        use nix::unistd::Pid;
+
         loop {
-            // SAFETY: waitpid only writes `status` on success.
-            let waited = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
-            if waited == 0 {
-                return Ok(None);
+            match waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)) {
+                Ok(WaitStatus::StillAlive) => return Ok(None),
+                Ok(ws) => return Ok(Some(Self::wait_status_to_raw(ws))),
+                Err(Errno::EINTR) => continue,
+                Err(err) => {
+                    return Err(PhantomError::Internal(format!(
+                        "waitpid({}) failed: {}",
+                        pid, err
+                    )));
+                }
             }
-            if waited == pid {
-                return Ok(Some(status));
-            }
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(PhantomError::Internal(format!(
-                "waitpid({}) failed: {}",
-                pid, err
-            )));
         }
     }
 
@@ -837,11 +849,11 @@ mod tests {
         let mut pool = ZygotePool::new(2).expect("pool");
 
         let dead = pool.spawn().expect("spawn");
-        // SAFETY: killing and reaping our own child.
-        unsafe {
-            libc::kill(dead, libc::SIGKILL);
-            libc::waitpid(dead, std::ptr::null_mut(), 0);
-        }
+        let _ = nix::sys::signal::kill(
+            nix::unistd::Pid::from_raw(dead),
+            nix::sys::signal::Signal::SIGKILL,
+        );
+        let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(dead), None);
         pool.release(dead);
 
         let spawned = pool.refill().expect("refill");

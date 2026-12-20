@@ -39,7 +39,8 @@
 
 use anyhow::Result;
 use std::ffi::{CStr, CString};
-use std::os::fd::RawFd;
+use std::io::Read;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 
@@ -121,9 +122,8 @@ static COMMAND_PID: AtomicI32 = AtomicI32::new(0);
 extern "C" fn forward_to_reaper(sig: libc::c_int) {
     let pid = REAPER_PID.load(Ordering::Relaxed);
     if pid > 0 {
-        // SAFETY: kill(2) is async-signal-safe.
-        unsafe {
-            libc::kill(pid, sig);
+        if let Ok(signal) = nix::sys::signal::Signal::try_from(sig) {
+            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
         }
     }
 }
@@ -276,15 +276,9 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
 
     let command = Command::new(spec)?;
 
-    let mut pipe = [0 as RawFd; 2];
-    // SAFETY: pipe2 fills a two-element array.
-    if unsafe { libc::pipe2(pipe.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        return Err(NativeFailure::Fatal(format!(
-            "pipe2 failed: {}",
-            std::io::Error::last_os_error()
-        )));
-    }
-    let (read_fd, write_fd) = (pipe[0], pipe[1]);
+    let (read_pipe, write_pipe) = std::io::pipe()
+        .map_err(|e| NativeFailure::Fatal(format!("pipe failed: {}", e)))?;
+    let write_fd = write_pipe.as_raw_fd();
 
     let child = match unsafe { libc::fork() } {
         -1 => {
@@ -310,14 +304,12 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
 
     forward_signals_to(child);
 
-    // SAFETY: closing our copy of the write end is required for EOF detection.
-    unsafe { libc::close(write_fd) };
+    // Closing our copy of the write end is required for EOF detection.
+    drop(write_pipe);
 
-    let message = read_all(read_fd);
-    // SAFETY: closing the read end after EOF.
-    unsafe { libc::close(read_fd) };
+    let message = read_all(read_pipe);
 
-    let status = wait_for(child);
+    let code = wait_for_parent(child);
     clear_signal_forwarding();
 
     if !message.is_empty() {
@@ -330,7 +322,7 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
         });
     }
 
-    Ok(exit_code(status))
+    Ok(code)
 }
 
 /// Translate a wait status to a shell-style exit code.
@@ -341,6 +333,24 @@ fn exit_code(status: libc::c_int) -> i32 {
         128 + libc::WTERMSIG(status)
     } else {
         SETUP_FAILED
+    }
+}
+
+/// Wait for `pid` from the parent using `nix`, retrying on `EINTR`.
+fn wait_for_parent(pid: libc::pid_t) -> i32 {
+    use nix::errno::Errno;
+    use nix::sys::wait::{waitpid, WaitStatus};
+    use nix::unistd::Pid;
+
+    loop {
+        match waitpid(Pid::from_raw(pid), None) {
+            Ok(WaitStatus::Exited(_, code)) => return code,
+            Ok(WaitStatus::Signaled(_, sig, _)) => return 128 + sig as i32,
+            Ok(WaitStatus::StillAlive) => continue,
+            Ok(_) => return SETUP_FAILED,
+            Err(Errno::EINTR) => continue,
+            Err(_) => return SETUP_FAILED,
+        }
     }
 }
 
@@ -360,23 +370,21 @@ fn wait_for(pid: libc::pid_t) -> libc::c_int {
     }
 }
 
-fn read_all(fd: RawFd) -> Vec<u8> {
+fn read_all(mut reader: impl Read) -> Vec<u8> {
     let mut out = Vec::new();
     let mut buf = [0u8; 256];
     loop {
-        // SAFETY: read(2) into a stack buffer of the given length.
-        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), buf.len()) };
-        if n > 0 {
-            out.extend_from_slice(&buf[..n as usize]);
-            if out.len() > 4096 {
-                break;
+        match reader.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                out.extend_from_slice(&buf[..n]);
+                if out.len() > 4096 {
+                    break;
+                }
             }
-            continue;
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(_) => break,
         }
-        if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        break;
     }
     out
 }

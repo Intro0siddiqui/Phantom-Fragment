@@ -92,43 +92,70 @@ pub unsafe extern "C" fn phantom_container_new(
     env_len: usize,
     error_out: *mut *mut CPhantomError,
 ) -> *mut CContainer {
-    if id.is_null() || workdir.is_null() {
+    let error_msg = if id.is_null() || workdir.is_null() {
+        Some(c"Invalid id or workdir")
+    } else if binds_len > 0 && binds.is_null() {
+        // Validate binds pointer if length is non-zero
+        Some(c"Invalid binds pointer")
+    } else if env_len > 0 && (env_keys.is_null() || env_values.is_null()) {
+        // Validate env pointers if length is non-zero
+        Some(c"Invalid env pointers")
+    } else {
+        None
+    };
+
+    if let Some(msg) = error_msg {
         if !error_out.is_null() {
-            let msg = c"Invalid id or workdir".as_ptr();
             unsafe {
-                *error_out = create_phantom_error(PHANTOM_ERROR_INVALID_INPUT, msg);
+                *error_out = create_phantom_error(PHANTOM_ERROR_INVALID_INPUT, msg.as_ptr());
             }
         }
         return ptr::null_mut();
     }
 
-    let _id_str = unsafe { CStr::from_ptr(id) };
-    let _workdir_str = unsafe { CStr::from_ptr(workdir) };
+    let (id_cstr, workdir_cstr, binds_opt, env_opt) = unsafe {
+        let id_cstr = CString::new(CStr::from_ptr(id).to_bytes()).unwrap_or_default();
+        let workdir_cstr = CString::new(CStr::from_ptr(workdir).to_bytes()).unwrap_or_default();
 
-    // Validate binds pointer if length is non-zero
-    if binds_len > 0 && binds.is_null() {
-        if !error_out.is_null() {
-            let msg = c"Invalid binds pointer".as_ptr();
-            unsafe {
-                *error_out = create_phantom_error(PHANTOM_ERROR_INVALID_INPUT, msg);
+        // Copy binds
+        let binds_opt = if binds_len > 0 {
+            let mut binds_vec: Vec<*const c_char> = Vec::with_capacity(binds_len);
+            for i in 0..binds_len {
+                let bind_ptr = *binds.add(i);
+                if !bind_ptr.is_null() {
+                    let owned =
+                        CString::new(CStr::from_ptr(bind_ptr).to_bytes()).unwrap_or_default();
+                    binds_vec.push(owned.into_raw());
+                }
             }
-        }
-        return ptr::null_mut();
-    }
+            Some(binds_vec)
+        } else {
+            None
+        };
 
-    // Validate env pointers if length is non-zero
-    if env_len > 0 && (env_keys.is_null() || env_values.is_null()) {
-        if !error_out.is_null() {
-            let msg = c"Invalid env pointers".as_ptr();
-            unsafe {
-                *error_out = create_phantom_error(PHANTOM_ERROR_INVALID_INPUT, msg);
+        // Copy env (keys and values)
+        let env_opt = if env_len > 0 {
+            let mut keys_vec: Vec<*const c_char> = Vec::with_capacity(env_len);
+            let mut values_vec: Vec<*const c_char> = Vec::with_capacity(env_len);
+            for i in 0..env_len {
+                let key_ptr = *env_keys.add(i);
+                let value_ptr = *env_values.add(i);
+                if !key_ptr.is_null() && !value_ptr.is_null() {
+                    let owned_key =
+                        CString::new(CStr::from_ptr(key_ptr).to_bytes()).unwrap_or_default();
+                    let owned_value =
+                        CString::new(CStr::from_ptr(value_ptr).to_bytes()).unwrap_or_default();
+                    keys_vec.push(owned_key.into_raw());
+                    values_vec.push(owned_value.into_raw());
+                }
             }
-        }
-        return ptr::null_mut();
-    }
+            Some((keys_vec, values_vec))
+        } else {
+            None
+        };
 
-    let id_cstr = unsafe { CString::from_raw(id as *mut c_char) };
-    let workdir_cstr = unsafe { CString::from_raw(workdir as *mut c_char) };
+        (id_cstr, workdir_cstr, binds_opt, env_opt)
+    };
 
     let mut container = Box::new(CContainer {
         id: id_cstr.into_raw(),
@@ -140,42 +167,17 @@ pub unsafe extern "C" fn phantom_container_new(
         env_len: 0,
     });
 
-    // Copy binds
-    if binds_len > 0 && !binds.is_null() {
-        let mut binds_vec: Vec<*const c_char> = Vec::with_capacity(binds_len);
-        for i in 0..binds_len {
-            let bind_ptr = unsafe { *binds.add(i) };
-            if !bind_ptr.is_null() {
-                let bind_cstr = unsafe { CStr::from_ptr(bind_ptr) };
-                let owned = CString::new(bind_cstr.to_bytes()).unwrap_or_default();
-                binds_vec.push(owned.into_raw());
-            }
-        }
+    if let Some(binds_vec) = binds_opt {
         container.binds = binds_vec.as_ptr();
-        container.binds_len = binds_len;
+        container.binds_len = binds_vec.len();
         // Prevent drop of Vec to leak the pointers
         core::mem::forget(binds_vec);
     }
 
-    // Copy env (keys and values)
-    if env_len > 0 && !env_keys.is_null() && !env_values.is_null() {
-        let mut keys_vec: Vec<*const c_char> = Vec::with_capacity(env_len);
-        let mut values_vec: Vec<*const c_char> = Vec::with_capacity(env_len);
-        for i in 0..env_len {
-            let key_ptr = unsafe { *env_keys.add(i) };
-            let value_ptr = unsafe { *env_values.add(i) };
-            if !key_ptr.is_null() && !value_ptr.is_null() {
-                let key_cstr = unsafe { CStr::from_ptr(key_ptr) };
-                let value_cstr = unsafe { CStr::from_ptr(value_ptr) };
-                let owned_key = CString::new(key_cstr.to_bytes()).unwrap_or_default();
-                let owned_value = CString::new(value_cstr.to_bytes()).unwrap_or_default();
-                keys_vec.push(owned_key.into_raw());
-                values_vec.push(owned_value.into_raw());
-            }
-        }
+    if let Some((keys_vec, values_vec)) = env_opt {
         container.env_keys = keys_vec.as_ptr();
         container.env_values = values_vec.as_ptr();
-        container.env_len = env_len;
+        container.env_len = keys_vec.len();
         core::mem::forget(keys_vec);
         core::mem::forget(values_vec);
     }
@@ -189,10 +191,11 @@ pub unsafe extern "C" fn phantom_container_free(container: *mut CContainer) {
     if container.is_null() {
         return;
     }
-    let cont = unsafe { Box::from_raw(container) };
 
-    // Free id and workdir
     unsafe {
+        let cont = Box::from_raw(container);
+
+        // Free id and workdir
         if !cont.id.is_null() {
             drop(CString::from_raw(cont.id as *mut c_char));
         }
@@ -253,15 +256,13 @@ pub unsafe extern "C" fn phantom_container_get_binds(
     container: *const CContainer,
     len_out: *mut usize,
 ) -> *const *const c_char {
-    if container.is_null() {
-        if !len_out.is_null() {
-            unsafe {
+    unsafe {
+        if container.is_null() {
+            if !len_out.is_null() {
                 *len_out = 0;
             }
+            return ptr::null();
         }
-        return ptr::null();
-    }
-    unsafe {
         if !len_out.is_null() {
             *len_out = (*container).binds_len;
         }
@@ -282,23 +283,19 @@ pub unsafe extern "C" fn phantom_container_get_env(
     keys_len_out: *mut usize,
     values_len_out: *mut usize,
 ) -> CEnvPair {
-    if container.is_null() {
-        if !keys_len_out.is_null() {
-            unsafe {
+    unsafe {
+        if container.is_null() {
+            if !keys_len_out.is_null() {
                 *keys_len_out = 0;
             }
-        }
-        if !values_len_out.is_null() {
-            unsafe {
+            if !values_len_out.is_null() {
                 *values_len_out = 0;
             }
+            return CEnvPair {
+                keys: ptr::null(),
+                values: ptr::null(),
+            };
         }
-        return CEnvPair {
-            keys: ptr::null(),
-            values: ptr::null(),
-        };
-    }
-    unsafe {
         if !keys_len_out.is_null() {
             *keys_len_out = (*container).env_len;
         }
@@ -385,19 +382,17 @@ pub unsafe extern "C" fn phantom_fragment_metadata_new(
         return ptr::null_mut();
     }
 
-    let _id_cstr = unsafe { CStr::from_ptr(id) };
-    let _name_cstr = unsafe { CStr::from_ptr(name) };
-    let _version_cstr = unsafe { CStr::from_ptr(version) };
-    let desc_cstr = if !description.is_null() {
-        unsafe { Some(CStr::from_ptr(description)) }
-    } else {
-        None
+    let (id_owned, name_owned, version_owned, desc_owned) = unsafe {
+        let id_owned = CString::new(CStr::from_ptr(id).to_bytes()).unwrap_or_default();
+        let name_owned = CString::new(CStr::from_ptr(name).to_bytes()).unwrap_or_default();
+        let version_owned = CString::new(CStr::from_ptr(version).to_bytes()).unwrap_or_default();
+        let desc_owned = if !description.is_null() {
+            Some(CString::new(CStr::from_ptr(description).to_bytes()).unwrap_or_default())
+        } else {
+            None
+        };
+        (id_owned, name_owned, version_owned, desc_owned)
     };
-
-    let id_owned = unsafe { CString::from_raw(id as *mut c_char) };
-    let name_owned = unsafe { CString::from_raw(name as *mut c_char) };
-    let version_owned = unsafe { CString::from_raw(version as *mut c_char) };
-    let desc_owned = desc_cstr.map(|_d| unsafe { CString::from_raw(description as *mut c_char) });
 
     let meta = Box::new(FragmentMetadata {
         id: id_owned.into_raw(),

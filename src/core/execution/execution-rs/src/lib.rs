@@ -169,26 +169,25 @@ impl AdaptiveEngine {
     }
 
     pub fn wait_child(&self, pid: i32, block: bool) -> Result<Option<i32>, PhantomError> {
-        let mut status: i32 = 0;
-        let options = if block { 0 } else { libc::WNOHANG };
+        use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+        use nix::unistd::Pid;
 
-        // SAFETY: waitpid is async-signal-safe and only writes to `status` on success.
-        // The `status` variable is properly initialized and passed by mutable reference.
-        let waited = unsafe { libc::waitpid(pid, &mut status, options) };
+        let options = if block {
+            None
+        } else {
+            Some(WaitPidFlag::WNOHANG)
+        };
 
-        if waited < 0 {
-            // SAFETY: errno is thread-local and safe to read after a failed syscall.
-            let err = nix::errno::errno();
-            return Err(PhantomError::Internal(format!(
-                "waitpid failed for PID {}: errno {} ({})",
-                pid,
-                err,
-                std::io::Error::from_raw_os_error(err)
-            )));
-        }
-        if waited == 0 {
-            return Ok(None);
-        }
+        let status = match waitpid(Pid::from_raw(pid), options) {
+            Ok(WaitStatus::StillAlive) => return Ok(None),
+            Ok(ws) => ws,
+            Err(err) => {
+                return Err(PhantomError::Internal(format!(
+                    "waitpid failed for PID {}: errno {} ({})",
+                    pid, err as i32, err
+                )));
+            }
+        };
 
         // Release zygote slot if this was a zygote-spawned process
         if let Ok(mut zygote_pids) = self.zygote_pids.lock() {
@@ -213,13 +212,16 @@ impl AdaptiveEngine {
             }
         }
 
-        if libc::WIFEXITED(status) {
-            Ok(Some(libc::WEXITSTATUS(status)))
-        } else if libc::WIFSIGNALED(status) {
-            log::info!("Child {} killed by signal {}", pid, libc::WTERMSIG(status));
-            Ok(Some(-1))
-        } else {
-            Ok(Some(status))
+        match status {
+            WaitStatus::Exited(_, code) => Ok(Some(code)),
+            WaitStatus::Signaled(_, sig, _) => {
+                log::info!("Child {} killed by signal {}", pid, sig);
+                Ok(Some(-1))
+            }
+            WaitStatus::Stopped(_, sig) => Ok(Some(sig as i32)),
+            WaitStatus::Continued(_) => Ok(Some(0)),
+            WaitStatus::StillAlive => Ok(None),
+            _ => Ok(Some(-1)),
         }
     }
 

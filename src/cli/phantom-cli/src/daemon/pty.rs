@@ -12,16 +12,48 @@
 //! discipline and become real signals for the command.
 
 use anyhow::{Context, Result};
-use std::os::unix::io::{AsRawFd, RawFd};
+use nix::errno::Errno;
+use nix::unistd;
+use std::io::IsTerminal;
+use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 use super::{close_fds, read_message_with_fds, Message};
 
+const ZERO_WS: libc::winsize = libc::winsize {
+    ws_row: 0,
+    ws_col: 0,
+    ws_xpixel: 0,
+    ws_ypixel: 0,
+};
+
+fn openpty_owned(ws: &libc::winsize) -> Option<(OwnedFd, OwnedFd)> {
+    let mut master: RawFd = -1;
+    let mut slave: RawFd = -1;
+    // SAFETY: both out-parameters are valid; a null name/termios asks for
+    // defaults, and `ws` carries the terminal size.
+    let rc = unsafe {
+        libc::openpty(
+            &mut master,
+            &mut slave,
+            std::ptr::null_mut(),
+            std::ptr::null(),
+            ws,
+        )
+    };
+    if rc != 0 {
+        return None;
+    }
+    // SAFETY: openpty succeeded and returned two newly allocated, owned fds.
+    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
+    Some((master, slave))
+}
+
 /// A pty owned by the client, with the caller's terminal in raw mode.
 pub struct PtySession {
-    master: RawFd,
-    slave: RawFd,
-    saved: libc::termios,
+    master: Option<OwnedFd>,
+    slave: Option<OwnedFd>,
+    saved: Option<libc::termios>,
     raw: bool,
     last_ws: libc::winsize,
 }
@@ -37,42 +69,23 @@ impl PtySession {
         // output goes there. A tty on stdin with stdout redirected (`run ... >
         // file`) must keep the plain fd path, or the file would receive CRLF and
         // terminal escape sequences.
-        // SAFETY: isatty only inspects the descriptor.
-        if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1
-            || unsafe { libc::isatty(libc::STDOUT_FILENO) } != 1
-        {
+        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
             return None;
         }
 
-        // SAFETY: a zeroed winsize is a valid output buffer for TIOCGWINSZ.
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let mut ws = ZERO_WS;
         // SAFETY: stdin is a valid fd; a failure leaves the zeros in place.
         unsafe {
             libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws);
         }
 
-        let mut master: RawFd = -1;
-        let mut slave: RawFd = -1;
-        // SAFETY: both out-parameters are valid; a null name/termios asks for
-        // defaults, and `ws` carries the caller's size.
-        let rc = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                &ws,
-            )
-        };
-        if rc != 0 {
-            return None;
-        }
+        let (master, slave) = openpty_owned(&ws)?;
 
         // SAFETY: zeroed termios is a valid output buffer for tcgetattr.
         let mut saved: libc::termios = unsafe { std::mem::zeroed() };
         let mut raw = false;
-        // SAFETY: stdin is a terminal (checked by the caller); tcgetattr fills
-        // `saved` and cfmakeraw/tcsetattr operate on a copy of it.
+        // SAFETY: stdin is a terminal (checked above); tcgetattr fills `saved`
+        // and cfmakeraw/tcsetattr operate on a copy of it.
         unsafe {
             if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) == 0 {
                 let mut raw_mode = saved;
@@ -84,9 +97,9 @@ impl PtySession {
         }
 
         Some(Self {
-            master,
-            slave,
-            saved,
+            master: Some(master),
+            slave: Some(slave),
+            saved: raw.then_some(saved),
             raw,
             last_ws: ws,
         })
@@ -95,26 +108,13 @@ impl PtySession {
     /// Allocate a raw pseudo-terminal pair without requiring the current process
     /// to have a controlling terminal on stdin.
     pub fn open_raw(ws: Option<libc::winsize>) -> Option<Self> {
-        let ws = ws.unwrap_or_else(|| unsafe { std::mem::zeroed() });
-        let mut master: RawFd = -1;
-        let mut slave: RawFd = -1;
-        let rc = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                &ws,
-            )
-        };
-        if rc != 0 {
-            return None;
-        }
+        let ws = ws.unwrap_or(ZERO_WS);
+        let (master, slave) = openpty_owned(&ws)?;
 
         Some(Self {
-            master,
-            slave,
-            saved: unsafe { std::mem::zeroed() },
+            master: Some(master),
+            slave: Some(slave),
+            saved: None,
             raw: false,
             last_ws: ws,
         })
@@ -123,21 +123,19 @@ impl PtySession {
     /// Master descriptor.
     #[allow(dead_code)]
     pub fn master_fd(&self) -> RawFd {
-        self.master
+        self.master.as_ref().map_or(-1, AsRawFd::as_raw_fd)
     }
 
     /// Disarm the RAII close and return the (master, slave) descriptors.
     pub fn into_raw_parts(mut self) -> (RawFd, RawFd) {
-        let master = self.master;
-        let slave = self.slave;
-        self.master = -1;
-        self.slave = -1;
+        let master = self.master.take().map_or(-1, IntoRawFd::into_raw_fd);
+        let slave = self.slave.take().map_or(-1, IntoRawFd::into_raw_fd);
         (master, slave)
     }
 
     /// Descriptor to hand to the command (stdin, stdout and stderr).
     pub fn slave_fd(&self) -> RawFd {
-        self.slave
+        self.slave.as_ref().map_or(-1, AsRawFd::as_raw_fd)
     }
 
     /// Allocate a fresh pty after a failed attempt.
@@ -145,39 +143,14 @@ impl PtySession {
     /// The previous slave was handed to the daemon and closed here, so a retry
     /// has nothing left to send. The caller's terminal stays in raw mode.
     pub fn reopen(&mut self) -> bool {
-        if self.master >= 0 {
-            // SAFETY: this struct owns the descriptor.
-            unsafe {
-                libc::close(self.master);
-            }
-            self.master = -1;
-        }
-        if self.slave >= 0 {
-            // SAFETY: this struct owns the descriptor.
-            unsafe {
-                libc::close(self.slave);
-            }
-            self.slave = -1;
-        }
+        self.master = None;
+        self.slave = None;
 
-        let mut master: RawFd = -1;
-        let mut slave: RawFd = -1;
-        // SAFETY: both out-parameters are valid; `last_ws` holds the last size
-        // the caller's terminal reported.
-        let rc = unsafe {
-            libc::openpty(
-                &mut master,
-                &mut slave,
-                std::ptr::null_mut(),
-                std::ptr::null(),
-                &self.last_ws,
-            )
-        };
-        if rc != 0 {
+        let Some((master, slave)) = openpty_owned(&self.last_ws) else {
             return false;
-        }
-        self.master = master;
-        self.slave = slave;
+        };
+        self.master = Some(master);
+        self.slave = Some(slave);
         true
     }
 
@@ -186,13 +159,7 @@ impl PtySession {
     /// Without this the pty never reports EOF to the master, because one slave
     /// descriptor is always open in the client.
     pub fn close_slave(&mut self) {
-        if self.slave >= 0 {
-            // SAFETY: this struct owns the descriptor.
-            unsafe {
-                libc::close(self.slave);
-            }
-            self.slave = -1;
-        }
+        self.slave = None;
     }
 
     /// Pump the command's output to the caller and the caller's input back,
@@ -203,14 +170,15 @@ impl PtySession {
     /// buffer would otherwise block the command while everyone waits.
     pub fn proxy(&mut self, stream: &UnixStream) -> Result<Message> {
         let sock = stream.as_raw_fd();
+        let master = self.master_fd();
         let mut buf = [0u8; 8192];
-        let mut master_open = true;
+        let mut master_open = master >= 0;
         let mut stdin_open = true;
 
         loop {
             let mut pfds = [
                 libc::pollfd {
-                    fd: if master_open { self.master } else { -1 },
+                    fd: if master_open { master } else { -1 },
                     events: libc::POLLIN,
                     revents: 0,
                 },
@@ -256,44 +224,21 @@ impl PtySession {
 
             if master_open && pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
             {
-                // SAFETY: `buf` is writable for its whole length.
-                let n = unsafe {
-                    libc::read(
-                        self.master,
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        buf.len(),
-                    )
-                };
-                if n > 0 {
-                    write_all(libc::STDOUT_FILENO, &buf[..n as usize]);
-                } else {
-                    // EIO means every slave is closed: the command is gone.
-                    master_open = false;
+                match unistd::read(master, &mut buf) {
+                    Ok(n) if n > 0 => write_all(libc::STDOUT_FILENO, &buf[..n]),
+                    // EOF or EIO means every slave is closed: the command is gone.
+                    _ => master_open = false,
                 }
             }
 
             if stdin_open && pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                // SAFETY: `buf` is writable for its whole length.
-                let n = unsafe {
-                    libc::read(
-                        libc::STDIN_FILENO,
-                        buf.as_mut_ptr() as *mut libc::c_void,
-                        buf.len(),
-                    )
-                };
-                if n > 0 {
-                    if master_open {
-                        // SAFETY: writing `n` bytes from `buf` to the master.
-                        unsafe {
-                            libc::write(
-                                self.master,
-                                buf.as_ptr() as *const libc::c_void,
-                                n as usize,
-                            );
+                match unistd::read(libc::STDIN_FILENO, &mut buf) {
+                    Ok(n) if n > 0 => {
+                        if master_open {
+                            let _ = unistd::write(master, &buf[..n]);
                         }
                     }
-                } else {
-                    stdin_open = false;
+                    _ => stdin_open = false,
                 }
             }
         }
@@ -301,8 +246,10 @@ impl PtySession {
 
     /// Copy the caller's terminal size onto the pty when it changes.
     fn sync_window(&mut self) {
-        // SAFETY: zeroed winsize is a valid output buffer.
-        let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
+        let Some(master) = self.master.as_ref().map(AsRawFd::as_raw_fd) else {
+            return;
+        };
+        let mut ws = ZERO_WS;
         // SAFETY: stdin is a valid fd.
         if unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws) } != 0 {
             return;
@@ -312,7 +259,7 @@ impl PtySession {
         }
         // SAFETY: `ws` was filled by the kernel for this terminal.
         unsafe {
-            libc::ioctl(self.master, libc::TIOCSWINSZ, &ws);
+            libc::ioctl(master, libc::TIOCSWINSZ, &ws);
         }
         self.last_ws = ws;
     }
@@ -324,9 +271,12 @@ impl PtySession {
     /// (every slave closed), not for a fixed number of reads: a fixed count
     /// truncated anything larger than a few buffers.
     fn drain(&mut self, buf: &mut [u8]) {
+        let Some(master) = self.master.as_ref().map(AsRawFd::as_raw_fd) else {
+            return;
+        };
         loop {
             let mut pfd = libc::pollfd {
-                fd: self.master,
+                fd: master,
                 events: libc::POLLIN,
                 revents: 0,
             };
@@ -335,18 +285,10 @@ impl PtySession {
             if ready <= 0 {
                 return;
             }
-            // SAFETY: `buf` is writable for its whole length.
-            let n = unsafe {
-                libc::read(
-                    self.master,
-                    buf.as_mut_ptr() as *mut libc::c_void,
-                    buf.len(),
-                )
-            };
-            if n <= 0 {
-                return;
+            match unistd::read(master, buf) {
+                Ok(n) if n > 0 => write_all(libc::STDOUT_FILENO, &buf[..n]),
+                _ => return,
             }
-            write_all(libc::STDOUT_FILENO, &buf[..n as usize]);
         }
     }
 }
@@ -356,39 +298,26 @@ impl Drop for PtySession {
         // Restore the terminal before anything else: a panic or early return
         // must not leave the caller's shell in raw mode.
         if self.raw {
-            // SAFETY: `saved` was filled by tcgetattr on this fd.
-            unsafe {
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved);
+            if let Some(ref saved) = self.saved {
+                // SAFETY: `saved` was filled by tcgetattr on this fd.
+                unsafe {
+                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, saved);
+                }
             }
         }
-        if self.slave >= 0 {
-            // SAFETY: this struct owns the descriptor.
-            unsafe {
-                libc::close(self.slave);
-            }
-        }
-        if self.master >= 0 {
-            // SAFETY: this struct owns the descriptor.
-            unsafe {
-                libc::close(self.master);
-            }
-        }
+        // OwnedFd fields `slave` and `master` are closed automatically on drop.
     }
 }
 
 /// Write the whole buffer to a descriptor, retrying short writes and EINTR.
 fn write_all(fd: RawFd, mut data: &[u8]) {
     while !data.is_empty() {
-        // SAFETY: `data` is readable for its whole length.
-        let n = unsafe { libc::write(fd, data.as_ptr() as *const libc::c_void, data.len()) };
-        if n <= 0 {
-            let err = std::io::Error::last_os_error();
-            if n < 0 && err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return;
+        match unistd::write(fd, data) {
+            Ok(0) => return,
+            Ok(n) => data = &data[n..],
+            Err(Errno::EINTR) => continue,
+            Err(_) => return,
         }
-        data = &data[n as usize..];
     }
 }
 
@@ -401,7 +330,7 @@ pub struct RawTerminalGuard {
 
 impl RawTerminalGuard {
     pub fn enter() -> Option<Self> {
-        if unsafe { libc::isatty(libc::STDIN_FILENO) } != 1 {
+        if !std::io::stdin().is_terminal() {
             return None;
         }
         let mut saved: libc::termios = unsafe { std::mem::zeroed() };
