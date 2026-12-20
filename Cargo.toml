@@ -1,5 +1,5 @@
 [workspace]
-resolver = "2"
+resolver = "3"
 
 members = [
     # CLI
@@ -52,6 +52,8 @@ members = [
 # Release tags, `phantom --version` and the changelog
 # must all agree with this value.
 version = "3.1.0"
+edition = "2024"
+rust-version = "1.99.1"
 
 [workspace.dependencies]
 # Common dependencies
@@ -71,14 +73,11 @@ tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 nix = { version = "0.27", features = ["process", "sched", "mount"] }
 libc = "0.2"
 
-# File locking for atomic operations
-fs2 = "0.4"
 
 # Performance
 parking_lot = "0.12"
 crossbeam = "0.8"
 libloading = "0.8"
-num_cpus = "1.16"
 
 # Build tools
 cbindgen = "0.26"

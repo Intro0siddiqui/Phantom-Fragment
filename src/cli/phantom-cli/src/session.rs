@@ -107,7 +107,7 @@ impl SessionLock {
             .open(path)
             .with_context(|| format!("Failed to open session lock file: {:?}", path))?;
 
-        fs2::FileExt::lock_exclusive(&file)
+        file.lock()
             .with_context(|| format!("Failed to acquire session lock: {:?}", path))?;
 
         Ok(Self {
@@ -119,7 +119,7 @@ impl SessionLock {
 
 impl Drop for SessionLock {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.file);
+        let _ = self.file.unlock();
     }
 }
 

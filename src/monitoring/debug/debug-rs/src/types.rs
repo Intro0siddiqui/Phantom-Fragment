@@ -300,7 +300,9 @@ impl DebugInspector {
             }
         };
 
-        let cpu_cores = num_cpus::get();
+        let cpu_cores = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1);
         let cpu_freq = sys_info::cpu_speed()
             .map(|s| s as f64 / 1000.0)
             .unwrap_or(0.0);

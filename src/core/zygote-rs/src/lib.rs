@@ -16,7 +16,7 @@ const MAX_ITEMS: usize = 255;
 /// Wire protocol version marker; also the smallest valid message.
 const MIN_COMMAND_SIZE: usize = 17;
 
-extern "C" {
+unsafe extern "C" {
     fn phantom_zygote_pool_create(size: usize) -> i32;
     fn phantom_zygote_pool_destroy() -> i32;
     fn phantom_zygote_pool_refill() -> i32;

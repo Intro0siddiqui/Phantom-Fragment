@@ -1,7 +1,7 @@
 [package]
 name = "oci-registry-rs"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 description = "OCI Registry client for Phantom Fragment - pull and push container images"
 
 [dependencies]

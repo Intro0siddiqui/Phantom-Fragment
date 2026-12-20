@@ -1,7 +1,7 @@
 [package]
 name = "phantom-migrate"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 
 [lib]
 name = "phantom_migrate"

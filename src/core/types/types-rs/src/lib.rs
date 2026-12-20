@@ -80,7 +80,7 @@ pub const PHANTOM_ERROR_IO: i32 = -3;
 pub const PHANTOM_ERROR_SERIALIZATION: i32 = -4;
 pub const PHANTOM_ERROR_FRAGMENT_NOT_FOUND: i32 = -5;
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn phantom_container_new(
     id: *const c_char,
@@ -185,7 +185,7 @@ pub unsafe extern "C" fn phantom_container_new(
     Box::into_raw(container)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn phantom_container_free(container: *mut CContainer) {
     if container.is_null() {
@@ -230,7 +230,7 @@ pub unsafe extern "C" fn phantom_container_free(container: *mut CContainer) {
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn phantom_container_get_id(container: *const CContainer) -> *const c_char {
     if container.is_null() {
@@ -239,7 +239,7 @@ pub unsafe extern "C" fn phantom_container_get_id(container: *const CContainer) 
     unsafe { (*container).id }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn phantom_container_get_workdir(
     container: *const CContainer,
@@ -250,7 +250,7 @@ pub unsafe extern "C" fn phantom_container_get_workdir(
     unsafe { (*container).workdir }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn phantom_container_get_binds(
     container: *const CContainer,
@@ -276,7 +276,7 @@ pub struct CEnvPair {
     pub values: *const *const c_char,
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn phantom_container_get_env(
     container: *const CContainer,
@@ -310,7 +310,7 @@ pub unsafe extern "C" fn phantom_container_get_env(
 }
 
 // Error handling functions
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn create_phantom_error(
     code: i32,
@@ -328,7 +328,7 @@ pub unsafe extern "C" fn create_phantom_error(
     Box::into_raw(err)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn phantom_error_get_code(err: *const CPhantomError) -> i32 {
     if err.is_null() {
@@ -338,7 +338,7 @@ pub unsafe extern "C" fn phantom_error_get_code(err: *const CPhantomError) -> i3
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn phantom_error_get_message(err: *const CPhantomError) -> *const c_char {
     if err.is_null() {
@@ -348,7 +348,7 @@ pub unsafe extern "C" fn phantom_error_get_message(err: *const CPhantomError) ->
     }
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn phantom_error_free(err: *mut CPhantomError) {
     if err.is_null() {
@@ -363,7 +363,7 @@ pub unsafe extern "C" fn phantom_error_free(err: *mut CPhantomError) {
 }
 
 // FragmentMetadata FFI (simplified, assuming string fields)
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn phantom_fragment_metadata_new(
     id: *const c_char,
@@ -408,7 +408,7 @@ pub unsafe extern "C" fn phantom_fragment_metadata_new(
     Box::into_raw(meta)
 }
 
-#[no_mangle]
+#[unsafe(no_mangle)]
 #[allow(clippy::missing_safety_doc)]
 pub unsafe extern "C" fn phantom_fragment_metadata_free(meta: *mut FragmentMetadata) {
     if meta.is_null() {

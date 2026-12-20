@@ -3,7 +3,7 @@ use std::ops::{Deref, DerefMut};
 use std::os::raw::c_int;
 use std::ptr::NonNull;
 
-extern "C" {
+unsafe extern "C" {
     fn phantom_buffer_pool_create(buffer_size: usize, initial_capacity: usize) -> *mut c_void;
     fn phantom_buffer_pool_destroy(pool: *mut c_void);
     fn phantom_buffer_pool_get(pool: *mut c_void, out_len: *mut usize) -> *mut u8;
@@ -76,7 +76,7 @@ pub fn enable_ksm() -> Result<(), String> {
 }
 
 #[cfg(feature = "numa")]
-extern "C" {
+unsafe extern "C" {
     fn phantom_numa_available() -> c_int;
     fn phantom_numa_max_node() -> c_int;
     fn phantom_numa_bind_node(node: c_int) -> c_int;
@@ -118,11 +118,11 @@ impl NumaManager {
     /// - `size` matches the size used during allocation
     /// - The memory has not already been freed
     pub unsafe fn free(ptr: *mut c_void, size: usize) {
-        phantom_numa_free(ptr, size)
+        unsafe { phantom_numa_free(ptr, size) }
     }
 }
 
-extern "C" {
+unsafe extern "C" {
     fn phantom_set_cpu_affinity(cpu_ids: *const u32, len: usize) -> c_int;
 }
 

@@ -30,7 +30,7 @@ impl PoolLock {
             .with_context(|| format!("Failed to open lock file: {:?}", path))?;
 
         // Acquire exclusive lock
-        fs2::FileExt::lock_exclusive(&file)
+        file.lock()
             .with_context(|| format!("Failed to acquire lock: {:?}", path))?;
 
         Ok(Self {
@@ -42,7 +42,7 @@ impl PoolLock {
 
 impl Drop for PoolLock {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.file);
+        let _ = self.file.unlock();
     }
 }
 

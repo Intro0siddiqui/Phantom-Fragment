@@ -1,7 +1,7 @@
 [package]
 name = "phantom"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 
 [build-dependencies]
 cc = "1.0"
@@ -25,7 +25,6 @@ toml = "0.8"
 reqwest = { version = "0.11", features = ["json"] }
 nix = { version = "0.27", features = ["user", "signal", "process", "socket", "dir", "env", "fs"] }
 which = "6.0"
-fs2 = "0.4"
 ctrlc = { version = "3.4", features = ["termination"] }
 libc = "0.2"
 base64 = "0.21"

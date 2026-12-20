@@ -9,24 +9,19 @@ use types_rs::PhantomError;
 #[cfg(feature = "server")]
 pub mod server;
 
-lazy_static::lazy_static! {
-    static ref REGISTRY: Registry = Registry::new();
+static REGISTRY: std::sync::LazyLock<Registry> = std::sync::LazyLock::new(Registry::new);
 
-    static ref CONTAINER_COUNT: Gauge = Gauge::new(
-        "phantom_container_count",
-        "Number of active containers"
-    ).unwrap();
+static CONTAINER_COUNT: std::sync::LazyLock<Gauge> = std::sync::LazyLock::new(|| {
+    Gauge::new("phantom_container_count", "Number of active containers").unwrap()
+});
 
-    static ref MEMORY_USAGE: Gauge = Gauge::new(
-        "phantom_memory_usage_bytes",
-        "Total memory usage in bytes"
-    ).unwrap();
+static MEMORY_USAGE: std::sync::LazyLock<Gauge> = std::sync::LazyLock::new(|| {
+    Gauge::new("phantom_memory_usage_bytes", "Total memory usage in bytes").unwrap()
+});
 
-    static ref IO_OPS_TOTAL: IntCounter = IntCounter::new(
-        "phantom_io_ops_total",
-        "Total I/O operations performed"
-    ).unwrap();
-}
+static IO_OPS_TOTAL: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(|| {
+    IntCounter::new("phantom_io_ops_total", "Total I/O operations performed").unwrap()
+});
 
 /// Metrics Collector
 pub struct MetricsCollector {

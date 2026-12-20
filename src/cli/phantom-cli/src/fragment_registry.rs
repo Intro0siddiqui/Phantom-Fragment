@@ -69,7 +69,7 @@ impl RegistryLock {
             .open(path)
             .with_context(|| format!("Failed to open registry lock: {:?}", path))?;
 
-        fs2::FileExt::lock_exclusive(&file)
+        file.lock()
             .with_context(|| format!("Failed to acquire registry lock: {:?}", path))?;
 
         Ok(Self { file })
@@ -78,7 +78,7 @@ impl RegistryLock {
 
 impl Drop for RegistryLock {
     fn drop(&mut self) {
-        let _ = fs2::FileExt::unlock(&self.file);
+        let _ = self.file.unlock();
     }
 }
 

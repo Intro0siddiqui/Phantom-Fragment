@@ -1892,16 +1892,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "fs2"
-version = "0.4.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9564fc758e15025b46aa6643b1b77d047d1a56a1aea6e01002ac0c7026876213"
-dependencies = [
- "libc",
- "winapi",
-]
-
-[[package]]
 name = "futures"
 version = "0.3.34"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2568,7 +2558,6 @@ dependencies = [
  "metrics-rs",
  "network-rs",
  "nix 0.27.1",
- "num_cpus",
  "phantom-migrate",
  "policy-dsl-rs",
  "predicates",
@@ -2966,7 +2955,6 @@ name = "metrics-rs"
 version = "3.1.0"
 dependencies = [
  "actix-web",
- "lazy_static",
  "log",
  "prometheus",
  "serde",
@@ -3232,16 +3220,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "071dfc062690e90b734c0b2273ce72ad0ffa95f0c74596bc250dcfd960262841"
 dependencies = [
  "autocfg",
-]
-
-[[package]]
-name = "num_cpus"
-version = "1.17.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "91df4bbde75afed763b708b7eee1e8e7651e02d97f6d5dd763e89367e957b23b"
-dependencies = [
- "hermit-abi 0.5.3",
- "libc",
 ]
 
 [[package]]
@@ -3519,7 +3497,6 @@ dependencies = [
  "ctrlc",
  "env_logger",
  "execution-rs",
- "fs2",
  "health-rs",
  "hyper",
  "image-puller",
@@ -3595,7 +3572,6 @@ dependencies = [
  "futures",
  "libc",
  "nix 0.27.1",
- "num_cpus",
  "procfs",
  "regex",
  "serde",

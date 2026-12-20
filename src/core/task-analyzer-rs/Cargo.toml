@@ -1,7 +1,7 @@
 [package]
 name = "task-analyzer-rs"
 version.workspace = true
-edition = "2021"
+edition.workspace = true
 
 [dependencies]
 serde = { workspace = true }
