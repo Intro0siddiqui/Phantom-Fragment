@@ -137,7 +137,7 @@ pub fn exec(ctx: CommandContext, command: ProfileCommands) -> Result<()> {
             };
 
             if yaml {
-                println!("{}", serde_yaml::to_string(&profile_info)?);
+                println!("{}", serde_yaml_ng::to_string(&profile_info)?);
             } else if json {
                 println!("{}", serde_json::to_string_pretty(&profile_info)?);
             } else {

@@ -284,32 +284,31 @@ impl DebugInspector {
 
     /// Get system information (kernel, arch, CPU, memory)
     pub fn get_system_info(&self) -> crate::Result<SystemInfo> {
-        // Get OS release (kernel version)
-        let kernel = sys_info::os_release().unwrap_or_else(|_| "unknown".to_string());
-
-        // Get architecture using uname via nix
-        let arch = unsafe {
+        // Get kernel release and architecture from uname(2)
+        let (kernel, arch) = unsafe {
             let mut utsname = std::mem::MaybeUninit::<libc::utsname>::uninit();
             if libc::uname(utsname.as_mut_ptr()) == 0 {
                 let utsname = utsname.assume_init();
-                std::ffi::CStr::from_ptr(&utsname.machine as *const libc::c_char)
+                let release = std::ffi::CStr::from_ptr(utsname.release.as_ptr())
                     .to_string_lossy()
-                    .into_owned()
+                    .into_owned();
+                let machine = std::ffi::CStr::from_ptr(utsname.machine.as_ptr())
+                    .to_string_lossy()
+                    .into_owned();
+                (release, machine)
             } else {
-                "unknown".to_string()
+                ("unknown".to_string(), "unknown".to_string())
             }
         };
 
         let cpu_cores = std::thread::available_parallelism()
             .map(|n| n.get())
             .unwrap_or(1);
-        let cpu_freq = sys_info::cpu_speed()
-            .map(|s| s as f64 / 1000.0)
-            .unwrap_or(0.0);
 
-        // Get CPU model from /proc/cpuinfo
-        let cpu_model = std::fs::read_to_string("/proc/cpuinfo")
-            .ok()
+        // Get CPU model and frequency from /proc/cpuinfo
+        let cpuinfo = std::fs::read_to_string("/proc/cpuinfo").ok();
+        let cpu_model = cpuinfo
+            .as_deref()
             .and_then(|content| {
                 content
                     .lines()
@@ -318,8 +317,20 @@ impl DebugInspector {
                     .map(|s| s.trim().to_string())
             })
             .unwrap_or_else(|| "unknown".to_string());
+        let cpu_freq = cpuinfo
+            .as_deref()
+            .and_then(|content| {
+                content
+                    .lines()
+                    .find(|line| line.starts_with("cpu MHz"))
+                    .and_then(|line| line.split(':').nth(1))
+                    .and_then(|s| s.trim().parse::<f64>().ok())
+                    .map(|mhz| mhz / 1000.0)
+            })
+            .unwrap_or(0.0);
 
-        let mem_info = sys_info::mem_info().map_err(|e| {
+        use procfs::Current as _;
+        let mem_info = procfs::Meminfo::current().map_err(|e| {
             crate::DebugError::SystemCall(format!("Failed to get memory info: {}", e))
         })?;
 
@@ -332,11 +343,11 @@ impl DebugInspector {
                 model: cpu_model,
             },
             memory: MemoryInfo {
-                rss: mem_info.total * 1024,
-                vms: mem_info.avail * 1024,
+                rss: mem_info.mem_total,
+                vms: mem_info.mem_available.unwrap_or(mem_info.mem_free),
                 data: 0,
                 stack: 0,
-                swap: mem_info.swap_total * 1024,
+                swap: mem_info.swap_total,
                 page_faults: 0,
                 minor_faults: 0,
                 peak_rss: 0,
@@ -354,10 +365,12 @@ impl DebugInspector {
         let total_cpu_time_secs = self.get_total_cpu_time();
 
         // Get total memory usage
-        let mem_info = sys_info::mem_info().map_err(|e| {
+        use procfs::Current as _;
+        let mem_info = procfs::Meminfo::current().map_err(|e| {
             crate::DebugError::SystemCall(format!("Failed to get memory info: {}", e))
         })?;
-        let total_memory_bytes = (mem_info.total - mem_info.avail) * 1024;
+        let avail = mem_info.mem_available.unwrap_or(mem_info.mem_free);
+        let total_memory_bytes = mem_info.mem_total.saturating_sub(avail);
 
         // Get zygote pool info by scanning for zygote processes
         let zygote_pool = self.get_zygote_pool_info();

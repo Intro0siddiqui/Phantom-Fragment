@@ -107,7 +107,7 @@ impl PolicyCompiler {
 
     /// Load policy from YAML string
     pub fn load_yaml(&mut self, yaml: &str) -> Result<String, PhantomError> {
-        let policy: SecurityPolicy = serde_yaml::from_str(yaml)
+        let policy: SecurityPolicy = serde_yaml_ng::from_str(yaml)
             .map_err(|e| PhantomError::Internal(format!("YAML parse error: {}", e)))?;
 
         let name = policy.name.clone();

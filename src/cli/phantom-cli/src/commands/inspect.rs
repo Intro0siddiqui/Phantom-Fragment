@@ -65,7 +65,7 @@ pub fn exec(ctx: CommandContext, args: InspectArgs) -> Result<()> {
             if args.format == "json" {
                 println!("{}", serde_json::to_string_pretty(&inspect_data)?);
             } else if args.format == "yaml" {
-                println!("{}", serde_yaml::to_string(&inspect_data)?);
+                println!("{}", serde_yaml_ng::to_string(&inspect_data)?);
             } else {
                 println!("{}", "Fragment Details".cyan().bold());
                 println!("{}", "─".repeat(60).dimmed());

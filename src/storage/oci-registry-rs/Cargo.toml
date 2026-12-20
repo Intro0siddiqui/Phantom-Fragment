@@ -15,7 +15,7 @@ sha2 = "0.10"
 log = "0.4"
 thiserror = "1.0"
 home = "0.5"
-which = "4.4"
+which = { workspace = true }
 indicatif = "0.17"
 chrono = { version = "0.4", features = ["serde"] }
 types-rs = { path = "../../core/types/types-rs" }
@@ -23,6 +23,6 @@ types-rs = { path = "../../core/types/types-rs" }
 # Password security
 argon2 = "0.5"
 zeroize = "1.7"
-keyring = "2.3"
+keyring = { workspace = true }
 aes-gcm = "0.10"
 rand = "0.8"

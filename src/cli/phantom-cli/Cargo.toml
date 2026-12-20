@@ -16,15 +16,15 @@ tokio = { version = "1.32", features = ["full"] }
 tokio-stream = { version = "0.1", features = ["io-util"] }
 anyhow = "1.0"
 log = "0.4"
-env_logger = "0.10"
+env_logger = { workspace = true }
 colored = "2.0"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-serde_yaml = "0.9"
+serde_yaml_ng = { workspace = true }
 toml = "0.8"
 reqwest = { version = "0.11", features = ["json"] }
 nix = { version = "0.27", features = ["user", "signal", "process", "socket", "dir", "env", "fs"] }
-which = "6.0"
+which = { workspace = true }
 ctrlc = { version = "3.4", features = ["termination"] }
 libc = "0.2"
 base64 = "0.21"
@@ -43,7 +43,7 @@ debug-rs = { path = "../../monitoring/debug/debug-rs", package = "phantom-debug"
 rpassword = "7.0"
 argon2 = "0.5"
 zeroize = "1.7"
-keyring = "2.3"
+keyring = { workspace = true }
 aes-gcm = "0.10"
 rand = "0.8"
 sha2 = "0.10"
