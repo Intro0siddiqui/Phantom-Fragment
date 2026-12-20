@@ -277,6 +277,18 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         .get_profile(&profile_name)
         .and_then(|p| p.to_hardware_profile());
 
+    if app_config.security.memory_limit_mb == Some(0) {
+        anyhow::bail!("security.memory_limit_mb must be greater than 0");
+    }
+    if let Some(cpu_quota) = app_config.security.cpu_quota {
+        if !cpu_quota.is_finite() || cpu_quota <= 0.0 {
+            anyhow::bail!(
+                "security.cpu_quota must be a finite positive number (got {})",
+                cpu_quota
+            );
+        }
+    }
+
     let security_policy = if let Some(p) = app_config.get_profile(&profile_name) {
         let mut rules = vec![];
         if let Some(config_rules) = &p.seccomp_rules {
@@ -295,12 +307,15 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             capabilities: vec![],
             cgroups: CgroupPolicy {
                 pids_limit: app_config.security.pids_limit,
-                memory_limit_mb: None,
-                cpu_quota: None,
+                memory_limit_mb: app_config.security.memory_limit_mb,
+                cpu_quota: app_config.security.cpu_quota,
                 io_limits: None,
             },
         })
-    } else if app_config.security.pids_limit.is_some() {
+    } else if app_config.security.pids_limit.is_some()
+        || app_config.security.memory_limit_mb.is_some()
+        || app_config.security.cpu_quota.is_some()
+    {
         Some(SecurityPolicy {
             name: "default-policy".to_string(),
             bpf_programs: vec![],
@@ -308,8 +323,8 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             capabilities: vec![],
             cgroups: CgroupPolicy {
                 pids_limit: app_config.security.pids_limit,
-                memory_limit_mb: None,
-                cpu_quota: None,
+                memory_limit_mb: app_config.security.memory_limit_mb,
+                cpu_quota: app_config.security.cpu_quota,
                 io_limits: None,
             },
         })

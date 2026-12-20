@@ -1219,6 +1219,10 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
     Ok(())
 }
 
+/// Maximum number of pipelined `Exec` frames queued in the warm mother while
+/// a child process is executing.
+const MAX_PENDING_EXECS: usize = 64;
+
 /// Serve exec requests from the daemon forever.
 ///
 /// The mother is already chrooted, namespaced, Landlocked, capability-dropped
@@ -1563,7 +1567,23 @@ fn wait_for_child_with_pidfd(
             // Buffer pipelined Exec frames (and their stdio fds) for FIFO
             // execution once the current child exits.
             Ok(msg) if msg.msg_type == MessageType::Exec => {
-                pending_execs.push_back((msg, fds));
+                if pending_execs.len() >= MAX_PENDING_EXECS {
+                    close_fds(&fds);
+                    let req_id = parse_exec_request_with_id(&msg.payload)
+                        .ok()
+                        .and_then(|(_, id)| id);
+                    let response = ExecResponse {
+                        exit_code: 127,
+                        pid: 0,
+                        error: Some("warm mother pending exec queue full".to_string()),
+                    };
+                    let mut writer = stream;
+                    if write_exec_response_with_id(&mut writer, &response, req_id).is_err() {
+                        return 127;
+                    }
+                } else {
+                    pending_execs.push_back((msg, fds));
+                }
             }
             Ok(_) => {
                 close_fds(&fds);

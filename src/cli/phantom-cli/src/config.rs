@@ -76,6 +76,10 @@ pub struct Config {
 #[derive(Debug, Deserialize, Default, Clone)]
 pub struct SecurityConfig {
     pub pids_limit: Option<u32>,
+    #[serde(default)]
+    pub memory_limit_mb: Option<u64>,
+    #[serde(default)]
+    pub cpu_quota: Option<f32>,
 }
 
 #[derive(Debug, Deserialize, Serialize, Clone)]
@@ -194,6 +198,12 @@ impl Config {
         // Merge security config
         if user_config.security.pids_limit.is_some() {
             self.security.pids_limit = user_config.security.pids_limit;
+        }
+        if user_config.security.memory_limit_mb.is_some() {
+            self.security.memory_limit_mb = user_config.security.memory_limit_mb;
+        }
+        if user_config.security.cpu_quota.is_some() {
+            self.security.cpu_quota = user_config.security.cpu_quota;
         }
     }
 
