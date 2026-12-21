@@ -24,6 +24,9 @@ const TIOCSCTTY: usize = 0x540E;
 
 const AT_EMPTY_PATH: usize = 0x1000;
 const MOUNT_ATTR_RDONLY: u64 = 0x00000001;
+const O_CLOEXEC: usize = 0o2000000;
+const F_SETFD: usize = 2;
+const FD_CLOEXEC: usize = 1;
 
 fn sysErr(ret: usize) ?c_int {
     const signed: isize = @bitCast(ret);
@@ -212,4 +215,31 @@ export fn phantom_mount_setattr_rdonly(dirfd: c_int) c_int {
 export fn phantom_exit_raw(code: c_int) noreturn {
     _ = linux.syscall1(.exit_group, @as(usize, @bitCast(@as(isize, code))));
     unreachable;
+}
+
+/// Set `FD_CLOEXEC` on `fd` via `fcntl(F_SETFD, FD_CLOEXEC)`.
+/// Returns 0 on success or negative `-errno` on failure.
+export fn phantom_set_cloexec(fd: c_int) c_int {
+    if (fd < 0) return -9; // -EBADF
+    if (sysErr(linux.syscall3(.fcntl, @as(usize, @intCast(fd)), F_SETFD, FD_CLOEXEC))) |err| {
+        return err;
+    }
+    return 0;
+}
+
+/// Duplicate `old_fd` onto `new_fd` with `O_CLOEXEC` atomically via `dup3(2)`.
+/// If `old_fd == new_fd`, sets `FD_CLOEXEC` in place.
+/// Returns 0 on success or negative `-errno` on failure.
+export fn phantom_dup_cloexec(old_fd: c_int, new_fd: c_int) c_int {
+    if (old_fd < 0 or new_fd < 0) return -9; // -EBADF
+    if (old_fd == new_fd) return phantom_set_cloexec(old_fd);
+    if (sysErr(linux.syscall3(
+        .dup3,
+        @as(usize, @intCast(old_fd)),
+        @as(usize, @intCast(new_fd)),
+        O_CLOEXEC,
+    ))) |err| {
+        return err;
+    }
+    return 0;
 }

@@ -17,6 +17,8 @@ unsafe extern "C" {
     fn phantom_pidfd_open(pid: c_int, flags: c_uint) -> c_int;
     fn phantom_chroot_chdir(path: *const std::ffi::c_char) -> c_int;
     fn phantom_mount_setattr_rdonly(dirfd: c_int) -> c_int;
+    fn phantom_set_cloexec(fd: c_int) -> c_int;
+    fn phantom_dup_cloexec(old_fd: c_int, new_fd: c_int) -> c_int;
     fn phantom_exit_raw(code: c_int) -> !;
 }
 
@@ -104,6 +106,20 @@ pub fn mount_setattr_rdonly(dirfd: RawFd) -> Result<(), i32> {
     // SAFETY: `mount_setattr(2)` operates on `dirfd` with AT_EMPTY_PATH and a
     // stack-allocated `mount_attr` struct inside `kernel.zig`.
     let rc = unsafe { phantom_mount_setattr_rdonly(dirfd as c_int) };
+    if rc == 0 { Ok(()) } else { Err(-rc) }
+}
+
+/// Set `FD_CLOEXEC` on `fd` via `fcntl(F_SETFD, FD_CLOEXEC)`.
+pub fn set_cloexec(fd: RawFd) -> Result<(), i32> {
+    // SAFETY: invokes fcntl(F_SETFD, FD_CLOEXEC) on `fd`.
+    let rc = unsafe { phantom_set_cloexec(fd as c_int) };
+    if rc == 0 { Ok(()) } else { Err(-rc) }
+}
+
+/// Duplicate `old_fd` onto `new_fd` with `O_CLOEXEC` atomically via `dup3(2)`.
+pub fn dup_cloexec(old_fd: RawFd, new_fd: RawFd) -> Result<(), i32> {
+    // SAFETY: invokes dup3(old_fd, new_fd, O_CLOEXEC) (or F_SETFD when equal).
+    let rc = unsafe { phantom_dup_cloexec(old_fd as c_int, new_fd as c_int) };
     if rc == 0 { Ok(()) } else { Err(-rc) }
 }
 

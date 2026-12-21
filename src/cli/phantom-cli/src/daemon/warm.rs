@@ -925,40 +925,32 @@ fn prepare_namespaces(setup: &MotherSetup) -> Result<()> {
     // Open the host's /dev/null before the root switch: the image is not
     // guaranteed to have one, and every exec child redirects 0/1/2 from it.
     // The fixed fd number keeps the loop free of bookkeeping.
-    // SAFETY: open(2) with a valid C string and flags.
-    let null_fd = unsafe { libc::open(c"/dev/null".as_ptr(), libc::O_RDWR | libc::O_CLOEXEC) };
-    if null_fd < 0 {
+    let null_fd = nix::fcntl::open(
+        c"/dev/null",
+        nix::fcntl::OFlag::O_RDWR | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .map_err(|e| anyhow::anyhow!("Failed to open /dev/null: {}", e))?;
+    if null_fd.as_raw_fd() == MOTHER_DEVNULL_FD {
+        let _ = null_fd.into_raw_fd();
+    } else if let Err(errno) = kernel_rs::dup_cloexec(null_fd.as_raw_fd(), MOTHER_DEVNULL_FD) {
         anyhow::bail!(
-            "Failed to open /dev/null: {}",
-            std::io::Error::last_os_error()
+            "Failed to move /dev/null to fd {}: errno {}",
+            MOTHER_DEVNULL_FD,
+            errno
         );
-    }
-    if null_fd != MOTHER_DEVNULL_FD {
-        // SAFETY: dup2 with valid descriptors; close the temporary duplicate.
-        unsafe {
-            if libc::dup2(null_fd, MOTHER_DEVNULL_FD) < 0 {
-                anyhow::bail!(
-                    "Failed to move /dev/null to fd {}: {}",
-                    MOTHER_DEVNULL_FD,
-                    std::io::Error::last_os_error()
-                );
-            }
-            libc::close(null_fd);
-            libc::fcntl(MOTHER_DEVNULL_FD, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
     }
 
     // Join the cgroup the parent created. The path is precomputed so the
     // child does not have to format a string before the sandbox is applied.
-    if let Some(ref procs) = setup.cgroup_procs {
-        // SAFETY: open(2) with a valid C string; write "0" (self) to cgroup.procs.
-        unsafe {
-            let fd = libc::open(procs.as_ptr(), libc::O_WRONLY | libc::O_CLOEXEC);
-            if fd >= 0 {
-                libc::write(fd, b"0".as_ptr().cast(), 1);
-                libc::close(fd);
-            }
-        }
+    if let Some(ref procs) = setup.cgroup_procs
+        && let Ok(fd) = nix::fcntl::open(
+            procs.as_c_str(),
+            nix::fcntl::OFlag::O_WRONLY | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )
+    {
+        let _ = nix::unistd::write(&fd, b"0");
     }
 
     // ENFORCE NAMESPACE PURITY
@@ -1831,32 +1823,27 @@ fn spawn_mother_process(
 
     let mother_pid = match unsafe { fork() } {
         Ok(ForkResult::Child) => {
-            unsafe {
-                libc::close(daemon_fd);
-                if let Some(lfd) = listener_fd
-                    && lfd != MOTHER_SOCKET_FD
-                    && lfd != mother_fd
-                {
-                    libc::close(lfd);
-                }
+            let _ = nix::unistd::close(daemon_fd);
+            if let Some(lfd) = listener_fd
+                && lfd != MOTHER_SOCKET_FD
+                && lfd != mother_fd
+            {
+                let _ = nix::unistd::close(lfd);
             }
             if mother_fd != MOTHER_SOCKET_FD {
-                unsafe {
-                    if libc::dup2(mother_fd, MOTHER_SOCKET_FD) < 0 {
-                        libc::_exit(127);
-                    }
-                    libc::close(mother_fd);
+                if kernel_rs::dup_cloexec(mother_fd, MOTHER_SOCKET_FD).is_err() {
+                    kernel_rs::exit_raw(127);
                 }
+                let _ = nix::unistd::close(mother_fd);
+            } else {
+                let _ = kernel_rs::set_cloexec(MOTHER_SOCKET_FD);
             }
             close_inherited_fds(MOTHER_SOCKET_FD);
-            unsafe {
-                libc::fcntl(MOTHER_SOCKET_FD, libc::F_SETFD, libc::FD_CLOEXEC);
-                // Do not set PR_SET_PDEATHSIG here: in multithreaded daemon,
-                // PDEATHSIG fires when the creating thread terminates, killing
-                // the mother prematurely. Socket EOF handles daemon death cleanly.
-                if libc::getppid() == 1 {
-                    libc::_exit(127);
-                }
+            // Do not set PR_SET_PDEATHSIG here: in multithreaded daemon,
+            // PDEATHSIG fires when the creating thread terminates, killing
+            // the mother prematurely. Socket EOF handles daemon death cleanly.
+            if nix::unistd::getppid().as_raw() == 1 {
+                kernel_rs::exit_raw(127);
             }
             sandbox_mother(config, &mother_setup)
         }
