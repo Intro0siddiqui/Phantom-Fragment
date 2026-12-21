@@ -433,12 +433,6 @@ impl DebugInspector {
             }
         }
 
-        // Default fallback if no zygote processes found
-        if total == 0 {
-            total = 4;
-            available = 4;
-        }
-
         ZygotePoolInfo { available, total }
     }
 

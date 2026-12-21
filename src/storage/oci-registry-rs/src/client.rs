@@ -264,6 +264,13 @@ impl RegistryClient {
                 .await
                 .map_err(RegistryError::Network)?;
 
+            if !platform_response.status().is_success() {
+                return Err(RegistryError::Other(format!(
+                    "Failed to fetch platform manifest: {}",
+                    platform_response.status()
+                )));
+            }
+
             let platform_bytes = platform_response
                 .bytes()
                 .await

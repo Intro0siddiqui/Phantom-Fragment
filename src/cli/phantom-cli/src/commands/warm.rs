@@ -516,6 +516,9 @@ async fn run_benchmark(iterations: usize, size: usize) -> Result<()> {
     if iterations == 0 {
         anyhow::bail!("--iterations must be at least 1");
     }
+    if size == 0 {
+        anyhow::bail!("--size must be at least 1");
+    }
     use zygote_rs::ZygotePool;
 
     print_header("Zygote Pool Warm Up");

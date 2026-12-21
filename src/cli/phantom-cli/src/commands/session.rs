@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crate::commands::CommandContext;
 use crate::daemon::{attach_session, exec_session_in_daemon, ExecRequest, PROFILE_ENV};
-use crate::fragment_pool::FragmentPool;
+use crate::fragment_pool::{pool_dir, FragmentPool};
 use crate::session::{session_is_alive, SessionState, SessionStore};
 
 #[derive(clap::Subcommand, Clone, Debug)]
@@ -263,9 +263,7 @@ pub fn kill(name: &str) -> Result<()> {
         let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
     }
 
-    let pool_path = crate::config::PhantomPaths::new()
-        .fragment_pools()
-        .join(&meta.image);
+    let pool_path = pool_dir(&meta.image);
     if let Ok(mut pool) = FragmentPool::load_from_path(&pool_path) {
         let _ = pool.release_session_pid(meta.daemon_pid, name);
     }

@@ -77,7 +77,7 @@ pub fn exec(ctx: CommandContext<'_>, args: RestartArgs) -> anyhow::Result<()> {
 
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs();
 
             registry.update_status(&args.name, FragmentStatus::Running)?;

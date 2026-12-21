@@ -163,7 +163,7 @@ impl FragmentProfiler {
 
         let utime = stat.utime;
         let stime = stat.stime;
-        let clock_ticks = 100;
+        let clock_ticks = procfs::ticks_per_second();
         let total_time = (utime + stime) * 1000 / clock_ticks;
 
         let rss_pages = stat.rss;

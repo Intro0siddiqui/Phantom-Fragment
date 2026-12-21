@@ -139,8 +139,9 @@ impl FragmentInspector {
             if sensitive.iter().any(|s| key_upper.contains(s)) {
                 println!("  {}: [REDACTED]", key);
             } else {
-                let truncated = if value.len() > 50 {
-                    format!("{}...", &value[..47])
+                let truncated = if value.chars().count() > 50 {
+                    let prefix: String = value.chars().take(47).collect();
+                    format!("{}...", prefix)
                 } else {
                     value.clone()
                 };
@@ -237,7 +238,8 @@ impl FragmentInspector {
                 for task in tasks.flatten() {
                     if let Ok(task_stat) = task.stat() {
                         // Try to collect stack trace from /proc/[pid]/task/[tid]/stack
-                        let stack = Self::collect_thread_stack(task_stat.pid).unwrap_or_default();
+                        let stack =
+                            Self::collect_thread_stack(pid, task_stat.pid).unwrap_or_default();
 
                         let thread = ThreadInfo {
                             id: task_stat.pid,
@@ -259,8 +261,8 @@ impl FragmentInspector {
         Ok(())
     }
 
-    fn collect_thread_stack(tid: i32) -> Result<Vec<u8>> {
-        let stack_path = format!("/proc/{}/task/{}/stack", tid / 1000, tid);
+    fn collect_thread_stack(pid: i32, tid: i32) -> Result<Vec<u8>> {
+        let stack_path = format!("/proc/{}/task/{}/stack", pid, tid);
         if let Ok(content) = std::fs::read_to_string(&stack_path) {
             // Return first 256 bytes of stack trace as raw data
             let bytes = content.as_bytes();
@@ -582,13 +584,16 @@ impl FragmentInspector {
             _ => "UNKNOWN",
         };
 
-        // Parse queue sizes
-        let queue_parts: Vec<&str> = parts[4].split('/').collect();
+        // Parse queue sizes (tx_queue:rx_queue in hex)
+        let queue_parts: Vec<&str> = parts[4].split(':').collect();
         let send_queue = queue_parts
             .first()
-            .and_then(|s| s.parse().ok())
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
             .unwrap_or(0);
-        let recv_queue = queue_parts.get(1).and_then(|s| s.parse().ok()).unwrap_or(0);
+        let recv_queue = queue_parts
+            .get(1)
+            .and_then(|s| u32::from_str_radix(s, 16).ok())
+            .unwrap_or(0);
 
         Some(NetworkConnection {
             protocol: "tcp".to_string(),

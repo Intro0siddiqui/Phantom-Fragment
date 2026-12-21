@@ -168,18 +168,21 @@ pub unsafe extern "C" fn phantom_container_new(
     });
 
     if let Some(binds_vec) = binds_opt {
-        container.binds = binds_vec.as_ptr();
-        container.binds_len = binds_vec.len();
-        // Prevent drop of Vec to leak the pointers
-        core::mem::forget(binds_vec);
+        if !binds_vec.is_empty() {
+            let boxed = binds_vec.into_boxed_slice();
+            container.binds_len = boxed.len();
+            container.binds = Box::into_raw(boxed) as *const *const c_char;
+        }
     }
 
     if let Some((keys_vec, values_vec)) = env_opt {
-        container.env_keys = keys_vec.as_ptr();
-        container.env_values = values_vec.as_ptr();
-        container.env_len = keys_vec.len();
-        core::mem::forget(keys_vec);
-        core::mem::forget(values_vec);
+        if !keys_vec.is_empty() {
+            let keys_box = keys_vec.into_boxed_slice();
+            let values_box = values_vec.into_boxed_slice();
+            container.env_len = keys_box.len();
+            container.env_keys = Box::into_raw(keys_box) as *const *const c_char;
+            container.env_values = Box::into_raw(values_box) as *const *const c_char;
+        }
     }
 
     Box::into_raw(container)
@@ -205,20 +208,25 @@ pub unsafe extern "C" fn phantom_container_free(container: *mut CContainer) {
 
         // Free binds
         if cont.binds_len > 0 && !cont.binds.is_null() {
-            for i in 0..cont.binds_len {
-                let ptr = *cont.binds.add(i);
+            let slice_ptr =
+                ptr::slice_from_raw_parts_mut(cont.binds as *mut *const c_char, cont.binds_len);
+            let binds = Box::from_raw(slice_ptr);
+            for &ptr in binds.iter() {
                 if !ptr.is_null() {
                     drop(CString::from_raw(ptr as *mut c_char));
                 }
             }
-            // The vec was forgotten, so no need to drop
         }
 
         // Free env keys and values
         if cont.env_len > 0 && !cont.env_keys.is_null() && !cont.env_values.is_null() {
-            for i in 0..cont.env_len {
-                let key_ptr = *cont.env_keys.add(i);
-                let value_ptr = *cont.env_values.add(i);
+            let keys_ptr =
+                ptr::slice_from_raw_parts_mut(cont.env_keys as *mut *const c_char, cont.env_len);
+            let values_ptr =
+                ptr::slice_from_raw_parts_mut(cont.env_values as *mut *const c_char, cont.env_len);
+            let keys = Box::from_raw(keys_ptr);
+            let values = Box::from_raw(values_ptr);
+            for (&key_ptr, &value_ptr) in keys.iter().zip(values.iter()) {
                 if !key_ptr.is_null() {
                     drop(CString::from_raw(key_ptr as *mut c_char));
                 }

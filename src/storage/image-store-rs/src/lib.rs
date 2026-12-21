@@ -260,7 +260,7 @@ impl ImageStore {
 
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         let mut removed = Vec::new();
@@ -291,7 +291,7 @@ impl ImageStore {
         if let Some(meta) = self.metadata.get_mut(reference) {
             meta.last_accessed = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs();
             meta.access_count += 1;
             self.dirty = true;
@@ -316,7 +316,7 @@ impl ImageStore {
     ) -> Result<PathBuf> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         let meta = ImageMetadata {

@@ -779,14 +779,15 @@ async fn search_registry(registry: &str, query: &str, limit: usize) -> Result<Ve
         .build()
         .context("Failed to create HTTP client")?;
 
-    let url = match registry {
-        "docker.io" => format!(
-            "https://hub.docker.com/v2/search/repositories/?query={}&page_size={}",
-            query, limit
+    let limit_str = limit.to_string();
+    let (url, query_params) = match registry {
+        "docker.io" => (
+            "https://hub.docker.com/v2/search/repositories/",
+            vec![("query", query), ("page_size", limit_str.as_str())],
         ),
-        "ghcr.io" => format!(
-            "https://ghcr.io/api/v2/search?q={}&per_page={}",
-            query, limit
+        "ghcr.io" => (
+            "https://ghcr.io/api/v2/search",
+            vec![("q", query), ("per_page", limit_str.as_str())],
         ),
         _ => {
             // Generic OCI registry search (not all support search)
@@ -794,7 +795,7 @@ async fn search_registry(registry: &str, query: &str, limit: usize) -> Result<Ve
         }
     };
 
-    let response = client.get(&url).send().await?;
+    let response = client.get(url).query(&query_params).send().await?;
 
     if !response.status().is_success() {
         return Err(anyhow::anyhow!("Search failed: {}", response.status()));

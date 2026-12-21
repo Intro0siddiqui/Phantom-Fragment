@@ -191,9 +191,9 @@ impl DebuggerBackend for GDBBackend {
     }
 
     async fn detach(&mut self) -> Result<()> {
-        if let Some(ref mut child) = self.child {
+        if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
-            self.child = None;
+            let _ = child.wait().await;
         }
         Ok(())
     }
@@ -297,9 +297,9 @@ impl DebuggerBackend for DelveBackend {
     }
 
     async fn detach(&mut self) -> Result<()> {
-        if let Some(ref mut child) = self.child {
+        if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
-            self.child = None;
+            let _ = child.wait().await;
         }
         Ok(())
     }

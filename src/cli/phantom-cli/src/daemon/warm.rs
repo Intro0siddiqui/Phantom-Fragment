@@ -2831,8 +2831,6 @@ fn handle_session_exec(
         exit_code: None,
         freeze_after: request.freeze_after,
     };
-    SessionStore::create(meta)?;
-
     let ring_buffer = Arc::new(Mutex::new(RingBuffer::new(RING_BUFFER_CAPACITY)));
     let (client_relay_daemon, client_relay_client) = if !request.detach {
         let (d, c) = UnixStream::pair()?;
@@ -2871,6 +2869,12 @@ fn handle_session_exec(
         let mut sessions = state.active_sessions.lock().unwrap();
         if sessions.len() >= state.config.max_sessions {
             mother_guard.cgroup = active.mother_cgroup.take();
+            drop(sessions);
+            drop(mother_guard);
+            crate::layer::remove(&crate::layer::session_layer_dir(
+                &state.config.layers_path,
+                session_name,
+            ));
             anyhow::bail!(
                 "Daemon active session capacity reached (max {})",
                 state.config.max_sessions
@@ -2878,9 +2882,24 @@ fn handle_session_exec(
         }
         if sessions.contains_key(session_name) {
             mother_guard.cgroup = active.mother_cgroup.take();
+            drop(sessions);
+            drop(mother_guard);
             anyhow::bail!("Session '{}' already exists and is active", session_name);
         }
         sessions.insert(session_name.to_string(), active);
+    }
+
+    if let Err(e) = SessionStore::create(meta) {
+        let removed = state.active_sessions.lock().unwrap().remove(session_name);
+        if let Some(mut s) = removed {
+            mother_guard.cgroup = s.mother_cgroup.take();
+        }
+        drop(mother_guard);
+        crate::layer::remove(&crate::layer::session_layer_dir(
+            &state.config.layers_path,
+            session_name,
+        ));
+        return Err(e);
     }
 
     // Ownership of mother_pid and mother_cgroup has moved into active_sessions.
@@ -3718,7 +3737,14 @@ fn handle_get_metrics(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Resu
     payload.push(if response.cgroup_active { 1 } else { 0 });
 
     let prometheus_bytes = response.prometheus_metrics.as_bytes();
-    payload.extend_from_slice(&(prometheus_bytes.len() as u16).to_le_bytes());
+    let prometheus_len = u16::try_from(prometheus_bytes.len()).map_err(|_| {
+        anyhow::anyhow!(
+            "Metrics payload too large for wire format: {} bytes (max {})",
+            prometheus_bytes.len(),
+            u16::MAX
+        )
+    })?;
+    payload.extend_from_slice(&prometheus_len.to_le_bytes());
     payload.extend_from_slice(prometheus_bytes);
 
     let msg = Message::new(MessageType::MetricsResponse, payload);
@@ -4435,6 +4461,11 @@ fn validate_exec_request(request: &ExecRequest) -> Result<()> {
             anyhow::bail!("Working directory too long: {} bytes", cwd.len());
         }
     }
+    if let Some(ref session) = request.session {
+        if session.len() > u16::MAX as usize {
+            anyhow::bail!("Session name too long: {} bytes", session.len());
+        }
+    }
     Ok(())
 }
 
@@ -4446,15 +4477,26 @@ fn encode_exec_response(response: &ExecResponse) -> Vec<u8> {
 /// Encode an `ExecResponse` payload with an optional trailing 8-byte `req_id`
 /// for internal daemon↔mother pipelined demultiplexing.
 fn encode_exec_response_with_id(response: &ExecResponse, req_id: Option<u64>) -> Vec<u8> {
+    let error_bytes = response.error.as_ref().map(|error| {
+        let bytes = error.as_bytes();
+        if bytes.len() > u16::MAX as usize {
+            let mut end = u16::MAX as usize;
+            while end > 0 && (bytes[end] & 0xC0) == 0x80 {
+                end -= 1;
+            }
+            &bytes[..end]
+        } else {
+            bytes
+        }
+    });
     let extra = if req_id.is_some() { 8 } else { 0 };
-    let mut payload =
-        Vec::with_capacity(10 + response.error.as_ref().map(|e| e.len()).unwrap_or(0) + extra);
+    let mut payload = Vec::with_capacity(10 + error_bytes.map(|b| b.len()).unwrap_or(0) + extra);
     payload.extend_from_slice(&response.exit_code.to_le_bytes());
     payload.extend_from_slice(&response.pid.to_le_bytes());
 
-    if let Some(ref error) = response.error {
-        payload.extend_from_slice(&(error.len() as u16).to_le_bytes());
-        payload.extend_from_slice(error.as_bytes());
+    if let Some(bytes) = error_bytes {
+        payload.extend_from_slice(&(bytes.len() as u16).to_le_bytes());
+        payload.extend_from_slice(bytes);
     } else {
         payload.extend_from_slice(&0u16.to_le_bytes());
     }

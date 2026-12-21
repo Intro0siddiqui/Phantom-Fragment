@@ -205,7 +205,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: CreateArgs) -> anyhow::Result<(
 
             let now = SystemTime::now()
                 .duration_since(UNIX_EPOCH)
-                .unwrap()
+                .unwrap_or_default()
                 .as_secs();
 
             let fragment_info = FragmentInfo {

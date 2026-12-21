@@ -9,7 +9,15 @@ use types_rs::PhantomError;
 #[cfg(feature = "server")]
 pub mod server;
 
-static REGISTRY: std::sync::LazyLock<Registry> = std::sync::LazyLock::new(Registry::new);
+static REGISTRY: std::sync::LazyLock<Registry> = std::sync::LazyLock::new(|| {
+    let registry = Registry::new();
+    registry
+        .register(Box::new(CONTAINER_COUNT.clone()))
+        .unwrap();
+    registry.register(Box::new(MEMORY_USAGE.clone())).unwrap();
+    registry.register(Box::new(IO_OPS_TOTAL.clone())).unwrap();
+    registry
+});
 
 static CONTAINER_COUNT: std::sync::LazyLock<Gauge> = std::sync::LazyLock::new(|| {
     Gauge::new("phantom_container_count", "Number of active containers").unwrap()
@@ -30,16 +38,8 @@ pub struct MetricsCollector {
 
 impl MetricsCollector {
     pub fn new() -> Self {
-        // Register default metrics
-        let registry = &*REGISTRY;
-        registry
-            .register(Box::new(CONTAINER_COUNT.clone()))
-            .unwrap();
-        registry.register(Box::new(MEMORY_USAGE.clone())).unwrap();
-        registry.register(Box::new(IO_OPS_TOTAL.clone())).unwrap();
-
         Self {
-            registry: Arc::new(registry.clone()),
+            registry: Arc::new(REGISTRY.clone()),
         }
     }
 

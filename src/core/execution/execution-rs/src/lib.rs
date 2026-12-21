@@ -650,11 +650,6 @@ impl AdaptiveEngine {
             return Ok(());
         }
 
-        // Store cgroup name for cleanup in wait_child
-        if let Ok(mut cgroups) = self.cgroup_names.lock() {
-            cgroups.insert(child_pid as i32, cgroup_name.clone());
-        }
-
         let memory_mb = if profile.memory_mb > 0 {
             profile.memory_mb as u64
         } else {
@@ -689,7 +684,19 @@ impl AdaptiveEngine {
                 child_pid,
                 e
             );
+            if let Err(destroy_err) = cgroup.destroy() {
+                log::warn!(
+                    "Failed to destroy unused cgroup '{}': {:?}",
+                    cgroup_name,
+                    destroy_err
+                );
+            }
             return Ok(());
+        }
+
+        // Store cgroup name for cleanup in wait_child
+        if let Ok(mut cgroups) = self.cgroup_names.lock() {
+            cgroups.insert(child_pid as i32, cgroup_name.clone());
         }
 
         log::info!(

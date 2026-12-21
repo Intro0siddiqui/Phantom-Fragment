@@ -132,7 +132,7 @@ impl BlobStore {
     fn increment_ref_count(&mut self, digest: &str, image_ref: &str, size: u64) -> Result<()> {
         let now = SystemTime::now()
             .duration_since(UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         let entry = self

@@ -243,7 +243,7 @@ impl FragmentRegistry {
     pub fn prune_stale(&mut self) -> Result<Vec<String>> {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         let mut pruned = Vec::new();
@@ -296,7 +296,7 @@ impl FragmentRegistry {
     pub fn validate_all(&mut self) -> Result<usize> {
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         let mut validated_count = 0;
@@ -427,7 +427,7 @@ mod tests {
 
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap()
+            .unwrap_or_default()
             .as_secs();
 
         // Add old stopped fragment

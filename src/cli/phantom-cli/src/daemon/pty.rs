@@ -282,11 +282,18 @@ impl PtySession {
             };
             // SAFETY: one valid pollfd.
             let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
-            if ready <= 0 {
+            if ready < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            if ready == 0 {
                 return;
             }
             match unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(master) }, buf) {
                 Ok(n) if n > 0 => write_all(libc::STDOUT_FILENO, &buf[..n]),
+                Err(Errno::EINTR) => continue,
                 _ => return,
             }
         }

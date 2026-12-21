@@ -177,12 +177,12 @@ impl SupervisorStatsWrapper {
     where
         F: FnOnce(&mut SupervisorStats),
     {
-        let mut stats = self.inner.write().unwrap();
+        let mut stats = self.inner.write().unwrap_or_else(|e| e.into_inner());
         f(&mut stats);
     }
 
     fn get(&self) -> SupervisorStats {
-        self.inner.read().unwrap().clone()
+        self.inner.read().unwrap_or_else(|e| e.into_inner()).clone()
     }
 }
 
@@ -252,6 +252,9 @@ impl DaemonSupervisor {
                         Ok(healthy) => {
                             if healthy {
                                 self.set_state(SupervisorState::Running);
+                                self.restart_attempts.store(0, Ordering::Relaxed);
+                                self.current_backoff_ms
+                                    .store(INITIAL_BACKOFF_MS, Ordering::Relaxed);
                                 if self.config.verbose {
                                     log::debug!("Daemon health check passed");
                                 }
@@ -486,7 +489,7 @@ impl DaemonSupervisor {
         );
 
         // Increase backoff for next time (exponential with cap)
-        let next_backoff = (backoff_ms * 2).min(self.config.max_backoff_ms);
+        let next_backoff = backoff_ms.saturating_mul(2).min(self.config.max_backoff_ms);
         self.current_backoff_ms
             .store(next_backoff, Ordering::Relaxed);
 
@@ -511,7 +514,7 @@ impl DaemonSupervisor {
         } else {
             // Increase backoff and try again
             let backoff_ms = self.current_backoff_ms.load(Ordering::Relaxed);
-            let next_backoff = (backoff_ms * 2).min(self.config.max_backoff_ms);
+            let next_backoff = backoff_ms.saturating_mul(2).min(self.config.max_backoff_ms);
             self.current_backoff_ms
                 .store(next_backoff, Ordering::Relaxed);
             self.restart_attempts.fetch_add(1, Ordering::Relaxed);

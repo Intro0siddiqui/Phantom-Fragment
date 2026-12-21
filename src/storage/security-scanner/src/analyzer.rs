@@ -292,6 +292,17 @@ impl ImageAnalyzer {
                         }
                     }
                 }
+
+                // Handle last package if file does not end with a blank line
+                if let (Some(pkg), Some(ver)) = (current_pkg, current_ver) {
+                    packages.push(PackageInfo {
+                        name: pkg,
+                        version: ver,
+                        manager: "dpkg".to_string(),
+                        description: None,
+                        dependencies: Vec::new(),
+                    });
+                }
             }
         }
 
