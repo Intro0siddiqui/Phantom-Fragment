@@ -64,7 +64,15 @@ pub fn exec(ctx: CommandContext<'_>, args: RestartArgs) -> anyhow::Result<()> {
 
     let init_command = "sleep 999999999";
     match AdaptiveEngine::new()?.spawn(exec_mode, init_command, hardware.as_ref(), None) {
-        Ok(new_pid) => {
+        Ok(execution_rs::SpawnOutcome::Completed(code)) => {
+            registry.update_status(&args.name, FragmentStatus::Failed)?;
+            return Err(anyhow::anyhow!(
+                "Restarted fragment '{}' exited immediately (exit code {})",
+                args.name,
+                code
+            ));
+        }
+        Ok(execution_rs::SpawnOutcome::Pid(new_pid)) => {
             println!("{} New PID {}", "✓ Spawned:".green().bold(), new_pid);
 
             let now = SystemTime::now()

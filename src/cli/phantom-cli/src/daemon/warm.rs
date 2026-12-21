@@ -1270,6 +1270,11 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                     msg.payload[7],
                     msg.payload[8],
                 ]);
+                if pending_signals.len() >= MAX_PENDING_EXECS && !pending_signals.contains_key(&target_id) {
+                    if let Some(&oldest_id) = pending_signals.keys().min() {
+                        pending_signals.remove(&oldest_id);
+                    }
+                }
                 pending_signals.insert(target_id, signo);
             }
             close_fds(&fds);
@@ -1295,12 +1300,21 @@ fn mother_loop(mother_fd: RawFd) -> ! {
         let (request, req_id) = match parse_exec_request_with_id(&msg.payload) {
             Ok(parsed) => parsed,
             Err(e) => {
+                let parsed_req_id = if msg.payload.len() >= 8 {
+                    let tail = &msg.payload[msg.payload.len() - 8..];
+                    Some(u64::from_le_bytes([
+                        tail[0], tail[1], tail[2], tail[3],
+                        tail[4], tail[5], tail[6], tail[7],
+                    ]))
+                } else {
+                    None
+                };
                 let response = ExecResponse {
                     exit_code: 127,
                     pid: 0,
                     error: Some(e.to_string()),
                 };
-                if write_exec_response_with_id(&mut stream, &response, None).is_err() {
+                if write_exec_response_with_id(&mut stream, &response, parsed_req_id).is_err() {
                     unsafe { libc::_exit(127) };
                 }
                 close_fds(&fds);
@@ -1647,6 +1661,9 @@ fn mother_reader_loop(reader_stream: UnixStream, pending: Arc<Mutex<MotherPendin
             } else if map.len() == 1 {
                 let only_key = *map.keys().next().unwrap();
                 map.remove(&only_key)
+            } else if map.len() > 1 {
+                break "warm mother sent untagged response with multiple requests in flight"
+                    .to_string();
             } else {
                 None
             }

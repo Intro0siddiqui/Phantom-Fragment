@@ -36,46 +36,56 @@ impl NetworkNamespace {
         }
     }
 
-    /// Bring up the loopback interface in the current network namespace.
-    /// Runs in a dedicated thread with its own Tokio runtime to avoid
-    /// nested block_on panics when called from an async context.
+    /// Bring up the loopback interface using raw libc ioctl syscalls.
+    ///
+    /// Async-signal-safe: allocates nothing, spawns no threads, and creates no
+    /// Tokio runtime, making it safe to call inside a post-fork child process.
     fn bring_up_loopback() -> Result<()> {
-        let handle = std::thread::spawn(|| {
-            let rt = tokio::runtime::Runtime::new()
-                .map_err(|e| anyhow!("Failed to create tokio runtime: {}", e))?;
-            rt.block_on(async {
-                let (connection, handle, _) = new_connection()?;
-                tokio::spawn(connection);
+        #[cfg(target_os = "linux")]
+        {
+            const SIOCGIFFLAGS: libc::c_ulong = 0x8913;
+            const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
 
-                let mut links = handle.link().get().execute();
-                while let Some(link) = links.try_next().await? {
-                    let mut is_loopback = false;
-                    for nla in &link.attributes {
-                        if let LinkAttribute::IfName(name) = nla {
-                            if name == "lo" {
-                                is_loopback = true;
-                                break;
-                            }
-                        }
-                    }
-
-                    if is_loopback {
-                        handle
-                            .link()
-                            .set(LinkUnspec::new_with_index(link.header.index).up().build())
-                            .execute()
-                            .await?;
-                        log::info!("Loopback interface (lo) brought up successfully");
-                        return Ok(());
-                    }
+            // SAFETY: `ifr` is zero-initialized and `"lo"` fits in IFNAMSIZ (16).
+            unsafe {
+                let fd = libc::socket(
+                    libc::AF_INET,
+                    libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
+                    0,
+                );
+                if fd < 0 {
+                    return Err(anyhow!(
+                        "socket(AF_INET) failed: errno {}",
+                        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
+                    ));
                 }
-                Err(anyhow!("Loopback interface not found"))
-            })
-        });
 
-        handle
-            .join()
-            .map_err(|_| anyhow!("Thread panicked when bringing up loopback interface"))?
+                let mut ifr: libc::ifreq = std::mem::zeroed();
+                ifr.ifr_name[0] = b'l' as libc::c_char;
+                ifr.ifr_name[1] = b'o' as libc::c_char;
+
+                if libc::ioctl(fd, SIOCGIFFLAGS as _, &mut ifr) < 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    libc::close(fd);
+                    return Err(anyhow!("ioctl(SIOCGIFFLAGS, lo) failed: errno {}", err));
+                }
+
+                ifr.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
+
+                if libc::ioctl(fd, SIOCSIFFLAGS as _, &ifr) < 0 {
+                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+                    libc::close(fd);
+                    return Err(anyhow!("ioctl(SIOCSIFFLAGS, lo) failed: errno {}", err));
+                }
+
+                libc::close(fd);
+            }
+            Ok(())
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(anyhow!("bring_up_loopback is only supported on Linux"))
+        }
     }
 }
 

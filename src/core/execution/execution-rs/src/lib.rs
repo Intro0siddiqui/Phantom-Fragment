@@ -72,6 +72,25 @@ pub struct AdaptiveEngine {
     cgroup_names: Arc<Mutex<std::collections::HashMap<i32, String>>>,
 }
 
+/// Distinguishes a running child PID (fork-exec) from an already-completed
+/// exit code (Zygote or WASM fast path).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SpawnOutcome {
+    /// Child process PID still running; caller should wait/track via `wait_child`.
+    Pid(i32),
+    /// Synchronous execution completed with this exit code.
+    Completed(i32),
+}
+
+impl std::fmt::Display for SpawnOutcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            SpawnOutcome::Pid(pid) => write!(f, "PID {}", pid),
+            SpawnOutcome::Completed(code) => write!(f, "exit code {}", code),
+        }
+    }
+}
+
 impl AdaptiveEngine {
     pub fn new() -> Result<Self, PhantomError> {
         // Permissive mode should never fail - it gracefully handles initialization errors
@@ -157,7 +176,7 @@ impl AdaptiveEngine {
         command: &str,
         hardware: Option<&HardwareProfile>,
         security_policy: Option<&SecurityPolicy>,
-    ) -> Result<i32, PhantomError> {
+    ) -> Result<SpawnOutcome, PhantomError> {
         log::info!("Spawning command '{}' in {:?} mode", command, mode);
 
         match mode {
@@ -231,7 +250,7 @@ impl AdaptiveEngine {
         mode: ExecutionMode,
         hardware: Option<&HardwareProfile>,
         security_policy: Option<&SecurityPolicy>,
-    ) -> Result<i32, PhantomError> {
+    ) -> Result<SpawnOutcome, PhantomError> {
         // For sandboxed/hardened modes, we need security policies applied before exec.
         // Zygote can be used but security must be applied post-spawn where possible.
         // Note: seccomp/landlock/capabilities require pre-exec application, so we use
@@ -272,7 +291,7 @@ impl AdaptiveEngine {
                                         "Zygote execution completed with exit code {}",
                                         exit_code
                                     );
-                                    return Ok(exit_code);
+                                    return Ok(SpawnOutcome::Completed(exit_code));
                                 }
                                 Err(e) => {
                                     log::warn!("Zygote pool execution failed: {:?}, falling back to cold start", e);
@@ -350,7 +369,7 @@ impl AdaptiveEngine {
                         log::debug!("Hardened mode: Security policies applied in child process");
                     }
 
-                    Ok(child.as_raw())
+                    Ok(SpawnOutcome::Pid(child.as_raw()))
                 }
                 Ok(ForkResult::Child) => {
                     // CRITICAL: In child process, use only async-signal-safe functions.
@@ -416,7 +435,7 @@ impl AdaptiveEngine {
         command: &str,
         hardware: Option<&HardwareProfile>,
         security_policy: Option<&SecurityPolicy>,
-    ) -> Result<i32, PhantomError> {
+    ) -> Result<SpawnOutcome, PhantomError> {
         use std::path::Path;
         use wasm_rs::{WasmBackend, WasmConfig};
 
@@ -441,6 +460,7 @@ impl AdaptiveEngine {
             );
 
             config.allowed_dirs = vec![("/tmp".to_string(), std::path::PathBuf::from("/tmp"))];
+            config.read_only_dirs = true;
             log::info!("WASM filesystem access restricted to read-only /tmp");
 
             log::warn!("WASM network isolation not available - network access is determined by WASM runtime");
@@ -452,7 +472,7 @@ impl AdaptiveEngine {
         let backend = backend.with_config(config);
 
         match backend.run(wasm_path, &args) {
-            Ok(code) => Ok(code),
+            Ok(code) => Ok(SpawnOutcome::Completed(code)),
             Err(e) => Err(PhantomError::Internal(format!(
                 "WASM execution failed: {}",
                 e

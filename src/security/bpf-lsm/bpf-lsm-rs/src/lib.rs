@@ -127,12 +127,9 @@ impl BpfLsmSecurity {
         let paths = [
             // Absolute path using CARGO_MANIFEST_DIR (works from any build directory)
             std::path::Path::new(manifest_dir)
-                .join("../../../orchestration/security-rs/bpf/monitor.o"),
+                .join("../../orchestration/security-rs/bpf/monitor.o"),
             // Fallback to OUT_DIR (for build.rs compiled BPF)
             std::path::Path::new(env!("OUT_DIR")).join("monitor.o"),
-            // Try source tree as fallback
-            std::path::Path::new(manifest_dir)
-                .join("../../../orchestration/security-rs/bpf/monitor.o"),
         ];
 
         for path in &paths {
@@ -202,13 +199,22 @@ impl BpfLsmSecurity {
         path: &str,
         mode: i32,
     ) -> Result<bool, PhantomError> {
-        log::debug!(
-            "Checking file access for {} on {} (mode {})",
+        log::warn!(
+            "BPF-LSM file access check requested for {} on {} (mode {}), but active rule enforcement is not loaded",
             container_id,
             path,
             mode
         );
-        Ok(true)
+        let loader = self.loader.lock();
+        if !loader.is_program_loaded() {
+            return Err(PhantomError::Internal(
+                "BPF-LSM program is not loaded; refusing fail-open file access check".to_string(),
+            ));
+        }
+        Err(PhantomError::Internal(
+            "Per-path BPF-LSM enforcement queries are not implemented; refusing fail-open check"
+                .to_string(),
+        ))
     }
 
     /// Apply security restrictions to a specific process
@@ -314,7 +320,7 @@ file_access:
 
     /// Network policy (allow outbound, deny inbound)
     pub const DEFAULT_NETWORK_POLICY: &str = r#"
-nirect:
+network:
   - family: AF_INET
     type: SOCK_STREAM
     action: allow

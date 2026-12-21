@@ -93,21 +93,21 @@ impl BpfProgramLoader {
         {
             use caps::{CapSet, Capability};
 
-            // CAP_BPF = 39 (introduced in 5.8)
-            // caps crate may not have it yet, so we check CAP_SYS_ADMIN as proxy
-            match caps::has_cap(None, CapSet::Effective, Capability::CAP_SYS_ADMIN) {
-                Ok(has_admin) => {
-                    // Also check kernel version
-                    if let Ok(version) = Self::get_kernel_version() {
-                        if version >= (5, 7, 0) {
-                            // 5.7+ has BPF LSM support
-                            return Ok(has_admin);
-                        }
-                    }
-                    Ok(false)
-                }
-                Err(_) => Ok(false),
+            let version = match Self::get_kernel_version() {
+                Ok(v) => v,
+                Err(_) => return Ok(false),
+            };
+            if version < (5, 7, 0) {
+                return Ok(false);
             }
+            // Prefer CAP_BPF on kernels >= 5.8; fall back to CAP_SYS_ADMIN
+            let has_bpf = caps::has_cap(None, CapSet::Effective, Capability::CAP_BPF)
+                .unwrap_or(false);
+            if has_bpf {
+                return Ok(true);
+            }
+            Ok(caps::has_cap(None, CapSet::Effective, Capability::CAP_SYS_ADMIN)
+                .unwrap_or(false))
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -213,15 +213,9 @@ impl BpfProgramLoader {
             let load_result = if let Some(ref b) = btf {
                 lsm.load("file_open", b)
             } else {
-                // Fallback: load without BTF for older kernels
-                lsm.load(
-                    "file_open",
-                    &Btf::from_sys_fs().unwrap_or_else(|_| {
-                        // Create minimal BTF - this is a fallback
-                        warn!("Using minimal BTF fallback");
-                        Btf::from_sys_fs().expect("BTF is required for LSM programs")
-                    }),
-                )
+                return Err(anyhow::anyhow!(
+                    "BTF is required for LSM programs (is /sys/kernel/btf/vmlinux available?)"
+                ));
             };
 
             load_result.map_err(|e| {
@@ -320,8 +314,43 @@ impl BpfProgramLoader {
 
     #[cfg(target_os = "linux")]
     fn update_pinned_map(&self, pid: u32, restricted: bool) -> Result<()> {
+        use aya::maps::{HashMap, Map, MapData};
+
+        let pin_path = "/sys/fs/bpf/phantom_policy_map";
+        let value: u32 = if restricted { 1 } else { 0 };
+
+        // Prefer updating the in-process loaded Ebpf map handle when present.
+        if let Some(ref instance) = self.bpf_instance {
+            if let Ok(mut guard) = instance.lock() {
+                if let Some(ref mut bpf) = *guard {
+                    if let Some(map) = bpf.map_mut("policy_map") {
+                        let mut hash_map: HashMap<_, u32, u32> = HashMap::try_from(map)
+                            .map_err(|e| anyhow::anyhow!("Invalid policy_map type: {:?}", e))?;
+                        hash_map
+                            .insert(&pid, &value, 0)
+                            .map_err(|e| anyhow::anyhow!("Failed to update policy_map: {:?}", e))?;
+                        log::info!(
+                            "Updated BPF policy map: PID {} -> restricted={}",
+                            pid,
+                            restricted
+                        );
+                        return Ok(());
+                    }
+                }
+            }
+        }
+
+        // Fall back to opening the pinned map directly.
+        let map_data = MapData::from_pin(pin_path)
+            .map_err(|e| anyhow::anyhow!("Failed to open pinned BPF map {}: {:?}", pin_path, e))?;
+        let map = Map::HashMap(map_data);
+        let mut hash_map: HashMap<_, u32, u32> = HashMap::try_from(map)
+            .map_err(|e| anyhow::anyhow!("Invalid pinned policy_map type: {:?}", e))?;
+        hash_map
+            .insert(&pid, &value, 0)
+            .map_err(|e| anyhow::anyhow!("Failed to update pinned policy_map: {:?}", e))?;
         log::info!(
-            "Updated BPF policy map: PID {} -> restricted={}",
+            "Updated pinned BPF policy map: PID {} -> restricted={}",
             pid,
             restricted
         );

@@ -921,7 +921,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         }
 
         match engine.spawn(mode, &cmd_str, hardware.as_ref(), security_policy.as_ref()) {
-            Ok(pid) => ui::success_with_prefix("✓", &format!("Executed (PID: {})", pid)),
+            Ok(outcome) => ui::success_with_prefix("✓", &format!("Executed ({})", outcome)),
             Err(e) => {
                 ui::error_with_prefix("✗ Error:", &format!("Execution failed: {:?}", e));
                 std::process::exit(1);

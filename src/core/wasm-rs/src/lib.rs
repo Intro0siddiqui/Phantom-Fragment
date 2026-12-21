@@ -7,7 +7,7 @@ use anyhow::{anyhow, Result};
 use std::path::Path;
 use std::time::Instant;
 use wasmtime::error::Context as _;
-use wasmtime::{Config, Engine, Linker, Module, Store};
+use wasmtime::{Config, Engine, Linker, Module, Store, StoreLimits, StoreLimitsBuilder};
 use wasmtime_wasi::p1::{self, WasiP1Ctx};
 use wasmtime_wasi::{FsPerms, I32Exit, WasiCtxBuilder};
 
@@ -26,6 +26,8 @@ pub struct WasmConfig {
     pub max_memory_mb: usize,
     /// Directories to preopen (guest_path, host_path)
     pub allowed_dirs: Vec<(String, std::path::PathBuf)>,
+    /// When true, preopened directories are mounted read-only.
+    pub read_only_dirs: bool,
     /// Environment variables to set
     pub env_vars: Vec<(String, String)>,
 }
@@ -35,9 +37,15 @@ impl Default for WasmConfig {
         Self {
             max_memory_mb: DEFAULT_MAX_MEMORY_MB,
             allowed_dirs: vec![("/tmp".to_string(), std::path::PathBuf::from("/tmp"))],
+            read_only_dirs: false,
             env_vars: Vec::new(),
         }
     }
+}
+
+struct WasmState {
+    wasi: WasiP1Ctx,
+    limits: StoreLimits,
 }
 
 impl WasmBackend {
@@ -78,10 +86,16 @@ impl WasmBackend {
             wasi_builder.env(key, value);
         }
 
+        let dir_perms = if self.config.read_only_dirs {
+            FsPerms::ReadOnly
+        } else {
+            FsPerms::ReadWrite
+        };
+
         // Preopen directories
         for (guest_path, host_path) in &self.config.allowed_dirs {
             wasi_builder
-                .preopened_dir(host_path, guest_path, FsPerms::ReadWrite)
+                .preopened_dir(host_path, guest_path, dir_perms)
                 .with_context(|| {
                     format!(
                         "Failed to preopen directory {} -> {}",
@@ -92,11 +106,16 @@ impl WasmBackend {
                 .map_err(|e| anyhow!("{e:#}"))?;
         }
 
-        let wasi_ctx: WasiP1Ctx = wasi_builder.build_p1();
-        let mut store = Store::new(&self.engine, wasi_ctx);
+        let max_bytes = self.config.max_memory_mb.saturating_mul(1024 * 1024);
+        let state = WasmState {
+            wasi: wasi_builder.build_p1(),
+            limits: StoreLimitsBuilder::new().memory_size(max_bytes).build(),
+        };
+        let mut store = Store::new(&self.engine, state);
+        store.limiter(|s| &mut s.limits);
 
-        let mut linker: Linker<WasiP1Ctx> = Linker::new(&self.engine);
-        p1::add_to_linker_sync(&mut linker, |ctx| ctx)
+        let mut linker: Linker<WasmState> = Linker::new(&self.engine);
+        p1::add_to_linker_sync(&mut linker, |s| &mut s.wasi)
             .context("Failed to add WASI to linker")
             .map_err(|e| anyhow!("{e:#}"))?;
 

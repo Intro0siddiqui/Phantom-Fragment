@@ -195,6 +195,17 @@ impl ZygoteCommand {
             }
         }
 
+        if self.exec_path.contains('\0')
+            || self.cwd.contains('\0')
+            || self.rootfs.as_deref().is_some_and(|r| r.contains('\0'))
+            || self.args.iter().any(|a| a.contains('\0'))
+            || self.env.iter().any(|e| e.contains('\0'))
+        {
+            return Err(PhantomError::InvalidInput(
+                "command fields must not contain interior NUL bytes".to_string(),
+            ));
+        }
+
         Ok(())
     }
 
@@ -281,10 +292,15 @@ pub fn decode_exit_status(status: i32) -> i32 {
     }
 }
 
+static ACTIVE_POOL_GEN: std::sync::atomic::AtomicU64 =
+    std::sync::atomic::AtomicU64::new(0);
+
 /// Zygote pool for pre-warmed processes.
 pub struct ZygotePool {
     /// Track zygote PIDs that are currently in use
     zygote_pids: Vec<i32>,
+    /// Monotonic generation identifying ownership of the process-global pool
+    generation: u64,
 }
 
 impl ZygotePool {
@@ -303,8 +319,10 @@ impl ZygotePool {
             ));
         }
 
+        let generation = ACTIVE_POOL_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         Ok(Self {
             zygote_pids: Vec::with_capacity(actual_size),
+            generation,
         })
     }
 
@@ -490,10 +508,12 @@ impl ZygotePool {
 
 impl Drop for ZygotePool {
     fn drop(&mut self) {
-        // The Zig side closes every socket, kills each child and reaps it.
-        // SAFETY: destroying the process-global pool is idempotent.
-        unsafe {
-            phantom_zygote_pool_destroy();
+        // Only destroy the process-global pool if this handle is still the active owner.
+        if ACTIVE_POOL_GEN.load(std::sync::atomic::Ordering::SeqCst) == self.generation {
+            // SAFETY: destroying the process-global pool is idempotent.
+            unsafe {
+                phantom_zygote_pool_destroy();
+            }
         }
         self.zygote_pids.clear();
     }

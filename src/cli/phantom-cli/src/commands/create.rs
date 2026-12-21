@@ -174,7 +174,14 @@ pub async fn exec(ctx: CommandContext<'_>, args: CreateArgs) -> anyhow::Result<(
 
     let init_command = "sleep 999999999";
     match engine.spawn(mode, init_command, hardware.as_ref(), None) {
-        Ok(pid) => {
+        Ok(execution_rs::SpawnOutcome::Completed(code)) => {
+            ui::error_with_prefix(
+                "✗ Error:",
+                &format!("Fragment init command exited immediately (exit code {}).", code),
+            );
+            std::process::exit(if code == 0 { 1 } else { code });
+        }
+        Ok(execution_rs::SpawnOutcome::Pid(pid)) => {
             println!("{} PID {}", "✓ Spawned:".green().bold(), pid);
 
             // Validate the spawned PID with retry logic before registering

@@ -192,9 +192,18 @@ impl Default for SeccompFilter {
 /// 1. Install bpf-linker: `cargo install bpf-linker`
 /// 2. Compile BPF programs: `cargo build-bpf` in the bpf/ directory
 /// 3. Ensure the resulting monitor.o is placed in src/bpf/
-#[derive(Debug)]
 pub struct RuntimeSecurityMonitor {
     bpf_available: bool,
+    #[cfg(feature = "bpf-lsm")]
+    active_monitors: Vec<aya::Ebpf>,
+}
+
+impl std::fmt::Debug for RuntimeSecurityMonitor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RuntimeSecurityMonitor")
+            .field("bpf_available", &self.bpf_available)
+            .finish()
+    }
 }
 
 impl RuntimeSecurityMonitor {
@@ -207,7 +216,11 @@ impl RuntimeSecurityMonitor {
             warn!("eBPF monitoring unavailable: bpf/monitor.o not found. See security-rs/bpf/README.md for build instructions.");
         }
 
-        Self { bpf_available }
+        Self {
+            bpf_available,
+            #[cfg(feature = "bpf-lsm")]
+            active_monitors: Vec::new(),
+        }
     }
 
     pub fn start_monitoring(
@@ -232,7 +245,8 @@ impl RuntimeSecurityMonitor {
         {
             info!("Initializing eBPF runtime monitor for {}", container_id);
             match self.initialize_bpf_monitor(container_id) {
-                Ok(_) => {
+                Ok(bpf) => {
+                    self.active_monitors.push(bpf);
                     info!("✓ eBPF runtime monitor active for {}", container_id);
                 }
                 Err(e) => {
@@ -287,6 +301,10 @@ pub struct SecurityManager {
     bpf_programs: Vec<BpfProgram>,
     seccomp_filters: SeccompFilter,
     runtime_monitor: RuntimeSecurityMonitor,
+    #[cfg(feature = "bpf-lsm")]
+    lsm_instances: Vec<bpf_lsm_rs::BpfLsmSecurity>,
+    #[cfg(feature = "bpf-lsm")]
+    loaded_ebpf: Vec<aya::Ebpf>,
 }
 
 impl SecurityManager {
@@ -295,6 +313,10 @@ impl SecurityManager {
             bpf_programs: Vec::new(),
             seccomp_filters: SeccompFilter::new(),
             runtime_monitor: RuntimeSecurityMonitor::new(),
+            #[cfg(feature = "bpf-lsm")]
+            lsm_instances: Vec::new(),
+            #[cfg(feature = "bpf-lsm")]
+            loaded_ebpf: Vec::new(),
         }
     }
 
@@ -365,8 +387,7 @@ impl SecurityManager {
         match BpfLsmSecurity::new(config) {
             Ok(lsm) => {
                 log::info!("✅ BPF-LSM initialized");
-                // Store the LSM instance for later use
-                drop(lsm);
+                self.lsm_instances.push(lsm);
                 self.load_bpf_programs(policy).map(Some)
             }
             Err(BpfError::PermissionDenied) => {
@@ -465,17 +486,9 @@ impl SecurityManager {
             info!("Found tracepoint program: trace_execve (monitoring only)");
         }
 
-        Ok(-1)
-    }
+        // Retain the loaded Ebpf instance so attached LSM hooks stay active
+        self.loaded_ebpf.push(bpf);
 
-    #[cfg(not(feature = "bpf-lsm"))]
-    fn load_bpf_policy(&mut self, policy: &SecurityPolicy) -> Result<RawFd, PhantomError> {
-        if !policy.bpf_programs.is_empty() {
-            info!(
-                "BPF-LSM feature disabled. Using seccomp fallback for policy: {}",
-                policy.name
-            );
-        }
         Ok(-1)
     }
 
