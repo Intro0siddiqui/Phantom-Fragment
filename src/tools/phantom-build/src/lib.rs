@@ -155,8 +155,12 @@ pub async fn run(args: Args) -> Result<()> {
         let parent = dest_rootfs
             .parent()
             .context("Destination rootfs has no parent directory")?;
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("Failed to create rootfs parent directory: {}", parent.display()))?;
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!(
+                "Failed to create rootfs parent directory: {}",
+                parent.display()
+            )
+        })?;
 
         // Try rename first, fallback to copy if cross-device
         if let Err(e) = std::fs::rename(&executor.context.build_rootfs, &dest_rootfs) {

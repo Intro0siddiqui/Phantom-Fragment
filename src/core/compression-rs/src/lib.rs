@@ -10,6 +10,22 @@ pub enum CompressionError {
     Compression(String),
 }
 
+/// Default upper bound on decompressed output size (1 GiB) to guard against decompression bombs.
+pub const DEFAULT_MAX_DECOMPRESSED_BYTES: u64 = 1024 * 1024 * 1024;
+
+fn copy_with_limit<R: Read, W: Write>(reader: &mut R, output: &mut W, limit: u64) -> Result<()> {
+    let mut limited = reader.take(limit.saturating_add(1));
+    let copied = std::io::copy(&mut limited, output)?;
+    if copied > limit {
+        return Err(CompressionError::Compression(format!(
+            "Decompressed output exceeds safety limit of {} bytes",
+            limit
+        ))
+        .into());
+    }
+    Ok(())
+}
+
 pub trait Compressor {
     fn compress<R: Read, W: Write>(&self, input: &mut R, output: &mut W) -> Result<()>;
     fn decompress<R: Read, W: Write>(&self, input: &mut R, output: &mut W) -> Result<()>;
@@ -35,8 +51,7 @@ impl Compressor for ZstdCompressor {
 
     fn decompress<R: Read, W: Write>(&self, input: &mut R, output: &mut W) -> Result<()> {
         let mut decoder = zstd::Decoder::new(input)?;
-        std::io::copy(&mut decoder, output)?;
-        Ok(())
+        copy_with_limit(&mut decoder, output, DEFAULT_MAX_DECOMPRESSED_BYTES)
     }
 }
 
@@ -62,8 +77,7 @@ impl Compressor for GzipCompressor {
 
     fn decompress<R: Read, W: Write>(&self, input: &mut R, output: &mut W) -> Result<()> {
         let mut decoder = flate2::read::GzDecoder::new(input);
-        std::io::copy(&mut decoder, output)?;
-        Ok(())
+        copy_with_limit(&mut decoder, output, DEFAULT_MAX_DECOMPRESSED_BYTES)
     }
 }
 
@@ -87,7 +101,6 @@ impl Compressor for Lz4Compressor {
 
     fn decompress<R: Read, W: Write>(&self, input: &mut R, output: &mut W) -> Result<()> {
         let mut decoder = lz4::Decoder::new(input)?;
-        std::io::copy(&mut decoder, output)?;
-        Ok(())
+        copy_with_limit(&mut decoder, output, DEFAULT_MAX_DECOMPRESSED_BYTES)
     }
 }

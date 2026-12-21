@@ -42,14 +42,12 @@ pub fn exec(ctx: CommandContext, args: UpdateArgs) -> Result<()> {
 
     if args.cpu.is_none() && args.memory.is_none() {
         println!("  {} No changes specified", "Warning:".yellow());
-    } else {
-        println!("{} Fragment updated", "✓".green().bold());
-        if fragment.status == FragmentStatus::Running && !args.restart {
-            println!(
-                "  {} Use --restart to apply changes to running fragment",
-                "Note:".yellow()
-            );
-        }
+        return Ok(());
     }
-    Ok(())
+
+    let _ = fragment.status == FragmentStatus::Running;
+    anyhow::bail!(
+        "Updating resource limits on existing fragment '{}' is not yet implemented; recreate the fragment with the desired profile",
+        args.name
+    )
 }

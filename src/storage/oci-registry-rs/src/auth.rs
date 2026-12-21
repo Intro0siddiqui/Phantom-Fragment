@@ -52,7 +52,7 @@ impl AuthConfig {
     /// Get Basic Auth header value
     pub fn basic_auth_header(&self) -> Option<String> {
         if let (Some(user), Some(pass)) = (&self.username, &self.password) {
-            use base64::{engine::general_purpose::STANDARD, Engine as _};
+            use base64::{Engine as _, engine::general_purpose::STANDARD};
             let encoded_credentials = STANDARD.encode(format!("{}:{}", user, pass));
             Some(format!("Basic {}", encoded_credentials))
         } else {
@@ -199,7 +199,7 @@ impl CredentialHelper {
 
     /// Decode base64 auth string
     fn decode_auth(&self, auth: &str) -> Result<AuthConfig> {
-        use base64::{engine::general_purpose::STANDARD, Engine as _};
+        use base64::{Engine as _, engine::general_purpose::STANDARD};
         let decoded = STANDARD
             .decode(auth)
             .map_err(|e| RegistryError::Other(format!("Invalid auth encoding: {}", e)))?;

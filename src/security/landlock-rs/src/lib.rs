@@ -1,6 +1,6 @@
 use landlock::{
-    Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
-    RestrictSelfAttr, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError, RulesetStatus, ABI,
+    ABI, Access, AccessFs, AccessNet, BitFlags, CompatLevel, Compatible, NetPort, PathBeneath,
+    RestrictSelfAttr, Ruleset, RulesetAttr, RulesetCreatedAttr, RulesetError, RulesetStatus,
 };
 use parking_lot::Mutex;
 use std::path::{Path, PathBuf};
@@ -114,10 +114,6 @@ fn access_rights_to_flags(access_rights: u64, is_dir: bool) -> BitFlags<AccessFs
         }
     }
 
-    if access.is_empty() {
-        access = AccessFs::ReadFile | AccessFs::Execute;
-    }
-
     access
 }
 
@@ -183,7 +179,9 @@ impl LandlockContext {
             return Err(format!("Failed to open path {}: {}", path, e));
         }
 
-        state.pending_rules.push((path_obj.to_path_buf(), access_rights));
+        state
+            .pending_rules
+            .push((path_obj.to_path_buf(), access_rights));
         Ok(())
     }
 
@@ -364,7 +362,7 @@ mod tests {
 
     #[test]
     fn access_rights_map_to_flags() {
-        assert!(access_rights_to_flags(0, false).contains(AccessFs::ReadFile));
+        assert!(access_rights_to_flags(0, false).is_empty());
         assert!(access_rights_to_flags(ACCESS_READ, false).contains(AccessFs::ReadFile));
         assert!(!access_rights_to_flags(ACCESS_READ, false).contains(AccessFs::ReadDir));
         assert!(access_rights_to_flags(ACCESS_READ, true).contains(AccessFs::ReadDir));
@@ -386,21 +384,51 @@ mod tests {
 
     #[test]
     fn policy_dsl_extended_bits_map_to_flags_on_dirs() {
-        assert_eq!(access_rights_to_flags(ACCESS_READ_DIR, true), AccessFs::ReadDir);
+        assert_eq!(
+            access_rights_to_flags(ACCESS_READ_DIR, true),
+            AccessFs::ReadDir
+        );
         assert_eq!(
             access_rights_to_flags(ACCESS_REMOVE, true),
             AccessFs::RemoveDir | AccessFs::RemoveFile
         );
-        assert_eq!(access_rights_to_flags(ACCESS_MAKE_CHAR, true), AccessFs::MakeChar);
-        assert_eq!(access_rights_to_flags(ACCESS_MAKE_BLOCK, true), AccessFs::MakeBlock);
-        assert_eq!(access_rights_to_flags(ACCESS_MAKE_REG, true), AccessFs::MakeReg);
-        assert_eq!(access_rights_to_flags(ACCESS_MAKE_SOCK, true), AccessFs::MakeSock);
-        assert_eq!(access_rights_to_flags(ACCESS_MAKE_FIFO, true), AccessFs::MakeFifo);
-        assert_eq!(access_rights_to_flags(ACCESS_MAKE_DIR, true), AccessFs::MakeDir);
-        assert_eq!(access_rights_to_flags(ACCESS_MAKE_SYM, true), AccessFs::MakeSym);
+        assert_eq!(
+            access_rights_to_flags(ACCESS_MAKE_CHAR, true),
+            AccessFs::MakeChar
+        );
+        assert_eq!(
+            access_rights_to_flags(ACCESS_MAKE_BLOCK, true),
+            AccessFs::MakeBlock
+        );
+        assert_eq!(
+            access_rights_to_flags(ACCESS_MAKE_REG, true),
+            AccessFs::MakeReg
+        );
+        assert_eq!(
+            access_rights_to_flags(ACCESS_MAKE_SOCK, true),
+            AccessFs::MakeSock
+        );
+        assert_eq!(
+            access_rights_to_flags(ACCESS_MAKE_FIFO, true),
+            AccessFs::MakeFifo
+        );
+        assert_eq!(
+            access_rights_to_flags(ACCESS_MAKE_DIR, true),
+            AccessFs::MakeDir
+        );
+        assert_eq!(
+            access_rights_to_flags(ACCESS_MAKE_SYM, true),
+            AccessFs::MakeSym
+        );
         assert_eq!(access_rights_to_flags(ACCESS_REFER, true), AccessFs::Refer);
-        assert_eq!(access_rights_to_flags(ACCESS_TRUNCATE, true), AccessFs::Truncate);
-        assert_eq!(access_rights_to_flags(ACCESS_IOCTL_DEV, true), AccessFs::IoctlDev);
+        assert_eq!(
+            access_rights_to_flags(ACCESS_TRUNCATE, true),
+            AccessFs::Truncate
+        );
+        assert_eq!(
+            access_rights_to_flags(ACCESS_IOCTL_DEV, true),
+            AccessFs::IoctlDev
+        );
     }
 
     #[test]
@@ -410,12 +438,24 @@ mod tests {
         assert!(!access_rights_to_flags(ACCESS_REFER, false).contains(AccessFs::Refer));
 
         // ABI v3: Truncate applies to both files and directories.
-        assert_eq!(access_rights_to_flags(ACCESS_TRUNCATE, false), AccessFs::Truncate);
-        assert_eq!(access_rights_to_flags(ACCESS_TRUNCATE, true), AccessFs::Truncate);
+        assert_eq!(
+            access_rights_to_flags(ACCESS_TRUNCATE, false),
+            AccessFs::Truncate
+        );
+        assert_eq!(
+            access_rights_to_flags(ACCESS_TRUNCATE, true),
+            AccessFs::Truncate
+        );
 
         // ABI v5: IoctlDev applies to both files and directories.
-        assert_eq!(access_rights_to_flags(ACCESS_IOCTL_DEV, false), AccessFs::IoctlDev);
-        assert_eq!(access_rights_to_flags(ACCESS_IOCTL_DEV, true), AccessFs::IoctlDev);
+        assert_eq!(
+            access_rights_to_flags(ACCESS_IOCTL_DEV, false),
+            AccessFs::IoctlDev
+        );
+        assert_eq!(
+            access_rights_to_flags(ACCESS_IOCTL_DEV, true),
+            AccessFs::IoctlDev
+        );
 
         assert_eq!(TARGET_ABI, ABI::V5);
     }
@@ -477,7 +517,10 @@ mod tests {
                     | AccessFs::IoctlDev,
             ))
             .expect("failed to add ABI v5 fs rule")
-            .add_rule(NetPort::new(8080, AccessNet::BindTcp | AccessNet::ConnectTcp))
+            .add_rule(NetPort::new(
+                8080,
+                AccessNet::BindTcp | AccessNet::ConnectTcp,
+            ))
             .expect("failed to add ABI v4 net rule");
 
         drop(ruleset);
@@ -502,7 +545,7 @@ mod tests {
         for (mask, flag) in dir_only_cases {
             let file_flags = access_rights_to_flags(mask, false);
             assert!(!file_flags.contains(flag));
-            assert_eq!(file_flags, AccessFs::ReadFile | AccessFs::Execute);
+            assert!(file_flags.is_empty());
         }
 
         let all_bits = ACCESS_READ

@@ -83,7 +83,7 @@ impl ContentStore {
                 return Err(PhantomError::Internal(format!(
                     "Metadata lock poisoned: {}",
                     e
-                )))
+                )));
             }
         };
 
@@ -124,11 +124,23 @@ impl ContentStore {
         &self,
         metadata: &HashMap<String, BlobMetadata>,
     ) -> Result<(), PhantomError> {
-        let file = File::create(&self.metadata_path).map_err(|e| {
-            PhantomError::Internal(format!("Failed to create metadata file: {}", e))
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_path = self.metadata_path.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            unique
+        ));
+        let file = File::create(&tmp_path).map_err(|e| {
+            PhantomError::Internal(format!("Failed to create metadata temp file: {}", e))
         })?;
         serde_json::to_writer(file, metadata)
             .map_err(|e| PhantomError::Internal(format!("Failed to write metadata: {}", e)))?;
+        fs::rename(&tmp_path, &self.metadata_path).map_err(|e| {
+            PhantomError::Internal(format!("Failed to rename metadata file: {}", e))
+        })?;
         Ok(())
     }
 
@@ -210,7 +222,7 @@ impl ContentStore {
                 return Err(PhantomError::Internal(format!(
                     "Metadata lock poisoned: {}",
                     e
-                )))
+                )));
             }
         };
         let mut removed = 0;
@@ -253,7 +265,7 @@ impl ContentStore {
                 return Err(PhantomError::Internal(format!(
                     "Metadata lock poisoned: {}",
                     e
-                )))
+                )));
             }
         };
 

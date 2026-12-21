@@ -2,11 +2,11 @@
 //!
 //! Handles network namespace isolation and configuration.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use futures::stream::TryStreamExt;
 use netlink_packet_route::link::LinkAttribute;
-use nix::sched::{unshare, CloneFlags};
-use rtnetlink::{new_connection, Handle, LinkUnspec, LinkVeth};
+use nix::sched::{CloneFlags, unshare};
+use rtnetlink::{Handle, LinkUnspec, LinkVeth, new_connection};
 use std::net::IpAddr;
 
 pub struct NetworkNamespace {
@@ -48,11 +48,7 @@ impl NetworkNamespace {
 
             // SAFETY: `ifr` is zero-initialized and `"lo"` fits in IFNAMSIZ (16).
             unsafe {
-                let fd = libc::socket(
-                    libc::AF_INET,
-                    libc::SOCK_DGRAM | libc::SOCK_CLOEXEC,
-                    0,
-                );
+                let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
                 if fd < 0 {
                     return Err(anyhow!(
                         "socket(AF_INET) failed: errno {}",

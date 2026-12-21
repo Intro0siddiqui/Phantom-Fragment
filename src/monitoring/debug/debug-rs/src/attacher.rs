@@ -126,7 +126,7 @@ impl FragmentAttacher {
                     return Err(DebugError::unsupported(format!(
                         "debugger type: {}",
                         debugger_type
-                    )))
+                    )));
                 }
             };
             self.debuggers.insert(debugger_type.to_string(), backend);

@@ -187,7 +187,7 @@ impl FragmentPool {
     }
 
     pub fn release_pid(&mut self, pid: u32) -> Result<()> {
-        let lock_path = self.pool_path.join(".meta.lock");
+        let lock_path = pool_lock_path(&self.pool_path);
         let _lock = PoolLock::acquire(&lock_path)?;
 
         self.reload_locked()?;
@@ -213,7 +213,7 @@ impl FragmentPool {
     /// Removes the session name from the daemon's active sessions list.
     /// Only returns the daemon slot to `available_pids` when its sessions list becomes empty.
     pub fn release_session_pid(&mut self, daemon_pid: u32, session_name: &str) -> Result<()> {
-        let lock_path = self.pool_path.join(".meta.lock");
+        let lock_path = pool_lock_path(&self.pool_path);
         let _lock = PoolLock::acquire(&lock_path)?;
 
         self.reload_locked()?;
@@ -236,7 +236,7 @@ impl FragmentPool {
 
     /// Purge a dead or unresponsive PID slot from the pool completely
     pub fn purge_pid(&mut self, pid: u32) -> Result<()> {
-        let lock_path = self.pool_path.join(".meta.lock");
+        let lock_path = pool_lock_path(&self.pool_path);
         let _lock = PoolLock::acquire(&lock_path)?;
 
         self.reload_locked()?;
@@ -284,15 +284,11 @@ impl FragmentPool {
         // Legacy single-socket layout.
         let legacy = fs::read_to_string(self.pool_path.join("socket.path")).ok()?;
         let socket = PathBuf::from(legacy.trim());
-        if socket.exists() {
-            Some(socket)
-        } else {
-            None
-        }
+        if socket.exists() { Some(socket) } else { None }
     }
 
     pub fn acquire_pid(&mut self) -> Option<u32> {
-        let lock_path = self.pool_path.join(".meta.lock");
+        let lock_path = pool_lock_path(&self.pool_path);
         let _lock = PoolLock::acquire(&lock_path).ok()?;
 
         if let Err(e) = self.reload_locked() {
@@ -310,7 +306,7 @@ impl FragmentPool {
     /// Failure: if all slots are at `max_sessions`, returns specific error:
     ///          "all N slots at max_sessions (M); raise it with warm create --max-sessions".
     pub fn acquire_session_pid(&mut self, session_name: &str) -> Result<u32> {
-        let lock_path = self.pool_path.join(".meta.lock");
+        let lock_path = pool_lock_path(&self.pool_path);
         let _lock = PoolLock::acquire(&lock_path)?;
 
         self.reload_locked()?;
@@ -533,7 +529,7 @@ impl FragmentPool {
 
     /// Record a daemon that was just started for a slot the pool had lost.
     pub fn register_pid(&mut self, pid: u32) -> Result<()> {
-        let lock_path = self.pool_path.join(".meta.lock");
+        let lock_path = pool_lock_path(&self.pool_path);
         let _lock = PoolLock::acquire(&lock_path)?;
 
         self.reload_locked()?;
@@ -585,7 +581,7 @@ impl FragmentPool {
         let dir = pool_dir(image);
 
         if dir.exists() {
-            let lock_path = dir.join(".meta.lock");
+            let lock_path = pool_lock_path(&dir);
             let _lock = PoolLock::acquire(&lock_path)?;
             fs::remove_dir_all(&dir)
                 .with_context(|| format!("Failed to remove fragment pool: {:?}", dir))?;
@@ -599,18 +595,18 @@ impl FragmentPool {
         let pools_dir = paths.fragment_pools();
 
         if pools_dir.exists() {
-            let mut _locks = Vec::new();
             if let Ok(entries) = fs::read_dir(&pools_dir) {
                 for entry in entries.flatten() {
                     let entry_path = entry.path();
                     if entry_path.is_dir() {
-                        let lock_path = entry_path.join(".meta.lock");
-                        _locks.push(PoolLock::acquire(&lock_path)?);
+                        let lock_path = pool_lock_path(&entry_path);
+                        let _lock = PoolLock::acquire(&lock_path)?;
+                        fs::remove_dir_all(&entry_path).with_context(|| {
+                            format!("Failed to remove fragment pool: {:?}", entry_path)
+                        })?;
                     }
                 }
             }
-            fs::remove_dir_all(&pools_dir)
-                .with_context(|| format!("Failed to remove all fragment pools: {:?}", pools_dir))?;
         }
 
         Ok(())
@@ -627,12 +623,14 @@ impl FragmentPool {
                 Ok(())
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e).with_context(|| format!("Failed to read pool metadata: {:?}", meta_path)),
+            Err(e) => {
+                Err(e).with_context(|| format!("Failed to read pool metadata: {:?}", meta_path))
+            }
         }
     }
 
     pub fn save(&self) -> Result<()> {
-        let lock_path = self.pool_path.join(".meta.lock");
+        let lock_path = pool_lock_path(&self.pool_path);
         let _lock = PoolLock::acquire(&lock_path)?;
         self.save_locked()
     }
@@ -698,6 +696,22 @@ pub(crate) fn pool_dir(image: &str) -> PathBuf {
     PhantomPaths::new()
         .fragment_pools()
         .join(sanitize_image_name(image))
+}
+
+/// Return the advisory lock path for a pool directory.
+///
+/// Kept as a sibling (`<sanitized_image>.lock`) outside the pool directory so
+/// `remove` / `remove_all` do not unlink the lock inode out from under
+/// concurrent callers.
+fn pool_lock_path(pool_path: &Path) -> PathBuf {
+    let name = pool_path
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("pool");
+    match pool_path.parent() {
+        Some(parent) => parent.join(format!("{}.lock", name)),
+        None => pool_path.with_extension("lock"),
+    }
 }
 
 /// Send SIGKILL to a pool daemon PID only if it is in the valid positive PID
@@ -819,7 +833,7 @@ mod tests {
 
     /// Minimal stand-in for a warm daemon: answers one health check, then exits.
     fn spawn_fake_daemon_multi(socket: PathBuf, mut count: usize) -> std::thread::JoinHandle<()> {
-        use crate::daemon::{read_message, write_message, Message, MessageType};
+        use crate::daemon::{Message, MessageType, read_message, write_message};
 
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         std::thread::spawn(move || {
@@ -838,7 +852,7 @@ mod tests {
         })
     }
     fn spawn_fake_daemon(socket: PathBuf) -> std::thread::JoinHandle<()> {
-        use crate::daemon::{read_message, write_message, Message, MessageType};
+        use crate::daemon::{Message, MessageType, read_message, write_message};
 
         let listener = std::os::unix::net::UnixListener::bind(&socket).unwrap();
         std::thread::spawn(move || {

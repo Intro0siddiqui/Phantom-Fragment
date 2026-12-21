@@ -38,14 +38,18 @@ pub fn apply_profile(name: &str) -> Result<(), SeccompError> {
     };
     let mut ctx = ScmpFilterContext::new(default_action)?;
 
+    #[cfg(target_arch = "x86_64")]
+    {
+        if let Err(e) = ctx.add_arch(ScmpArch::X86) {
+            log::warn!("Failed to add X86 arch to seccomp filter '{}': {}", name, e);
+        }
+        if let Err(e) = ctx.add_arch(ScmpArch::X32) {
+            log::warn!("Failed to add X32 arch to seccomp filter '{}': {}", name, e);
+        }
+    }
+
     match name {
         "default" | "sandbox" => {
-            #[cfg(target_arch = "x86_64")]
-            {
-                let _ = ctx.add_arch(ScmpArch::X86);
-                let _ = ctx.add_arch(ScmpArch::X32);
-            }
-
             // Block dangerous syscalls while allowing most operations
             let blocked_syscalls = [
                 "ptrace",
@@ -57,8 +61,16 @@ pub fn apply_profile(name: &str) -> Result<(), SeccompError> {
             ];
 
             for syscall_name in blocked_syscalls.iter() {
-                if let Ok(syscall) = ScmpSyscall::from_name(syscall_name) {
-                    ctx.add_rule(ScmpAction::Errno(libc::EPERM), syscall)?;
+                match ScmpSyscall::from_name(syscall_name) {
+                    Ok(syscall) => {
+                        ctx.add_rule(ScmpAction::Errno(libc::EPERM), syscall)?;
+                    }
+                    Err(e) => log::warn!(
+                        "Unknown syscall '{}' in seccomp profile '{}': {}",
+                        syscall_name,
+                        name,
+                        e
+                    ),
                 }
             }
         }
@@ -184,15 +196,30 @@ pub fn apply_profile(name: &str) -> Result<(), SeccompError> {
             ];
 
             for syscall_name in allowed.iter() {
-                if let Ok(syscall) = ScmpSyscall::from_name(syscall_name) {
-                    ctx.add_rule(ScmpAction::Allow, syscall)?;
+                match ScmpSyscall::from_name(syscall_name) {
+                    Ok(syscall) => {
+                        ctx.add_rule(ScmpAction::Allow, syscall)?;
+                    }
+                    Err(e) => log::warn!(
+                        "Unknown syscall '{}' in seccomp profile '{}': {}",
+                        syscall_name,
+                        name,
+                        e
+                    ),
                 }
             }
 
             // libseccomp does not synthesise this rule for us, so add it
             // explicitly: an explicit rule wins over the EPERM default action.
-            if let Ok(clone3) = ScmpSyscall::from_name("clone3") {
-                ctx.add_rule(ScmpAction::Errno(libc::ENOSYS), clone3)?;
+            match ScmpSyscall::from_name("clone3") {
+                Ok(clone3) => {
+                    ctx.add_rule(ScmpAction::Errno(libc::ENOSYS), clone3)?;
+                }
+                Err(e) => log::warn!(
+                    "Unknown syscall 'clone3' in seccomp profile '{}': {}",
+                    name,
+                    e
+                ),
             }
         }
         _ => return Err(SeccompError::UnknownProfile(name.to_string())),
@@ -274,11 +301,7 @@ mod tests {
             let errno = std::io::Error::last_os_error()
                 .raw_os_error()
                 .unwrap_or_default();
-            if errno == libc::ENOSYS {
-                0
-            } else {
-                2
-            }
+            if errno == libc::ENOSYS { 0 } else { 2 }
         }));
         let Some(code) = code else { return };
         assert_eq!(code, 0, "expected clone3 -> ENOSYS, child exited {code}");

@@ -50,11 +50,11 @@ impl ScanReport {
     }
 
     /// Generate report as string
-    pub fn generate(&self) -> String {
+    pub fn generate(&self) -> crate::Result<String> {
         match self.format {
-            ReportFormat::Text => self.generate_text(),
+            ReportFormat::Text => Ok(self.generate_text()),
             ReportFormat::Json => self.generate_json(),
-            ReportFormat::Markdown => self.generate_markdown(),
+            ReportFormat::Markdown => Ok(self.generate_markdown()),
         }
     }
 
@@ -191,8 +191,10 @@ impl ScanReport {
     }
 
     /// Generate JSON report
-    fn generate_json(&self) -> String {
-        serde_json::to_string_pretty(&self.result).unwrap_or_default()
+    fn generate_json(&self) -> crate::Result<String> {
+        serde_json::to_string_pretty(&self.result).map_err(|e| {
+            crate::ScannerError::Other(format!("Failed to serialize JSON report: {}", e))
+        })
     }
 
     /// Generate Markdown report
@@ -365,7 +367,7 @@ mod tests {
     fn test_text_report_generation() {
         let result = create_test_result();
         let report = ScanReport::new(result, ReportFormat::Text);
-        let output = report.generate();
+        let output = report.generate().unwrap();
 
         assert!(output.contains("Security Scan Report"));
         assert!(output.contains("test:latest"));
@@ -376,7 +378,7 @@ mod tests {
     fn test_json_report_generation() {
         let result = create_test_result();
         let report = ScanReport::new(result, ReportFormat::Json);
-        let output = report.generate();
+        let output = report.generate().unwrap();
 
         assert!(output.contains("\"image_ref\""));
         assert!(output.contains("\"test:latest\""));
@@ -386,7 +388,7 @@ mod tests {
     fn test_markdown_report_generation() {
         let result = create_test_result();
         let report = ScanReport::new(result, ReportFormat::Markdown);
-        let output = report.generate();
+        let output = report.generate().unwrap();
 
         assert!(output.contains("# Security Scan Report"));
         assert!(output.contains("| Metric | Value |"));

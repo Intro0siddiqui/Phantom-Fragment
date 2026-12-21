@@ -1,14 +1,14 @@
 use anyhow::{Context, Result};
 use colored::*;
 use health_rs::is_process_alive;
-use nix::sys::signal::{kill, Signal};
+use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::daemon::{start_daemon_background, DaemonConfig};
+use crate::daemon::{DaemonConfig, start_daemon_background};
 use crate::daemon::{DaemonSupervisor, SupervisorConfig};
-use crate::fragment_pool::{pool_dir, FragmentPool};
+use crate::fragment_pool::{FragmentPool, pool_dir};
 use crate::ui::{info, print_divider_full, print_header, success};
 use execution_rs::HardwareProfile;
 

@@ -201,9 +201,14 @@ impl RegistryPusher {
             .ok_or_else(|| RegistryError::Other("No upload location in response".to_string()))?;
 
         // Upload blob
+        let sep = if upload_location.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
         let response = self
             .client
-            .put(format!("{}&digest={}", upload_location, digest))
+            .put(format!("{}{}digest={}", upload_location, sep, digest))
             .header("Authorization", format!("Bearer {}", token))
             .header("Content-Type", "application/octet-stream")
             .body(data)
@@ -267,9 +272,14 @@ impl RegistryPusher {
             .and_then(|v| v.to_str().ok())
             .ok_or_else(|| RegistryError::Other("No upload location".to_string()))?;
 
+        let sep = if upload_location.contains('?') {
+            '&'
+        } else {
+            '?'
+        };
         let response = self
             .client
-            .put(format!("{}&digest={}", upload_location, digest))
+            .put(format!("{}{}digest={}", upload_location, sep, digest))
             .header("Authorization", format!("Bearer {}", token))
             .header("Content-Type", "application/octet-stream")
             .body(data)
@@ -524,8 +534,8 @@ mod tests {
 
     #[tokio::test]
     async fn test_concurrent_layer_push_ordering_and_speedup() {
-        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
         use std::time::{Duration, Instant};
 
         // Simulate layer pushing with artificial delay

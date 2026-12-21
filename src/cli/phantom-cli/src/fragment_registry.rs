@@ -106,18 +106,31 @@ impl FragmentRegistry {
         }
 
         // Load existing fragments if file exists
-        let fragments = if registry_path.exists() {
-            let data = fs::read_to_string(&registry_path)
-                .with_context(|| format!("Failed to read registry: {:?}", registry_path))?;
-            serde_json::from_str(&data).with_context(|| "Failed to parse registry JSON")?
-        } else {
-            HashMap::new()
-        };
+        let fragments = Self::load_from_disk(&registry_path)?;
 
         Ok(Self {
             registry_path,
             fragments,
         })
+    }
+
+    fn load_from_disk(registry_path: &Path) -> Result<HashMap<String, FragmentInfo>> {
+        if registry_path.exists() {
+            let data = fs::read_to_string(registry_path)
+                .with_context(|| format!("Failed to read registry: {:?}", registry_path))?;
+            serde_json::from_str(&data).with_context(|| "Failed to parse registry JSON")
+        } else {
+            Ok(HashMap::new())
+        }
+    }
+
+    fn lock_path(&self) -> PathBuf {
+        self.registry_path.with_extension("json.lock")
+    }
+
+    fn reload_locked(&mut self) -> Result<()> {
+        self.fragments = Self::load_from_disk(&self.registry_path)?;
+        Ok(())
     }
 
     /// Get default registry path: ~/.phantom/registry.json
@@ -128,8 +141,10 @@ impl FragmentRegistry {
 
     /// Register a new fragment
     pub fn register(&mut self, info: FragmentInfo) -> Result<()> {
+        let _lock = RegistryLock::acquire(&self.lock_path())?;
+        self.reload_locked()?;
         self.fragments.insert(info.name.clone(), info);
-        self.save()
+        self.save_locked()
     }
 
     /// Get fragment info by name
@@ -152,27 +167,33 @@ impl FragmentRegistry {
 
     /// Update fragment status
     pub fn update_status(&mut self, name: &str, status: FragmentStatus) -> Result<()> {
+        let _lock = RegistryLock::acquire(&self.lock_path())?;
+        self.reload_locked()?;
         if let Some(fragment) = self.fragments.get_mut(name) {
             fragment.status = status;
-            self.save()
+            self.save_locked()
         } else {
             anyhow::bail!("Fragment not found: {}", name)
         }
     }
 
     pub fn update_pid(&mut self, name: &str, pid: u32) -> Result<()> {
+        let _lock = RegistryLock::acquire(&self.lock_path())?;
+        self.reload_locked()?;
         if let Some(fragment) = self.fragments.get_mut(name) {
             fragment.pid = Some(pid);
-            self.save()
+            self.save_locked()
         } else {
             anyhow::bail!("Fragment not found: {}", name)
         }
     }
 
     pub fn update_validated(&mut self, name: &str, timestamp: u64) -> Result<()> {
+        let _lock = RegistryLock::acquire(&self.lock_path())?;
+        self.reload_locked()?;
         if let Some(fragment) = self.fragments.get_mut(name) {
             fragment.last_validated = Some(timestamp);
-            self.save()
+            self.save_locked()
         } else {
             anyhow::bail!("Fragment not found: {}", name)
         }
@@ -180,10 +201,12 @@ impl FragmentRegistry {
 
     /// Remove a fragment from the registry
     pub fn remove(&mut self, name: &str) -> Result<()> {
+        let _lock = RegistryLock::acquire(&self.lock_path())?;
+        self.reload_locked()?;
         self.fragments
             .remove(name)
             .context(format!("Fragment not found: {}", name))?;
-        self.save()
+        self.save_locked()
     }
 
     /// Check if fragment exists
@@ -241,6 +264,9 @@ impl FragmentRegistry {
     /// # Errors
     /// Returns error if saving the registry fails
     pub fn prune_stale(&mut self) -> Result<Vec<String>> {
+        let _lock = RegistryLock::acquire(&self.lock_path())?;
+        self.reload_locked()?;
+
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
@@ -273,7 +299,7 @@ impl FragmentRegistry {
         if changed {
             // Persist even when nothing was pruned: otherwise the refreshed
             // `last_validated` timestamps for live fragments are silently lost.
-            self.save()?;
+            self.save_locked()?;
         }
 
         if !pruned.is_empty() {
@@ -294,6 +320,9 @@ impl FragmentRegistry {
     /// # Errors
     /// Returns error if saving the registry fails
     pub fn validate_all(&mut self) -> Result<usize> {
+        let _lock = RegistryLock::acquire(&self.lock_path())?;
+        self.reload_locked()?;
+
         let now = SystemTime::now()
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap_or_default()
@@ -320,24 +349,23 @@ impl FragmentRegistry {
         }
 
         info!("Validated {} running fragment(s)", validated_count);
-        self.save()?;
+        self.save_locked()?;
 
         Ok(validated_count)
     }
 
-    /// Save registry to disk
+    /// Save registry to disk while `RegistryLock` is already held.
     ///
     /// Writes to a temporary file, fsyncs it, then renames it over the
     /// registry. Readers therefore always see either the old or the new
     /// complete file, never a partially written one.
-    fn save(&self) -> Result<()> {
+    fn save_locked(&self) -> Result<()> {
         let data = serde_json::to_string_pretty(&self.fragments)
             .context("Failed to serialize registry")?;
 
-        let lock_path = self.registry_path.with_extension("json.lock");
-        let _lock = RegistryLock::acquire(&lock_path)?;
-
-        let temp_path = self.registry_path.with_extension(format!("json.{}.tmp", std::process::id()));
+        let temp_path = self
+            .registry_path
+            .with_extension(format!("json.{}.tmp", std::process::id()));
         {
             let mut file = fs::File::create(&temp_path)
                 .with_context(|| format!("Failed to create temporary registry: {:?}", temp_path))?;

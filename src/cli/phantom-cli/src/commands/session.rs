@@ -2,9 +2,9 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 
 use crate::commands::CommandContext;
-use crate::daemon::{attach_session, exec_session_in_daemon, ExecRequest, PROFILE_ENV};
-use crate::fragment_pool::{pool_dir, FragmentPool};
-use crate::session::{session_is_alive, SessionState, SessionStore};
+use crate::daemon::{ExecRequest, PROFILE_ENV, attach_session, exec_session_in_daemon};
+use crate::fragment_pool::{FragmentPool, pool_dir};
+use crate::session::{SessionState, SessionStore, session_is_alive};
 
 #[derive(clap::Subcommand, Clone, Debug)]
 pub enum SessionCommands {

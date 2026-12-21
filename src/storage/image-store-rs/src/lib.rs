@@ -115,12 +115,17 @@ impl ImageStore {
         // Initialize blob store for content-addressable layer storage
         let blob_store = BlobStore::new(&blobs_dir)?;
 
-        // Load existing metadata
-        let metadata = if metadata_path.exists() {
-            let content = fs::read_to_string(&metadata_path)?;
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            HashMap::new()
+        // Load existing metadata (propagate parse errors instead of wiping metadata)
+        let metadata = match fs::read_to_string(&metadata_path) {
+            Ok(content) => serde_json::from_str(&content).map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to parse metadata file {}: {}",
+                    metadata_path.display(),
+                    e
+                )
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => return Err(e.into()),
         };
 
         let mut store = Self {
@@ -330,7 +335,7 @@ impl ImageStore {
         };
 
         // Store image manifest in images directory
-        let simple_name = name.replace(":", "_").replace("/", "_");
+        let simple_name = name.replace(':', "-").replace('/', "_");
         let image_dir = self.config.base_path.join("images").join(&simple_name);
         fs::create_dir_all(&image_dir)?;
 
@@ -353,7 +358,7 @@ impl ImageStore {
 
     /// Get image path by reference
     pub fn get_image_path(&self, image_ref: &str) -> Option<PathBuf> {
-        let simple_name = image_ref.replace(":", "_").replace("/", "_");
+        let simple_name = image_ref.replace(':', "-").replace('/', "_");
         let image_dir = self.config.base_path.join("images").join(&simple_name);
         if image_dir.exists() {
             Some(image_dir)
@@ -437,13 +442,23 @@ impl ImageStore {
         self.metadata.values().cloned().collect()
     }
 
-    /// Save metadata to disk (only if dirty)
+    /// Save metadata to disk atomically (only if dirty)
     fn save_metadata(&mut self) -> Result<()> {
         if !self.dirty {
             return Ok(());
         }
         let json = serde_json::to_string_pretty(&self.metadata)?;
-        fs::write(&self.metadata_path, json)?;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_path = self.metadata_path.with_extension(format!(
+            "json.{}.{}.tmp",
+            std::process::id(),
+            unique
+        ));
+        fs::write(&tmp_path, json)?;
+        fs::rename(&tmp_path, &self.metadata_path)?;
         self.dirty = false;
         Ok(())
     }

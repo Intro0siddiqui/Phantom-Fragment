@@ -1,7 +1,7 @@
 //! Rootfs Executor - Execute commands inside extracted rootfs with namespace isolation
 
 use anyhow::{Context, Result};
-use nix::mount::{mount, MsFlags};
+use nix::mount::{MsFlags, mount};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -474,7 +474,7 @@ impl RootfsExecutor {
 
     /// Cleanup mounts
     fn cleanup_mounts(&self, rootfs: &Path) -> Result<()> {
-        use nix::mount::{umount2, MntFlags};
+        use nix::mount::{MntFlags, umount2};
 
         log::info!("Cleaning up native mounts for {}", rootfs.display());
 

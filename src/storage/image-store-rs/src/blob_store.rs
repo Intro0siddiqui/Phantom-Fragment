@@ -19,6 +19,11 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+/// Shorten a digest for logging without risking an out-of-bounds or char-boundary panic.
+fn short_digest(digest: &str) -> String {
+    digest.chars().take(12).collect()
+}
+
 /// Track layer references for deduplication
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerRef {
@@ -51,12 +56,17 @@ impl BlobStore {
 
         let refs_path = base_path.join("layer_refs.json");
 
-        // Load existing layer references
-        let layer_refs = if refs_path.exists() {
-            let content = fs::read_to_string(&refs_path)?;
-            serde_json::from_str(&content).unwrap_or_default()
-        } else {
-            HashMap::new()
+        // Load existing layer references (propagate parse errors instead of wiping metadata)
+        let layer_refs = match fs::read_to_string(&refs_path) {
+            Ok(content) => serde_json::from_str(&content).map_err(|e| {
+                anyhow::anyhow!(
+                    "Failed to parse layer refs file {}: {}",
+                    refs_path.display(),
+                    e
+                )
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => HashMap::new(),
+            Err(e) => return Err(e.into()),
         };
 
         Ok(Self {
@@ -117,9 +127,9 @@ impl BlobStore {
             let mut file = fs::File::create(&blob_path)?;
             file.write_all(data)?;
 
-            log::info!("Layer {} stored (new)", &digest[..12]);
+            log::info!("Layer {} stored (new)", short_digest(&digest));
         } else {
-            log::info!("Layer {} reused (already exists)", &digest[..12]);
+            log::info!("Layer {} reused (already exists)", short_digest(&digest));
         }
 
         // Update reference count
@@ -177,13 +187,13 @@ impl BlobStore {
                 let blob_path = self.blob_path(digest);
                 if blob_path.exists() {
                     fs::remove_file(&blob_path)?;
-                    log::info!("Layer {} removed (no references)", &digest[..12]);
+                    log::info!("Layer {} removed (no references)", short_digest(digest));
                 }
                 self.layer_refs.remove(digest);
             } else {
                 log::info!(
                     "Layer {} kept (referenced by {} images)",
-                    &digest[..12],
+                    short_digest(digest),
                     layer_ref.ref_count
                 );
             }
@@ -211,10 +221,18 @@ impl BlobStore {
             .unwrap_or_default()
     }
 
-    /// Save layer references to disk
+    /// Save layer references to disk atomically
     fn save_refs(&self) -> Result<()> {
         let json = serde_json::to_string_pretty(&self.layer_refs)?;
-        fs::write(&self.refs_path, json)?;
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let tmp_path =
+            self.refs_path
+                .with_extension(format!("json.{}.{}.tmp", std::process::id(), unique));
+        fs::write(&tmp_path, json)?;
+        fs::rename(&tmp_path, &self.refs_path)?;
         Ok(())
     }
 
@@ -279,7 +297,7 @@ impl BlobStore {
 
         // Use first 2 chars for directory sharding (prevents too many files in one dir)
         // e.g., sha256:abcd1234 -> blobs/ab/cd1234
-        if hash.len() >= 4 {
+        if hash.is_ascii() && hash.len() >= 4 {
             self.base_path.join(&hash[0..2]).join(&hash[2..])
         } else {
             self.base_path.join(hash)

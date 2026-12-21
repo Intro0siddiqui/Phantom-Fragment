@@ -123,7 +123,7 @@ impl FragmentProfiler {
                     return Err(DebugError::unsupported(format!(
                         "profile type: {}",
                         profile_type
-                    )))
+                    )));
                 }
             };
             self.profilers.insert(profile_type.to_string(), backend);

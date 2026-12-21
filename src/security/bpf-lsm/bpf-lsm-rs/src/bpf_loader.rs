@@ -101,13 +101,12 @@ impl BpfProgramLoader {
                 return Ok(false);
             }
             // Prefer CAP_BPF on kernels >= 5.8; fall back to CAP_SYS_ADMIN
-            let has_bpf = caps::has_cap(None, CapSet::Effective, Capability::CAP_BPF)
-                .unwrap_or(false);
+            let has_bpf =
+                caps::has_cap(None, CapSet::Effective, Capability::CAP_BPF).unwrap_or(false);
             if has_bpf {
                 return Ok(true);
             }
-            Ok(caps::has_cap(None, CapSet::Effective, Capability::CAP_SYS_ADMIN)
-                .unwrap_or(false))
+            Ok(caps::has_cap(None, CapSet::Effective, Capability::CAP_SYS_ADMIN).unwrap_or(false))
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -181,8 +180,8 @@ impl BpfProgramLoader {
         info!("Loading BPF program '{}' using aya", name);
 
         // Load BPF object into kernel
-        let mut bpf =
-            Ebpf::load(bytecode).map_err(|e| anyhow::anyhow!("Failed to load BPF object: {}", e))?;
+        let mut bpf = Ebpf::load(bytecode)
+            .map_err(|e| anyhow::anyhow!("Failed to load BPF object: {}", e))?;
 
         info!("BPF object loaded successfully");
 

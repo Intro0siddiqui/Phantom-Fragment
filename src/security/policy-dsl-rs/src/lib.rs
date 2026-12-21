@@ -61,6 +61,8 @@ pub struct SeccompRule {
 pub struct SyscallArg {
     pub index: u32,
     pub value: u64,
+    #[serde(default)]
+    pub mask: Option<u64>,
     pub op: String, // "eq", "ne", "gt", "ge", "lt", "le", "masked_eq"
 }
 
@@ -143,7 +145,10 @@ impl PolicyCompiler {
     }
 
     /// Validate and preserve cgroup resource limits
-    fn compile_cgroups(&self, cgroups: &CgroupPolicy) -> Result<Option<CgroupPolicy>, PhantomError> {
+    fn compile_cgroups(
+        &self,
+        cgroups: &CgroupPolicy,
+    ) -> Result<Option<CgroupPolicy>, PhantomError> {
         if cgroups.pids_limit.is_none()
             && cgroups.memory_limit_mb.is_none()
             && cgroups.cpu_quota.is_none()
@@ -184,7 +189,7 @@ impl PolicyCompiler {
                 return Err(PhantomError::Internal(format!(
                     "Invalid seccomp default_action: {}",
                     other
-                )))
+                )));
             }
         };
 
@@ -208,7 +213,7 @@ impl PolicyCompiler {
                     return Err(PhantomError::Internal(format!(
                         "Invalid seccomp rule action: {}",
                         other
-                    )))
+                    )));
                 }
             };
 
@@ -226,12 +231,20 @@ impl PolicyCompiler {
                         "ge" => ScmpCompareOp::GreaterEqual,
                         "lt" => ScmpCompareOp::Less,
                         "le" => ScmpCompareOp::LessOrEqual,
-                        "masked_eq" => ScmpCompareOp::MaskedEqual(arg.value),
+                        "masked_eq" => {
+                            let mask = arg.mask.ok_or_else(|| {
+                                PhantomError::Internal(format!(
+                                    "masked_eq requires 'mask' field for syscall '{}'",
+                                    rule.syscall
+                                ))
+                            })?;
+                            ScmpCompareOp::MaskedEqual(mask)
+                        }
                         other => {
                             return Err(PhantomError::Internal(format!(
                                 "Invalid seccomp comparison op: {}",
                                 other
-                            )))
+                            )));
                         }
                     };
                     comparators.push(ScmpArgCompare::new(arg.index, cmp_op, arg.value));
@@ -326,7 +339,7 @@ impl PolicyCompiler {
                         return Err(PhantomError::Internal(format!(
                             "Invalid landlock access: {}",
                             access_str
-                        )))
+                        )));
                     }
                 };
                 access_mask |= mask;

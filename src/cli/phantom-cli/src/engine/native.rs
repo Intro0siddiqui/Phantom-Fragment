@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::engine::sandbox::{
-    apply_child_landlock, drop_child_capabilities, write_proc_file, ChildPolicy,
+    ChildPolicy, apply_child_landlock, drop_child_capabilities, write_proc_file,
 };
 use crate::layer::{ChildLayer, LayerKind, LayerPaths};
 
@@ -278,8 +278,8 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
 
     let command = Command::new(spec)?;
 
-    let (read_pipe, write_pipe) = std::io::pipe()
-        .map_err(|e| NativeFailure::Fatal(format!("pipe failed: {}", e)))?;
+    let (read_pipe, write_pipe) =
+        std::io::pipe().map_err(|e| NativeFailure::Fatal(format!("pipe failed: {}", e)))?;
     let write_fd = write_pipe.as_raw_fd();
 
     // Capture CLI PID before fork so the sandbox child can verify its parent
@@ -347,7 +347,7 @@ fn exit_code(status: libc::c_int) -> i32 {
 /// Wait for `pid` from the parent using `nix`, retrying on `EINTR`.
 fn wait_for_parent(pid: libc::pid_t) -> i32 {
     use nix::errno::Errno;
-    use nix::sys::wait::{waitpid, WaitStatus};
+    use nix::sys::wait::{WaitStatus, waitpid};
     use nix::unistd::Pid;
 
     loop {
@@ -834,17 +834,37 @@ fn null_terminated(args: &[CString]) -> Vec<*const libc::c_char> {
 /// Terminal-generated signals already reach the command through the process
 /// group; this covers `kill <phantom-pid>` and service managers that signal
 /// only the direct child.
+const FORWARDED_SIGNALS: [libc::c_int; 4] =
+    [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT];
+static PREV_SIGNAL_HANDLERS: [std::sync::atomic::AtomicUsize; 4] = [
+    std::sync::atomic::AtomicUsize::new(libc::SIG_DFL),
+    std::sync::atomic::AtomicUsize::new(libc::SIG_DFL),
+    std::sync::atomic::AtomicUsize::new(libc::SIG_DFL),
+    std::sync::atomic::AtomicUsize::new(libc::SIG_DFL),
+];
+
 fn forward_signals_to(reaper: libc::pid_t) {
     REAPER_PID.store(reaper, Ordering::SeqCst);
-    for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGHUP, libc::SIGQUIT] {
-        // SAFETY: installing a handler that only calls kill(2).
-        unsafe { libc::signal(sig, forward_to_reaper as *const () as libc::sighandler_t) };
+    for (slot, &sig) in PREV_SIGNAL_HANDLERS.iter().zip(FORWARDED_SIGNALS.iter()) {
+        // SAFETY: installing a handler that only calls kill(2) and saving the
+        // previous disposition so `clear_signal_forwarding` can restore it.
+        let prev =
+            unsafe { libc::signal(sig, forward_to_reaper as *const () as libc::sighandler_t) };
+        slot.store(prev, Ordering::SeqCst);
     }
 }
 
-/// Forget the reaper so late signals do not hit a recycled pid.
+/// Forget the reaper and restore the previous signal handlers so late signals
+/// do not hit a recycled pid or get swallowed.
 fn clear_signal_forwarding() {
     REAPER_PID.store(0, Ordering::SeqCst);
+    for (slot, &sig) in PREV_SIGNAL_HANDLERS.iter().zip(FORWARDED_SIGNALS.iter()) {
+        let prev = slot.swap(libc::SIG_DFL, Ordering::SeqCst);
+        if prev != libc::SIG_ERR {
+            // SAFETY: restoring the handler previously returned by signal(2).
+            unsafe { libc::signal(sig, prev) };
+        }
+    }
 }
 
 /// Write the resolv.conf that an image with network access gets bound over.

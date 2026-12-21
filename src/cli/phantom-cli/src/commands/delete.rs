@@ -35,6 +35,16 @@ pub struct DeleteArgs {
 /// * `Some(PathBuf)` - Path to the rootfs directory if found
 /// * `None` - If rootfs doesn't exist
 pub fn find_fragment_rootfs(name: &str, paths: &crate::config::PhantomPaths) -> Option<PathBuf> {
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains("..")
+    {
+        return None;
+    }
     let rootfs_path = paths.rootfs().join(name);
     if rootfs_path.exists() {
         Some(rootfs_path)

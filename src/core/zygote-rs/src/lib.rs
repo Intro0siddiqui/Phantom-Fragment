@@ -156,7 +156,7 @@ impl ZygoteCommand {
                 _ => {
                     return Err(PhantomError::InvalidInput(
                         "rootfs is required for setup commands".to_string(),
-                    ))
+                    ));
                 }
             }
         } else if self.exec_path.is_empty() {
@@ -292,8 +292,7 @@ pub fn decode_exit_status(status: i32) -> i32 {
     }
 }
 
-static ACTIVE_POOL_GEN: std::sync::atomic::AtomicU64 =
-    std::sync::atomic::AtomicU64::new(0);
+static ACTIVE_POOL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Zygote pool for pre-warmed processes.
 pub struct ZygotePool {
@@ -417,7 +416,9 @@ impl ZygotePool {
             }
             WaitStatus::Stopped(_, sig) => ((sig as i32) << 8) | 0x7f,
             WaitStatus::Continued(_) => 0xffff,
-            WaitStatus::PtraceEvent(_, sig, event) => ((event as i32) << 16) | ((sig as i32) << 8) | 0x7f,
+            WaitStatus::PtraceEvent(_, sig, event) => {
+                ((event as i32) << 16) | ((sig as i32) << 8) | 0x7f
+            }
             WaitStatus::PtraceSyscall(_) => ((libc::SIGTRAP | 0x80) << 8) | 0x7f,
             WaitStatus::StillAlive => 0,
         }
@@ -430,7 +431,7 @@ impl ZygotePool {
     /// their status is returned by [`ZygotePool::send_command`] instead.
     pub fn wait(&mut self, pid: i32) -> Result<i32, PhantomError> {
         use nix::errno::Errno;
-        use nix::sys::wait::{waitpid, WaitStatus};
+        use nix::sys::wait::{WaitStatus, waitpid};
         use nix::unistd::Pid;
 
         loop {
@@ -455,7 +456,7 @@ impl ZygotePool {
     /// a zygote-executed grandchild).
     pub fn wait_no_hang(&mut self, pid: i32) -> Result<Option<i32>, PhantomError> {
         use nix::errno::Errno;
-        use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+        use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
         use nix::unistd::Pid;
 
         loop {
@@ -498,11 +499,7 @@ impl ZygotePool {
     pub fn get_socket(&self, pid: i32) -> Option<RawFd> {
         // SAFETY: the FFI entry point only reads pool bookkeeping.
         let fd = unsafe { phantom_zygote_get_socket(pid) };
-        if fd >= 0 {
-            Some(fd)
-        } else {
-            None
-        }
+        if fd >= 0 { Some(fd) } else { None }
     }
 }
 
@@ -532,11 +529,7 @@ pub fn send_command_raw(pid: i32, command: &ZygoteCommand) -> Result<(), Phantom
 pub fn get_socket_fd(pid: i32) -> Option<RawFd> {
     // SAFETY: the FFI entry point only reads pool bookkeeping.
     let fd = unsafe { phantom_zygote_get_socket(pid) };
-    if fd >= 0 {
-        Some(fd)
-    } else {
-        None
-    }
+    if fd >= 0 { Some(fd) } else { None }
 }
 
 #[cfg(test)]
@@ -696,10 +689,12 @@ mod tests {
         let too_long = "/".repeat(MAX_PATH_LEN + 1);
 
         assert!(ZygoteCommand::new(too_long.clone()).serialize().is_err());
-        assert!(ZygoteCommand::new("/bin/true".to_string())
-            .cwd(too_long.clone())
-            .serialize()
-            .is_err());
+        assert!(
+            ZygoteCommand::new("/bin/true".to_string())
+                .cwd(too_long.clone())
+                .serialize()
+                .is_err()
+        );
         assert!(ZygoteCommand::mother_setup(too_long).serialize().is_err());
     }
 

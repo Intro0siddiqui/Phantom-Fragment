@@ -103,11 +103,7 @@ impl NumaManager {
 
     pub fn alloc_on_node(size: usize, node: i32) -> Option<*mut c_void> {
         let ptr = unsafe { phantom_numa_alloc_on_node(size, node) };
-        if ptr.is_null() {
-            None
-        } else {
-            Some(ptr)
-        }
+        if ptr.is_null() { None } else { Some(ptr) }
     }
 
     /// # Safety

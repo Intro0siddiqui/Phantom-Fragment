@@ -1,8 +1,8 @@
 use anyhow::Result;
 use colored::*;
 use std::sync::{
-    atomic::{AtomicBool, Ordering},
     Arc,
+    atomic::{AtomicBool, Ordering},
 };
 
 use crate::commands::CommandContext;

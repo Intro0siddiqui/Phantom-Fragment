@@ -982,7 +982,7 @@ fn fork_from_daemon(
     hardware_profile: Option<&execution_rs::HardwareProfile>,
     profile_name: Option<&str>,
 ) -> anyhow::Result<i32> {
-    use crate::daemon::{exec_in_daemon, ExecRequest, PROFILE_ENV};
+    use crate::daemon::{ExecRequest, PROFILE_ENV, exec_in_daemon};
 
     if !socket_path.exists() {
         anyhow::bail!("Socket file not found - daemon may have crashed");

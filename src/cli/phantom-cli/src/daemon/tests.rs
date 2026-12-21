@@ -11,9 +11,9 @@
 #[allow(clippy::module_inception)]
 mod tests {
     use crate::daemon::warm::{
+        DaemonConfig, ExecRequest, ExecResponse, Message, MessageType, PROFILE_ENV, WarmDaemon,
         attach_session, exec_in_daemon, is_safe_command, ping_daemon, read_message,
-        read_message_with_fds, write_message, DaemonConfig, ExecRequest, ExecResponse, Message,
-        MessageType, WarmDaemon, PROFILE_ENV,
+        read_message_with_fds, write_message,
     };
     use crate::session::{SessionState, SessionStore};
     use execution_rs::HardwareProfile;
@@ -2383,10 +2383,12 @@ read dummy
         // Attempting pause via CLI helper also errors
         let cli_pause_err = crate::commands::session::pause(&session_name);
         assert!(cli_pause_err.is_err());
-        assert!(cli_pause_err
-            .unwrap_err()
-            .to_string()
-            .contains("detach first"));
+        assert!(
+            cli_pause_err
+                .unwrap_err()
+                .to_string()
+                .contains("detach first")
+        );
 
         // Cleanup
         crate::commands::session::kill(&session_name).ok();

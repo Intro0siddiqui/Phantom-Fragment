@@ -262,7 +262,7 @@ fn extract_rootfs_with_guestfish(raw_path: &Path, rootfs_dir: &Path) -> Result<(
 
 /// Extract rootfs by mounting the raw image (fallback method)
 fn extract_rootfs_with_mount(raw_path: &Path, rootfs_dir: &Path) -> Result<()> {
-    use nix::mount::{mount, umount2, MntFlags};
+    use nix::mount::{MntFlags, mount, umount2};
     use nix::unistd::geteuid;
     use std::fs;
     use std::process::Command;
@@ -387,35 +387,69 @@ fn generate_fragmentfile_from_rootfs(
     // Try to detect the OS from the rootfs
     let os_info = detect_os_from_rootfs(rootfs_dir);
 
+    if base.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        anyhow::bail!("Invalid base image name: contains whitespace or control characters");
+    }
+    let rootfs_str = rootfs_dir
+        .to_str()
+        .context("Rootfs directory path is not valid UTF-8")?;
+    if rootfs_str
+        .chars()
+        .any(|c| c == '\n' || c == '\r' || c == '\0')
+    {
+        anyhow::bail!("Invalid rootfs path: contains control characters");
+    }
+
+    let sanitize_comment = |s: &str| s.replace(['\r', '\n', '\0'], " ");
+    let escape_quoted = |s: &str| {
+        s.replace('\\', "\\\\")
+            .replace('"', "\\\"")
+            .replace(['\r', '\n', '\0'], " ")
+    };
+
     let mut fragment_content = String::new();
-    fragment_content.push_str(&format!("# Imported from {} image\n", source_type));
-    fragment_content.push_str(&format!("# Source: {}\n", rootfs_dir.display()));
+    fragment_content.push_str(&format!(
+        "# Imported from {} image\n",
+        sanitize_comment(source_type)
+    ));
+    fragment_content.push_str(&format!("# Source: {}\n", sanitize_comment(rootfs_str)));
 
     if let Some((os_name, os_version)) = &os_info {
-        fragment_content.push_str(&format!("# Detected OS: {} {}\n", os_name, os_version));
+        fragment_content.push_str(&format!(
+            "# Detected OS: {} {}\n",
+            sanitize_comment(os_name),
+            sanitize_comment(os_version)
+        ));
     }
 
     fragment_content.push_str(&format!("FROM {}\n", base));
-    fragment_content.push_str(&format!("COPY {} /\n", rootfs_dir.display()));
+    let copy_json =
+        serde_json::to_string(&[rootfs_str, "/"]).context("Failed to encode COPY instruction")?;
+    fragment_content.push_str(&format!("COPY {}\n", copy_json));
 
     // Add detected init system
-    if let Some(init) = detect_init_system(rootfs_dir) {
-        fragment_content.push_str(&format!("CMD [\"{}\"]\n", init));
-    } else {
-        fragment_content.push_str("CMD [\"/bin/sh\"]\n");
-    }
+    let init_cmd = detect_init_system(rootfs_dir).unwrap_or_else(|| "/bin/sh".to_string());
+    let cmd_json =
+        serde_json::to_string(&[init_cmd]).context("Failed to encode CMD instruction")?;
+    fragment_content.push_str(&format!("CMD {}\n", cmd_json));
 
     // Add labels
     if let Some((os_name, os_version)) = &os_info {
-        fragment_content.push_str(&format!("LABEL org.phantom.os=\"{}\"\n", os_name));
+        fragment_content.push_str(&format!(
+            "LABEL org.phantom.os=\"{}\"\n",
+            escape_quoted(os_name)
+        ));
         if !os_version.is_empty() {
             fragment_content.push_str(&format!(
                 "LABEL org.phantom.os.version=\"{}\"\n",
-                os_version
+                escape_quoted(os_version)
             ));
         }
     }
-    fragment_content.push_str(&format!("LABEL org.phantom.source=\"{}\"\n", source_type));
+    fragment_content.push_str(&format!(
+        "LABEL org.phantom.source=\"{}\"\n",
+        escape_quoted(source_type)
+    ));
 
     fs::write(output_path, fragment_content).context("Failed to write Fragmentfile")?;
 

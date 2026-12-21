@@ -29,35 +29,59 @@ pub enum CgroupError {
 
 pub struct CgroupManager {
     full_path: PathBuf,
+    valid: bool,
 }
 
 impl CgroupManager {
     pub fn new(path: &str) -> Self {
         let base = PathBuf::from("/sys/fs/cgroup");
         let raw = Path::new(path);
+        let mut valid = true;
+
         let rel = if raw.is_absolute() {
-            raw.strip_prefix(&base).unwrap_or_else(|_| {
-                log::warn!("Rejecting cgroup path outside /sys/fs/cgroup: {}", path);
-                Path::new("")
-            })
+            match raw.strip_prefix(&base) {
+                Ok(stripped) => stripped,
+                Err(_) => {
+                    log::warn!("Rejecting cgroup path outside /sys/fs/cgroup: {}", path);
+                    valid = false;
+                    Path::new("")
+                }
+            }
         } else {
             raw
         };
 
-        let mut full_path = base;
-        for component in rel.components() {
-            match component {
-                Component::Normal(c) => full_path.push(c),
-                Component::CurDir
-                | Component::ParentDir
-                | Component::RootDir
-                | Component::Prefix(_) => {}
+        let mut full_path = base.clone();
+        if valid {
+            for component in rel.components() {
+                match component {
+                    Component::Normal(c) => full_path.push(c),
+                    Component::CurDir => {}
+                    Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                        log::warn!("Rejecting cgroup path with disallowed component: {}", path);
+                        valid = false;
+                        break;
+                    }
+                }
             }
         }
-        Self { full_path }
+
+        if full_path == base {
+            valid = false;
+        }
+
+        Self { full_path, valid }
+    }
+
+    fn ensure_valid(&self) -> Result<(), CgroupError> {
+        if !self.valid {
+            return Err(CgroupError::InvalidPath);
+        }
+        Ok(())
     }
 
     pub fn create(&self) -> Result<(), CgroupError> {
+        self.ensure_valid()?;
         if !self.full_path.exists() {
             fs::create_dir_all(&self.full_path)?;
         }
@@ -65,6 +89,7 @@ impl CgroupManager {
     }
 
     pub fn set_memory_limit(&self, limit_mb: u64) -> Result<(), CgroupError> {
+        self.ensure_valid()?;
         let limit_bytes = limit_mb
             .checked_mul(1024)
             .and_then(|v| v.checked_mul(1024))
@@ -155,6 +180,7 @@ impl CgroupManager {
     }
 
     pub fn set_cpu_weight(&self, weight: u64) -> Result<(), CgroupError> {
+        self.ensure_valid()?;
         let path = self.full_path.join("cpu.weight");
 
         if !path.exists() {
@@ -172,6 +198,7 @@ impl CgroupManager {
     }
 
     pub fn add_process(&self, pid: i32) -> Result<(), CgroupError> {
+        self.ensure_valid()?;
         let path = self.full_path.join("cgroup.procs");
         let mut file = File::options().write(true).open(path)?;
         write!(file, "{}", pid)?;
@@ -208,6 +235,7 @@ impl CgroupManager {
 
     /// Freeze all processes in this cgroup via cgroups v2 cgroup.freeze.
     pub fn freeze(&self) -> Result<(), CgroupError> {
+        self.ensure_valid()?;
         let path = self.full_path.join("cgroup.freeze");
         if !path.exists() {
             return Err(std::io::Error::new(
@@ -224,6 +252,7 @@ impl CgroupManager {
 
     /// Thaw/unfreeze all processes in this cgroup.
     pub fn unfreeze(&self) -> Result<(), CgroupError> {
+        self.ensure_valid()?;
         let path = self.full_path.join("cgroup.freeze");
         if !path.exists() {
             return Err(std::io::Error::new(
@@ -240,6 +269,7 @@ impl CgroupManager {
 
     /// Check if this cgroup is currently frozen.
     pub fn is_frozen(&self) -> Result<bool, CgroupError> {
+        self.ensure_valid()?;
         let events_path = self.full_path.join("cgroup.events");
         if events_path.exists() {
             let mut file = File::open(events_path)?;
@@ -259,6 +289,7 @@ impl CgroupManager {
     }
 
     pub fn get_oom_count(&self) -> Result<u64, CgroupError> {
+        self.ensure_valid()?;
         let path = self.full_path.join("memory.events");
         let mut file = File::open(path)?;
         let mut content = String::new();
@@ -343,31 +374,30 @@ impl CgroupManager {
     /// - The cgroup still contains processes
     /// - Permission is denied
     pub fn destroy(&self) -> Result<(), CgroupError> {
-        if !self.full_path.exists() {
-            // Already destroyed - not an error
-            return Ok(());
-        }
+        self.ensure_valid()?;
 
-        // Check if cgroup is empty (no processes)
+        // Check if cgroup is empty (no processes) without a separate exists() check.
         let procs_path = self.full_path.join("cgroup.procs");
-        if procs_path.exists() {
-            let mut file = File::open(&procs_path)?;
-            let mut content = String::new();
-            file.read_to_string(&mut content)?;
-
-            // If there are still processes, we can't destroy
-            // Filter out empty lines
-            let has_processes = content.lines().any(|line| !line.trim().is_empty());
-            if has_processes {
-                return Err(CgroupError::Io(std::io::Error::other(
-                    "Cannot destroy cgroup: processes still attached",
-                )));
+        match File::open(&procs_path) {
+            Ok(mut file) => {
+                let mut content = String::new();
+                file.read_to_string(&mut content)?;
+                if content.lines().any(|line| !line.trim().is_empty()) {
+                    return Err(CgroupError::Io(std::io::Error::other(
+                        "Cannot destroy cgroup: processes still attached",
+                    )));
+                }
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
         }
 
-        // Remove the cgroup directory
-        fs::remove_dir(&self.full_path)?;
-        Ok(())
+        // Remove the cgroup directory atomically; NotFound means it was already destroyed.
+        match fs::remove_dir(&self.full_path) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e.into()),
+        }
     }
 
     /// Get the cgroup path
@@ -632,9 +662,11 @@ fn setup_cgroup_v2_user_slice() -> Result<(), CgroupError> {
         // Controllers might already be enabled at parent level
         log::debug!("cgroup.subtree_control not available, using parent settings");
     } else {
-        // Try to enable common controllers
-        let _ =
-            File::create(&subtree_control).and_then(|mut f| write!(f, "+cpu +memory +pids +io"));
+        // Enable common controllers (open write-only; cgroup.subtree_control is a pseudo-file)
+        File::options()
+            .write(true)
+            .open(&subtree_control)
+            .and_then(|mut f| write!(f, "+cpu +memory +pids +io"))?;
     }
 
     // Set ownership to current user (requires root)
@@ -740,19 +772,23 @@ mod tests {
         );
 
         let manager_abs = CgroupManager::new("/tmp/cgroup/test");
-        assert_eq!(manager_abs.full_path, PathBuf::from("/sys/fs/cgroup"));
+        assert!(matches!(
+            manager_abs.create(),
+            Err(CgroupError::InvalidPath)
+        ));
 
         let manager_inside = CgroupManager::new("/sys/fs/cgroup/my_slice/sub");
+        assert!(manager_inside.valid);
         assert_eq!(
             manager_inside.full_path,
             PathBuf::from("/sys/fs/cgroup/my_slice/sub")
         );
 
         let manager_trav = CgroupManager::new("../../etc/passwd");
-        assert_eq!(
-            manager_trav.full_path,
-            PathBuf::from("/sys/fs/cgroup/etc/passwd")
-        );
+        assert!(matches!(
+            manager_trav.create(),
+            Err(CgroupError::InvalidPath)
+        ));
     }
 
     #[test]

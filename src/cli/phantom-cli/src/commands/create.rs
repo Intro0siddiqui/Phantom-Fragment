@@ -116,6 +116,20 @@ pub async fn exec(ctx: CommandContext<'_>, args: CreateArgs) -> anyhow::Result<(
         network,
     } = args;
 
+    if name.is_empty()
+        || name == "."
+        || name == ".."
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains('\0')
+        || name.contains("..")
+    {
+        anyhow::bail!(
+            "Invalid fragment name '{}': path separators or traversal sequences are not allowed",
+            name
+        );
+    }
+
     println!("{} {}", "Creating fragment:".green().bold(), name.cyan());
 
     if let Some(ref net_config) = network {
@@ -177,7 +191,10 @@ pub async fn exec(ctx: CommandContext<'_>, args: CreateArgs) -> anyhow::Result<(
         Ok(execution_rs::SpawnOutcome::Completed(code)) => {
             ui::error_with_prefix(
                 "✗ Error:",
-                &format!("Fragment init command exited immediately (exit code {}).", code),
+                &format!(
+                    "Fragment init command exited immediately (exit code {}).",
+                    code
+                ),
             );
             std::process::exit(if code == 0 { 1 } else { code });
         }

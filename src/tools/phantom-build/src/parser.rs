@@ -2,8 +2,8 @@
 //!
 //! Parses Dockerfile-compatible Fragmentfiles with extensions
 
-use pest::iterators::Pair;
 use pest::Parser;
+use pest::iterators::Pair;
 use pest_derive::Parser;
 use std::path::Path;
 

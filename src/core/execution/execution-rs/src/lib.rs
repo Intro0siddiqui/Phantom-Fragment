@@ -110,7 +110,10 @@ impl AdaptiveEngine {
                     )));
                 }
                 SecurityMode::Permissive => {
-                    log::warn!("Failed to initialize zygote pool: {:?}. Continuing without zygote optimization.", e);
+                    log::warn!(
+                        "Failed to initialize zygote pool: {:?}. Continuing without zygote optimization.",
+                        e
+                    );
                     None
                 }
             },
@@ -126,19 +129,20 @@ impl AdaptiveEngine {
                     // Permission check handled at CLI layer - just log here
                     log::debug!("BPF-LSM requires elevated privileges (handled at CLI layer)");
                 }
-                Err(e) => {
-                    match _security_mode {
-                        SecurityMode::Strict => {
-                            return Err(PhantomError::Internal(format!(
-                                "Failed to initialize BPF-LSM (strict mode): {:?}",
-                                e
-                            )));
-                        }
-                        SecurityMode::Permissive => {
-                            log::warn!("Failed to initialize BPF-LSM: {:?}. Continuing with reduced security.", e);
-                        }
+                Err(e) => match _security_mode {
+                    SecurityMode::Strict => {
+                        return Err(PhantomError::Internal(format!(
+                            "Failed to initialize BPF-LSM (strict mode): {:?}",
+                            e
+                        )));
                     }
-                }
+                    SecurityMode::Permissive => {
+                        log::warn!(
+                            "Failed to initialize BPF-LSM: {:?}. Continuing with reduced security.",
+                            e
+                        );
+                    }
+                },
             }
         } else {
             if _security_mode == SecurityMode::Strict {
@@ -188,7 +192,7 @@ impl AdaptiveEngine {
     }
 
     pub fn wait_child(&self, pid: i32, block: bool) -> Result<Option<i32>, PhantomError> {
-        use nix::sys::wait::{waitpid, WaitPidFlag, WaitStatus};
+        use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
         use nix::unistd::Pid;
 
         let options = if block {
@@ -294,7 +298,10 @@ impl AdaptiveEngine {
                                     return Ok(SpawnOutcome::Completed(exit_code));
                                 }
                                 Err(e) => {
-                                    log::warn!("Zygote pool execution failed: {:?}, falling back to cold start", e);
+                                    log::warn!(
+                                        "Zygote pool execution failed: {:?}, falling back to cold start",
+                                        e
+                                    );
                                     // Fall through to cold fork-exec below
                                 }
                             }
@@ -309,7 +316,7 @@ impl AdaptiveEngine {
         }
 
         // Fallback to fork-exec for full security policy application
-        use nix::unistd::{fork, ForkResult};
+        use nix::unistd::{ForkResult, fork};
 
         // SAFETY: Signal masking prevents race conditions where signals are delivered
         // to the child process before it can set up its own signal handlers.
@@ -463,7 +470,9 @@ impl AdaptiveEngine {
             config.read_only_dirs = true;
             log::info!("WASM filesystem access restricted to read-only /tmp");
 
-            log::warn!("WASM network isolation not available - network access is determined by WASM runtime");
+            log::warn!(
+                "WASM network isolation not available - network access is determined by WASM runtime"
+            );
         }
 
         let backend = WasmBackend::new()
@@ -487,10 +496,8 @@ impl AdaptiveEngine {
         let mut parts = command.split_whitespace();
         let program = match parts.next() {
             Some(p) => CString::new(p).unwrap_or_else(|_| {
-                let _ = nix::unistd::write(
-                    std::io::stderr(),
-                    b"Invalid command: contains null byte\n",
-                );
+                let _ =
+                    nix::unistd::write(std::io::stderr(), b"Invalid command: contains null byte\n");
                 unsafe { libc::_exit(1) };
             }),
             None => {

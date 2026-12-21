@@ -362,7 +362,7 @@ fn import_pod(pod_name: &str, output_dir: &PathBuf) -> Result<()> {
 /// Extract container rootfs from disk image
 fn extract_disk_image(disk_image: &Path, output: &Path, base_image: Option<String>) -> Result<()> {
     use crate::disk_image_migration::{
-        self, detect_disk_image_format, DiskImageFormat, DiskImageMigrationConfig,
+        self, DiskImageFormat, DiskImageMigrationConfig, detect_disk_image_format,
     };
 
     log::info!(

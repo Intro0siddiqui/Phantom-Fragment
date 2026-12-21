@@ -333,11 +333,17 @@ impl SecurityScanner {
 
     /// Update the vulnerability database from remote
     pub async fn update_database(&mut self) -> Result<()> {
-        // In production, this would fetch from NVD/OSV
-        log::info!("Updating vulnerability database...");
-        self.vulnerability_db
-            .update_from_remote("https://example.com/vuln-db")
-            .await?;
+        let url = std::env::var("PHANTOM_VULN_DB_URL")
+            .ok()
+            .filter(|u| !u.trim().is_empty())
+            .ok_or_else(|| {
+                ScannerError::DatabaseError(
+                    "Vulnerability database URL is not configured (set PHANTOM_VULN_DB_URL)"
+                        .to_string(),
+                )
+            })?;
+        log::info!("Updating vulnerability database from {}...", url);
+        self.vulnerability_db.update_from_remote(&url).await?;
         log::info!("Vulnerability database updated");
         Ok(())
     }

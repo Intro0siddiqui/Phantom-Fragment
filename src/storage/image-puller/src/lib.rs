@@ -11,7 +11,7 @@ pub mod fuse_overlayfs;
 pub mod oci_config;
 pub mod proot;
 pub mod rootfs_executor;
-pub use rootfs_executor::{resolve_uid_gid, RootfsExecutor};
+pub use rootfs_executor::{RootfsExecutor, resolve_uid_gid};
 
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
@@ -70,6 +70,37 @@ fn digest_hex(digest: &str) -> Result<&str> {
 /// Shorten a digest for logging without risking a non-char-boundary panic.
 fn short_digest(digest: &str) -> String {
     digest.chars().take(12).collect()
+}
+
+/// Lexically normalize `target` relative to `base` (or `root` for absolute
+/// container-internal targets) and reject any traversal above `root`.
+fn normalize_within_root(root: &Path, base: &Path, target: &Path) -> Result<PathBuf> {
+    let mut normalized = if target.is_absolute() {
+        root.to_path_buf()
+    } else {
+        base.to_path_buf()
+    };
+
+    for comp in target.components() {
+        match comp {
+            std::path::Component::Prefix(_)
+            | std::path::Component::RootDir
+            | std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => {
+                if normalized == root {
+                    anyhow::bail!(
+                        "Tar path or link target '{}' escapes extraction root '{}'",
+                        target.display(),
+                        root.display()
+                    );
+                }
+                normalized.pop();
+            }
+            std::path::Component::Normal(part) => normalized.push(part),
+        }
+    }
+
+    Ok(normalized)
 }
 
 /// Pull configuration with verification options
@@ -271,15 +302,58 @@ impl ImagePuller {
         Ok(data)
     }
 
-    /// Extract layer data to destination
+    /// Extract layer data to destination while rejecting escaping paths, symlinks, and hardlinks.
     fn extract_layer_data(&self, data: &[u8], dest: &Path) -> Result<()> {
+        fs::create_dir_all(dest)
+            .with_context(|| format!("Failed to create destination: {}", dest.display()))?;
+        let canonical_dest = dest
+            .canonicalize()
+            .with_context(|| format!("Failed to canonicalize destination: {}", dest.display()))?;
+
         let buf_reader = BufReader::new(data);
         let decoder = GzDecoder::new(buf_reader);
         let mut archive = Archive::new(decoder);
 
-        archive
-            .unpack(dest)
-            .context("Failed to unpack tar archive")?;
+        for entry in archive
+            .entries()
+            .context("Failed to read tar archive entries")?
+        {
+            let mut entry = entry.context("Failed to read tar entry")?;
+            let entry_type = entry.header().entry_type();
+            let entry_path = entry
+                .path()
+                .context("Invalid path in tar entry")?
+                .into_owned();
+
+            // Verify entry path stays within destination root.
+            let resolved_entry =
+                normalize_within_root(&canonical_dest, &canonical_dest, &entry_path)?;
+
+            // Verify symlink and hardlink targets stay within destination root.
+            if entry_type == tar::EntryType::Symlink || entry_type == tar::EntryType::Link {
+                if let Some(link_target) = entry
+                    .link_name()
+                    .context("Invalid link target in tar entry")?
+                {
+                    let base = if entry_type == tar::EntryType::Link {
+                        canonical_dest.as_path()
+                    } else {
+                        resolved_entry.parent().unwrap_or(&canonical_dest)
+                    };
+                    normalize_within_root(&canonical_dest, base, &link_target)?;
+                }
+            }
+
+            if !entry
+                .unpack_in(&canonical_dest)
+                .with_context(|| format!("Failed to unpack tar entry: {}", entry_path.display()))?
+            {
+                anyhow::bail!(
+                    "Refusing to unpack unsafe tar entry: {}",
+                    entry_path.display()
+                );
+            }
+        }
 
         Ok(())
     }

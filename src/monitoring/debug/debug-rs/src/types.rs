@@ -391,27 +391,30 @@ impl DebugInspector {
         // Try to find zygote processes
         if let Ok(all_procs) = procfs::process::all_processes() {
             for proc_result in all_procs.flatten() {
-                if let Ok(comm) = proc_result.stat().map(|s| s.comm) {
-                    if comm.contains("zygote") || comm.contains("phantom-zygote") {
+                let mut matched = false;
+                if let Ok(stat) = proc_result.stat() {
+                    if stat.comm.contains("zygote") || stat.comm.contains("phantom-zygote") {
+                        matched = true;
                         total += 1;
-                        // Check if process is idle/available by checking CPU time
-                        if let Ok(stat) = proc_result.stat() {
-                            let clock_ticks = procfs::ticks_per_second() as f64;
-                            let cpu_time = (stat.utime + stat.stime) as f64 / clock_ticks;
-                            // Consider process available if it has low CPU time (idle)
-                            if cpu_time < 1.0 {
-                                available += 1;
-                            }
+                        let clock_ticks = procfs::ticks_per_second() as f64;
+                        let cpu_time = (stat.utime + stat.stime) as f64 / clock_ticks;
+                        if cpu_time < 1.0 {
+                            available += 1;
                         }
                     }
                 }
 
-                // Also check environment for zygote markers
-                if let Ok(environ) = proc_result.environ() {
-                    if let Some(val) = environ.get(&std::ffi::OsString::from("PHANTOM_ZYGOTE")) {
-                        total += 1;
-                        if val.to_string_lossy() == "available" || val.to_string_lossy() == "idle" {
-                            available += 1;
+                // Also check environment for zygote markers if not already counted via comm
+                if !matched {
+                    if let Ok(environ) = proc_result.environ() {
+                        if let Some(val) = environ.get(&std::ffi::OsString::from("PHANTOM_ZYGOTE"))
+                        {
+                            total += 1;
+                            if val.to_string_lossy() == "available"
+                                || val.to_string_lossy() == "idle"
+                            {
+                                available += 1;
+                            }
                         }
                     }
                 }

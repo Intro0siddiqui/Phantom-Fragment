@@ -38,13 +38,13 @@ use std::time::Instant;
 
 use cgroups_rs::CgroupManager;
 use execution_rs::HardwareProfile;
-use nix::sys::signal::{kill, Signal};
-use nix::unistd::{execvp, fork, ForkResult, Pid};
+use nix::sys::signal::{Signal, kill};
+use nix::unistd::{ForkResult, Pid, execvp, fork};
 use std::ffi::CString;
 
 use crate::engine::sandbox::{
-    apply_child_landlock, drop_child_capabilities, resolve_child_policy, write_proc_file,
-    ChildPolicy,
+    ChildPolicy, apply_child_landlock, drop_child_capabilities, resolve_child_policy,
+    write_proc_file,
 };
 use crate::layer::{ChildLayer, LayerKind};
 
@@ -688,11 +688,7 @@ fn parse_exec_request_with_id(payload: &[u8]) -> Result<(ExecRequest, Option<u64
 
     let cwd = {
         let cwd = reader.read_string("cwd")?;
-        if cwd.is_empty() {
-            None
-        } else {
-            Some(cwd)
-        }
+        if cwd.is_empty() { None } else { Some(cwd) }
     };
 
     let has_profile = reader.read_u8("profile flag")? != 0;
@@ -1170,7 +1166,7 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
             )
         };
         if rc != 0 {
-            log::warn!(
+            anyhow::bail!(
                 "warm mother: mount(/proc) failed: {}",
                 std::io::Error::last_os_error()
             );
@@ -1179,8 +1175,7 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
 
     // tmpfs hygiene inside the new root. `/run` and `/var/tmp` are included
     // because a session's upper layer is on disk: without them a service's
-    // pidfile would be persisted forever. These mounts are not a security
-    // boundary; failures are ignored.
+    // pidfile would be persisted forever.
     for (dir, path) in [
         (c"/tmp", "/tmp"),
         (c"/run", "/run"),
@@ -1190,15 +1185,21 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
         if !Path::new(path).is_dir() {
             continue;
         }
-        // SAFETY: mount(2) with C strings and a static option string; failure
-        // is ignored.
-        unsafe {
+        // SAFETY: mount(2) with C strings and a static option string.
+        let rc = unsafe {
             libc::mount(
                 c"tmpfs".as_ptr(),
                 dir.as_ptr(),
                 c"tmpfs".as_ptr(),
                 0,
                 c"mode=1777".as_ptr().cast(),
+            )
+        };
+        if rc != 0 {
+            anyhow::bail!(
+                "warm mother: mount({}) failed: {}",
+                path,
+                std::io::Error::last_os_error()
             );
         }
     }
@@ -1270,7 +1271,9 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                     msg.payload[7],
                     msg.payload[8],
                 ]);
-                if pending_signals.len() >= MAX_PENDING_EXECS && !pending_signals.contains_key(&target_id) {
+                if pending_signals.len() >= MAX_PENDING_EXECS
+                    && !pending_signals.contains_key(&target_id)
+                {
                     if let Some(&oldest_id) = pending_signals.keys().min() {
                         pending_signals.remove(&oldest_id);
                     }
@@ -1303,8 +1306,7 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                 let parsed_req_id = if msg.payload.len() >= 8 {
                     let tail = &msg.payload[msg.payload.len() - 8..];
                     Some(u64::from_le_bytes([
-                        tail[0], tail[1], tail[2], tail[3],
-                        tail[4], tail[5], tail[6], tail[7],
+                        tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7],
                     ]))
                 } else {
                     None
@@ -1752,7 +1754,10 @@ fn await_mother_response_pipelined(
 
         if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let mut val = [0u8; std::mem::size_of::<u64>()];
-            let _ = nix::unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(wake_raw) }, &mut val);
+            let _ = nix::unistd::read(
+                unsafe { std::os::fd::BorrowedFd::borrow_raw(wake_raw) },
+                &mut val,
+            );
             match rx.try_recv() {
                 Ok(res) => return res,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1765,7 +1770,10 @@ fn await_mother_response_pipelined(
 
         if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
             let mut byte = [0u8; 1];
-            let (signo, eof) = match nix::unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(client_fd) }, &mut byte) {
+            let (signo, eof) = match nix::unistd::read(
+                unsafe { std::os::fd::BorrowedFd::borrow_raw(client_fd) },
+                &mut byte,
+            ) {
                 Ok(n) if n > 0 => (byte[0], false),
                 _ => (libc::SIGKILL as u8, true),
             };
@@ -1935,6 +1943,7 @@ pub struct WarmDaemon {
     pub state: Arc<DaemonState>,
     listener: UnixListener,
     metrics_port: u16,
+    mother_reader_handle: Option<std::thread::JoinHandle<()>>,
     metrics_server_handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -2080,7 +2089,7 @@ impl WarmDaemon {
             .context("Failed to clone warm mother stream for reader")?;
         let mother_pending: Arc<Mutex<MotherPendingMap>> = Arc::new(Mutex::new(HashMap::new()));
         let mother_pending_reader = Arc::clone(&mother_pending);
-        std::thread::spawn(move || {
+        let mother_reader_handle = std::thread::spawn(move || {
             mother_reader_loop(mother_reader_stream, mother_pending_reader);
         });
 
@@ -2107,6 +2116,7 @@ impl WarmDaemon {
             state,
             listener,
             metrics_port,
+            mother_reader_handle: Some(mother_reader_handle),
             metrics_server_handle: None,
         };
 
@@ -2396,6 +2406,7 @@ impl WarmDaemon {
 
     fn cleanup(&mut self) -> Result<()> {
         log::info!("Cleaning up warm daemon resources");
+        self.state.running.store(false, Ordering::SeqCst);
 
         let mother_raw = self.state.mother_pid.swap(0, Ordering::SeqCst);
         if mother_raw > 0 {
@@ -2408,6 +2419,12 @@ impl WarmDaemon {
             let _ = mother_fd.shutdown(std::net::Shutdown::Both);
         }
         let _ = self.state.mother_writer.lock().unwrap().take();
+        if let Some(handle) = self.mother_reader_handle.take() {
+            let _ = handle.join();
+        }
+        if let Some(handle) = self.metrics_server_handle.take() {
+            let _ = handle.join();
+        }
         let waiters: Vec<_> = self
             .state
             .mother_pending
@@ -3105,7 +3122,10 @@ fn pty_drainer_loop(
         if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
             let mut eof = false;
             loop {
-                match nix::unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) }, &mut buf) {
+                match nix::unistd::read(
+                    unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) },
+                    &mut buf,
+                ) {
                     Ok(0) => {
                         eof = true;
                         break;
@@ -3375,7 +3395,10 @@ fn run_attached_client_relay(
                     match relay.read(&mut inbuf) {
                         Ok(0) => break,
                         Ok(n) => {
-                            let _ = nix::unistd::write(unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) }, &inbuf[..n]);
+                            let _ = nix::unistd::write(
+                                unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) },
+                                &inbuf[..n],
+                            );
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                         Err(_) => break,
@@ -3825,10 +3848,11 @@ pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Resu
         let relay_stream = unsafe { UnixStream::from_raw_fd(relay_fd) };
         let _raw_guard = super::pty::RawTerminalGuard::enter();
         let (code, exited) = proxy_attached_session(&stream, &relay_stream)?;
-        if exited {
-            if let Some(ref name) = request.session {
-                let _ = crate::session::SessionStore::delete_session(name);
-            }
+        if !exited {
+            anyhow::bail!("Connection to warm daemon closed before session exited");
+        }
+        if let Some(ref name) = request.session {
+            let _ = crate::session::SessionStore::delete_session(name);
         }
         Ok(ExecResponse {
             exit_code: code,
@@ -3986,7 +4010,10 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i
         }
 
         if (pfds[1].revents & libc::POLLIN) != 0 {
-            match nix::unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(relay_fd) }, &mut buf) {
+            match nix::unistd::read(
+                unsafe { std::os::fd::BorrowedFd::borrow_raw(relay_fd) },
+                &mut buf,
+            ) {
                 Ok(n) if n > 0 => {
                     let _ = std::io::stdout().write_all(&buf[..n]);
                     let _ = std::io::stdout().flush();
@@ -4222,12 +4249,22 @@ extern "C" fn relay_terminal_signal(signo: libc::c_int) {
 /// Installs SIGINT/SIGTERM handlers for the lifetime of one warm request and
 /// restores the previous dispositions on drop.
 struct SignalRelay {
+    fd: RawFd,
     previous_int: libc::sigaction,
     previous_term: libc::sigaction,
 }
 
 impl SignalRelay {
     fn install(fd: RawFd) -> Option<Self> {
+        // Claim the global slot exclusively so concurrent or nested callers
+        // cannot clobber an active relay's socket fd or signal dispositions.
+        if SIGNAL_SOCKET_FD
+            .compare_exchange(-1, fd, Ordering::SeqCst, Ordering::SeqCst)
+            .is_err()
+        {
+            return None;
+        }
+
         // SAFETY: zeroed sigaction is a valid starting point; sigemptyset
         // initialises the mask and sa_sigaction holds a valid handler.
         unsafe {
@@ -4239,15 +4276,17 @@ impl SignalRelay {
             let mut previous_int: libc::sigaction = std::mem::zeroed();
             let mut previous_term: libc::sigaction = std::mem::zeroed();
             if libc::sigaction(libc::SIGINT, &action, &mut previous_int) != 0 {
+                SIGNAL_SOCKET_FD.store(-1, Ordering::SeqCst);
                 return None;
             }
             if libc::sigaction(libc::SIGTERM, &action, &mut previous_term) != 0 {
                 libc::sigaction(libc::SIGINT, &previous_int, std::ptr::null_mut());
+                SIGNAL_SOCKET_FD.store(-1, Ordering::SeqCst);
                 return None;
             }
 
-            SIGNAL_SOCKET_FD.store(fd, Ordering::Relaxed);
             Some(Self {
+                fd,
                 previous_int,
                 previous_term,
             })
@@ -4257,11 +4296,15 @@ impl SignalRelay {
 
 impl Drop for SignalRelay {
     fn drop(&mut self) {
-        SIGNAL_SOCKET_FD.store(-1, Ordering::Relaxed);
-        // SAFETY: restoring the dispositions captured at install time.
-        unsafe {
-            libc::sigaction(libc::SIGINT, &self.previous_int, std::ptr::null_mut());
-            libc::sigaction(libc::SIGTERM, &self.previous_term, std::ptr::null_mut());
+        if SIGNAL_SOCKET_FD
+            .compare_exchange(self.fd, -1, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+        {
+            // SAFETY: restoring the dispositions captured at install time.
+            unsafe {
+                libc::sigaction(libc::SIGINT, &self.previous_int, std::ptr::null_mut());
+                libc::sigaction(libc::SIGTERM, &self.previous_term, std::ptr::null_mut());
+            }
         }
     }
 }

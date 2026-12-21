@@ -48,7 +48,10 @@ fn validate_volume_name(name: &str) -> Result<()> {
         || name.contains('\\')
         || name.contains("..")
     {
-        anyhow::bail!("Invalid volume name '{}': must not contain path separators, '..', or start with '.'", name);
+        anyhow::bail!(
+            "Invalid volume name '{}': must not contain path separators, '..', or start with '.'",
+            name
+        );
     }
     Ok(())
 }
@@ -132,10 +135,26 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
         }
         VolumeCommands::Prune { force } => {
             std::fs::create_dir_all(&volume_dir)?;
+            let registry = crate::fragment_registry::FragmentRegistry::new().ok();
+            let active_names: std::collections::HashSet<String> = registry
+                .as_ref()
+                .map(|r| {
+                    r.list()
+                        .into_iter()
+                        .filter(|f| f.status == crate::fragment_registry::FragmentStatus::Running)
+                        .map(|f| f.name.clone())
+                        .collect()
+                })
+                .unwrap_or_default();
             let mut removed = 0;
+            let mut skipped = 0;
             for entry in std::fs::read_dir(&volume_dir)? {
                 let entry = entry?;
                 let vol_name = entry.file_name().to_string_lossy().to_string();
+                if active_names.contains(&vol_name) {
+                    skipped += 1;
+                    continue;
+                }
                 if !force {
                     println!("Would remove: {}", vol_name);
                 } else {
@@ -144,7 +163,12 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
                 }
             }
             if force {
-                println!("{} Removed {} unused volumes", "✓".green(), removed);
+                println!(
+                    "{} Removed {} unused volumes (skipped {} in-use)",
+                    "✓".green(),
+                    removed,
+                    skipped
+                );
             } else {
                 println!("Use --force to actually remove volumes");
             }

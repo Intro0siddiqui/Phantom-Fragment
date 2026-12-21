@@ -4,7 +4,7 @@
 
 use anyhow::Result;
 use clap::Parser;
-use phantom_build::{run, Args};
+use phantom_build::{Args, run};
 
 #[tokio::main]
 async fn main() -> Result<()> {

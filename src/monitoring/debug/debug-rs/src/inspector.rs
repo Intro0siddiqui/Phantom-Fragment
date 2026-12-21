@@ -244,7 +244,8 @@ impl FragmentInspector {
                         let thread = ThreadInfo {
                             id: task_stat.pid,
                             state: format!("{:?}", task_stat.state),
-                            cpu_usage: (task_stat.utime + task_stat.stime) as f64 / 100.0,
+                            cpu_usage: (task_stat.utime + task_stat.stime) as f64
+                                / procfs::ticks_per_second() as f64,
                             stack,
                         };
                         threads.push(thread);

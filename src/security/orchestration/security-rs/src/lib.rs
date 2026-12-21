@@ -213,7 +213,9 @@ impl RuntimeSecurityMonitor {
         let bpf_available = bpf_path.exists();
 
         if !bpf_available {
-            warn!("eBPF monitoring unavailable: bpf/monitor.o not found. See security-rs/bpf/README.md for build instructions.");
+            warn!(
+                "eBPF monitoring unavailable: bpf/monitor.o not found. See security-rs/bpf/README.md for build instructions."
+            );
         }
 
         Self {
@@ -415,9 +417,9 @@ impl SecurityManager {
     /// Load BPF programs into the kernel (low-level implementation)
     #[cfg(feature = "bpf-lsm")]
     fn load_bpf_programs(&mut self, policy: &SecurityPolicy) -> Result<RawFd, PhantomError> {
+        use aya::Btf;
         use aya::maps::HashMap;
         use aya::programs::Lsm;
-        use aya::Btf;
         use std::convert::TryInto;
 
         info!("Loading BPF-LSM policy: {}", policy.name);
@@ -497,16 +499,31 @@ impl SecurityManager {
         container_id: &str,
         rules: &[SeccompRule],
     ) -> Result<(), PhantomError> {
+        if rules.is_empty() {
+            info!(
+                "No seccomp rules configured for container: {}; skipping seccomp filter",
+                container_id
+            );
+            return Ok(());
+        }
+
         info!(
             "Applying {} seccomp rules to container: {}",
             rules.len(),
             container_id
         );
 
-        // Create a new filter with default action Kill (allow nothing by default unless specified)
-        // Or Allow (allow everything unless restricted). Usually Allow for blacklisting, Kill for whitelisting.
-        // Let's assume a default of Allow for now to be safe, or we can parse it from policy.
-        let mut filter = ScmpFilterContext::new(ScmpAction::Allow).map_err(|e| {
+        // Fail closed (KillThread) for allowlists (any SCMP_ACT_ALLOW rule).
+        // Denylists (restrictive rules only) must default to Allow so unmentioned
+        // syscalls are not killed.
+        let is_allowlist = rules.iter().any(|r| r.action == "SCMP_ACT_ALLOW");
+        let default_action = if is_allowlist {
+            ScmpAction::KillThread
+        } else {
+            ScmpAction::Allow
+        };
+
+        let mut filter = ScmpFilterContext::new(default_action).map_err(|e| {
             PhantomError::Internal(format!("Failed to create seccomp filter: {}", e))
         })?;
 
@@ -628,6 +645,15 @@ impl SecurityManager {
                 })?;
             info!("  I/O limits set for device {}:{}", major, minor);
         }
+
+        let pid = std::process::id() as i32;
+        manager.add_process(pid).map_err(|e| {
+            PhantomError::Internal(format!(
+                "Failed to add process {} to cgroup {}: {}",
+                pid, container_id, e
+            ))
+        })?;
+        info!("  Process {} added to cgroup {}", pid, container_id);
 
         _cg_guard.active = false;
         info!("✅ Cgroup limits applied");

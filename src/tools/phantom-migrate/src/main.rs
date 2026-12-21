@@ -1,6 +1,6 @@
 use anyhow::Result;
 use clap::Parser;
-use phantom_migrate::{run, Args};
+use phantom_migrate::{Args, run};
 
 fn main() -> Result<()> {
     let args = Args::parse();

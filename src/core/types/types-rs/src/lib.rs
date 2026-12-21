@@ -24,7 +24,7 @@ use std::string::String;
 #[cfg(feature = "std")]
 use std::vec::Vec;
 
-use core::ffi::{c_char, CStr};
+use core::ffi::{CStr, c_char};
 use core::ptr;
 use serde::{Deserialize, Serialize};
 

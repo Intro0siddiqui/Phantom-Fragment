@@ -133,8 +133,19 @@ impl BuildContext {
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/tmp"));
 
+        static BUILD_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let cache_dir = home.join(".phantom/build-cache");
-        let build_rootfs = home.join(".phantom/build-tmp");
+        let unique_id = BUILD_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let build_rootfs = home.join(format!(
+            ".phantom/build-tmp-{}-{}-{}",
+            std::process::id(),
+            nanos,
+            unique_id
+        ));
 
         Self {
             context_path: context_path.as_ref().to_path_buf(),
@@ -432,9 +443,22 @@ impl BuildExecutor {
         let substituted_command: Vec<String> =
             command.iter().map(|c| self.substitute_vars(c)).collect();
 
+        let build_rootfs = self
+            .context
+            .build_rootfs
+            .to_str()
+            .context("Build rootfs path is not valid UTF-8")?
+            .to_string();
+        let workdir = self
+            .context
+            .workdir
+            .to_str()
+            .context("Build workdir path is not valid UTF-8")?
+            .to_string();
+
         let mut bwrap_args = vec![
             "--bind".to_string(),
-            self.context.build_rootfs.to_str().unwrap().to_string(),
+            build_rootfs,
             "/".to_string(),
             // Essential mounts
             "--dev".to_string(),
@@ -444,7 +468,7 @@ impl BuildExecutor {
             "--tmpfs".to_string(),
             "/tmp".to_string(),
             "--chdir".to_string(),
-            self.context.workdir.to_str().unwrap().to_string(),
+            workdir,
             // Explicitly unshare everything EXCEPT network
             "--unshare-user".to_string(),
             "--unshare-ipc".to_string(),

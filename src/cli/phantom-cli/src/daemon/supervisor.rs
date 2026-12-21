@@ -12,16 +12,16 @@
 
 use anyhow::{Context, Result};
 use health_rs::{HealthConfig, HealthMonitor, HealthStatus as HealthRsStatus};
-use nix::sys::signal::{kill, Signal};
+use nix::sys::signal::{Signal, kill};
 use nix::unistd::Pid;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use crate::daemon::warm::start_daemon_background;
 use crate::daemon::warm::DaemonConfig;
+use crate::daemon::warm::start_daemon_background;
 
 /// Maximum number of restart attempts before giving up
 const MAX_RESTART_ATTEMPTS: u32 = 10;
@@ -308,8 +308,15 @@ impl DaemonSupervisor {
                 }
             }
 
-            // Sleep between health checks
-            thread::sleep(Duration::from_millis(self.config.health_check_interval_ms));
+            // Sleep in small increments so stop() wakes promptly.
+            let mut slept_ms = 0u64;
+            while slept_ms < self.config.health_check_interval_ms
+                && self.running.load(Ordering::SeqCst)
+            {
+                let step = (self.config.health_check_interval_ms - slept_ms).min(100);
+                thread::sleep(Duration::from_millis(step));
+                slept_ms += step;
+            }
         }
 
         // Cleanup
@@ -321,6 +328,7 @@ impl DaemonSupervisor {
     /// Returns a handle to control the supervisor
     pub fn start_background(&mut self) -> Result<SupervisorHandle> {
         let running = Arc::clone(&self.running);
+        let running_for_handle = Arc::clone(&self.running);
         let restart_attempts = Arc::clone(&self.restart_attempts);
         let current_backoff_ms = Arc::clone(&self.current_backoff_ms);
         let stats = Arc::clone(&self.stats);
@@ -363,8 +371,9 @@ impl DaemonSupervisor {
         }
 
         Ok(SupervisorHandle {
-            _thread: handle,
+            thread: Some(handle),
             _receiver: rx,
+            running: running_for_handle,
             stats: Arc::clone(&self.stats),
             state_flag: Arc::clone(&self.state_flag),
         })
@@ -531,8 +540,9 @@ impl Drop for DaemonSupervisor {
 
 /// Handle for controlling a background supervisor
 pub struct SupervisorHandle {
-    _thread: thread::JoinHandle<Result<()>>,
+    thread: Option<thread::JoinHandle<Result<()>>>,
     _receiver: std::sync::mpsc::Receiver<(Option<u32>, SupervisorState, SupervisorStats)>,
+    running: Arc<AtomicBool>,
     stats: Arc<SupervisorStatsWrapper>,
     state_flag: Arc<AtomicU8>,
 }
@@ -549,6 +559,20 @@ impl SupervisorHandle {
     /// Current state of the background supervisor.
     pub fn state(&self) -> SupervisorState {
         SupervisorState::from_u8(self.state_flag.load(Ordering::SeqCst))
+    }
+
+    /// Signal the background supervisor to stop and wait for its thread to exit.
+    pub fn stop(&mut self) {
+        self.running.store(false, Ordering::SeqCst);
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for SupervisorHandle {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

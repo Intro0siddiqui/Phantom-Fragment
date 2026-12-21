@@ -186,7 +186,12 @@ pub async fn exec(ctx: CommandContext<'_>, command: SecurityCommands) -> Result<
 
             // Generate and print report
             let report = security_scanner::ScanReport::new(scan_result.clone(), report_format);
-            println!("{}", report.generate());
+            println!(
+                "{}",
+                report
+                    .generate()
+                    .context("Failed to generate scan report")?
+            );
 
             if !is_json {
                 if scan_result.risk_level == security_scanner::RiskLevel::Critical

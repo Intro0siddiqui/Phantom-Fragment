@@ -117,7 +117,9 @@ pub(crate) fn apply_child_landlock(file_write: bool) -> std::result::Result<(), 
 ///
 /// Fails closed if clearing the capability sets or setting `no_new_privs`
 /// fails, without allocating or logging (safe to call post-fork).
-pub(crate) fn drop_child_capabilities(last_cap: libc::c_int) -> std::result::Result<(), &'static str> {
+pub(crate) fn drop_child_capabilities(
+    last_cap: libc::c_int,
+) -> std::result::Result<(), &'static str> {
     /// `struct __user_cap_header_struct`
     #[repr(C)]
     struct CapHeader {
@@ -194,13 +196,7 @@ pub(crate) fn write_proc_file(path: &str, data: &[u8]) -> std::io::Result<()> {
             break Ok(());
         }
         // SAFETY: `fd` is a valid open descriptor and the slice stays in bounds.
-        let n = unsafe {
-            libc::write(
-                fd,
-                data[written..].as_ptr().cast(),
-                data.len() - written,
-            )
-        };
+        let n = unsafe { libc::write(fd, data[written..].as_ptr().cast(), data.len() - written) };
         if n < 0 {
             let err = std::io::Error::last_os_error();
             if err.raw_os_error() == Some(libc::EINTR) {

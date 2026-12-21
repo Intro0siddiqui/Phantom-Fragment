@@ -140,17 +140,13 @@ impl Downloader {
         if current_size > 0 {
             req = req.header("Range", format!("bytes={}-", current_size));
         }
-        let response = req
-            .send()
-            .await
-            .map_err(RegistryError::Network)?;
+        let response = req.send().await.map_err(RegistryError::Network)?;
 
         let status = response.status();
         if !status.is_success() && status != 206 {
             return Err(RegistryError::Other(format!(
                 "Failed to download layer: {} (status {})",
-                task.digest,
-                status
+                task.digest, status
             )));
         }
 

@@ -24,7 +24,7 @@ const Mutex = struct {
             const prev = @atomicRmw(u32, &self.state, .Xchg, 2, .acquire);
             if (prev == 0) return;
             _ = linux.syscall6(
-                @enumFromInt(SYS_futex),
+                @fromBackingInt(@intCast(SYS_futex)),
                 @intFromPtr(&self.state),
                 FUTEX_WAIT_PRIVATE,
                 2,
@@ -38,7 +38,7 @@ const Mutex = struct {
     fn unlock(self: *Mutex) void {
         if (@atomicRmw(u32, &self.state, .Xchg, 0, .release) == 2) {
             _ = linux.syscall6(
-                @enumFromInt(SYS_futex),
+                @fromBackingInt(@intCast(SYS_futex)),
                 @intFromPtr(&self.state),
                 FUTEX_WAKE_PRIVATE,
                 1,
@@ -345,7 +345,10 @@ fn dup_high(fd: i32) i32 {
           [cmd] "{rsi}" (F_DUPFD_CLOEXEC),
           [arg] "{rdx}" (@as(usize, 3)),
         : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) return fd;
+    if (ret > 0xFFFFFFFFFFFFF000) {
+        close_syscall(fd);
+        return -1;
+    }
     const new_fd: i32 = @intCast(ret);
     close_syscall(fd);
     return new_fd;
@@ -825,7 +828,7 @@ fn retire_entry_locked(idx: usize) void {
     }
     const pid = g_pool[idx].pid;
     if (pid > 0) {
-        _ = kill_syscall(pid, @intFromEnum(linux.SIG.KILL));
+        _ = kill_syscall(pid, @backingInt(linux.SIG.KILL));
         var status: i32 = 0;
         _ = wait4_retry(pid, &status, 0);
     }
@@ -867,6 +870,11 @@ fn spawn_zygote_locked() bool {
     }
     sv[0] = dup_high(sv[0]);
     sv[1] = dup_high(sv[1]);
+    if (sv[0] < 0 or sv[1] < 0) {
+        close_syscall(sv[0]);
+        close_syscall(sv[1]);
+        return false;
+    }
 
     const pid = do_clone();
     if (pid < 0) {
@@ -902,7 +910,7 @@ fn destroy_locked() void {
         }
         const pid = g_pool[i].pid;
         if (pid > 0) {
-            _ = kill_syscall(pid, @intFromEnum(linux.SIG.KILL));
+            _ = kill_syscall(pid, @backingInt(linux.SIG.KILL));
             var status: i32 = 0;
             _ = wait4_retry(pid, &status, 0);
         }

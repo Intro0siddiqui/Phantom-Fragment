@@ -3,7 +3,7 @@
 //! Provides WebAssembly execution capabilities for Phantom Fragment using Wasmtime.
 //! Supports WASI Preview 1 with configurable resource limits and filesystem access.
 
-use anyhow::{anyhow, Result};
+use anyhow::{Result, anyhow};
 use std::path::Path;
 use std::time::Instant;
 use wasmtime::error::Context as _;

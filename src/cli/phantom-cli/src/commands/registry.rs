@@ -284,10 +284,12 @@ pub async fn exec(_ctx: CommandContext<'_>, command: RegistryCommands) -> Result
                         println!("    • Pull support: Yes");
                     } else {
                         println!("  {} Registry '{}' is not accessible", "✗".red(), name);
+                        anyhow::bail!("Registry '{}' is not accessible", name);
                     }
                 }
                 Err(e) => {
                     println!("  {} Connection failed: {}", "✗".red(), e);
+                    return Err(e.context(format!("Connection to registry '{}' failed", name)));
                 }
             }
         }
@@ -327,6 +329,7 @@ pub async fn exec(_ctx: CommandContext<'_>, command: RegistryCommands) -> Result
                 }
                 Err(e) => {
                     println!("  {} Search failed: {}", "✗".red(), e);
+                    return Err(e.context("Search failed"));
                 }
             }
         }
@@ -363,10 +366,13 @@ pub async fn exec(_ctx: CommandContext<'_>, command: RegistryCommands) -> Result
                     }
                     Err(e) => {
                         println!("  {} Pull failed: {}", "✗".red(), e);
+                        return Err(anyhow::Error::new(e)
+                            .context(format!("Pull failed for '{}'", image_ref)));
                     }
                 },
                 Err(e) => {
                     println!("  {} Failed to create registry client: {}", "✗".red(), e);
+                    return Err(anyhow::Error::new(e).context("Failed to create registry client"));
                 }
             }
         }
@@ -549,12 +555,17 @@ fn save_registry_config(
     // Create directory if needed
     std::fs::create_dir_all(&config_dir)?;
 
-    // Read existing config or create new
-    let mut config: serde_json::Value = if config_path.exists() {
-        let content = std::fs::read_to_string(&config_path)?;
-        serde_json::from_str(&content).unwrap_or(serde_json::json!({}))
-    } else {
-        serde_json::json!({})
+    // Read existing config or create new (fail on corrupt JSON instead of wiping)
+    let mut config: serde_json::Value = match std::fs::read_to_string(&config_path) {
+        Ok(content) if content.trim().is_empty() => serde_json::json!({}),
+        Ok(content) => serde_json::from_str(&content).with_context(|| {
+            format!(
+                "Failed to parse existing config at {}",
+                config_path.display()
+            )
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e.into()),
     };
 
     // Ensure auths object exists
@@ -577,8 +588,8 @@ fn save_registry_config(
 /// Save registry credentials securely using AES-256-GCM encryption
 async fn save_registry_credentials(name: &str, username: &str, password: &str) -> Result<()> {
     use aes_gcm::{
-        aead::{Aead, KeyInit, OsRng as AeadOsRng},
         Aes256Gcm, Nonce,
+        aead::{Aead, KeyInit, OsRng as AeadOsRng},
     };
     use rand::RngCore;
 
@@ -601,10 +612,7 @@ async fn save_registry_credentials(name: &str, username: &str, password: &str) -
     let keyring_entry = format!("phantom-fragment-{}", name);
     let master_key = tokio::task::spawn_blocking(move || -> Result<String> {
         let entry = keyring::Entry::new("phantom-fragment", &keyring_entry).map_err(|e| {
-            anyhow::anyhow!(
-                "System keyring unavailable and no secure fallback: {}",
-                e
-            )
+            anyhow::anyhow!("System keyring unavailable and no secure fallback: {}", e)
         })?;
         match entry.get_password() {
             Ok(key) => Ok(key),
@@ -612,7 +620,7 @@ async fn save_registry_credentials(name: &str, username: &str, password: &str) -
                 // Generate new key
                 let mut key_bytes = [0u8; 32];
                 AeadOsRng.fill_bytes(&mut key_bytes);
-                use base64::{engine::general_purpose::STANDARD, Engine as _};
+                use base64::{Engine as _, engine::general_purpose::STANDARD};
                 let new_key = STANDARD.encode(key_bytes);
                 entry
                     .set_password(&new_key)
@@ -650,15 +658,20 @@ async fn save_registry_credentials(name: &str, username: &str, password: &str) -
     // Encode encrypted data and nonce as base64
     let mut encrypted_data_full = nonce_bytes.to_vec();
     encrypted_data_full.extend(encrypted_data);
-    use base64::{engine::general_purpose::STANDARD, Engine as _};
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
     let encrypted_b64 = STANDARD.encode(&encrypted_data_full);
 
-    // Read existing config or create new
-    let mut config: serde_json::Value = if config_path.exists() {
-        let content = std::fs::read_to_string(&config_path)?;
-        serde_json::from_str(&content).unwrap_or(serde_json::json!({}))
-    } else {
-        serde_json::json!({})
+    // Read existing config or create new (fail on corrupt JSON instead of wiping)
+    let mut config: serde_json::Value = match std::fs::read_to_string(&config_path) {
+        Ok(content) if content.trim().is_empty() => serde_json::json!({}),
+        Ok(content) => serde_json::from_str(&content).with_context(|| {
+            format!(
+                "Failed to parse existing config at {}",
+                config_path.display()
+            )
+        })?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+        Err(e) => return Err(e.into()),
     };
 
     // Ensure credentials object exists

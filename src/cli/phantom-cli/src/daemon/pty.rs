@@ -18,7 +18,7 @@ use std::io::IsTerminal;
 use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
-use super::{close_fds, read_message_with_fds, Message};
+use super::{Message, close_fds, read_message_with_fds};
 
 const ZERO_WS: libc::winsize = libc::winsize {
     ws_row: 0,
@@ -224,7 +224,10 @@ impl PtySession {
 
             if master_open && pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
             {
-                match unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(master) }, &mut buf) {
+                match unistd::read(
+                    unsafe { std::os::fd::BorrowedFd::borrow_raw(master) },
+                    &mut buf,
+                ) {
                     Ok(n) if n > 0 => write_all(libc::STDOUT_FILENO, &buf[..n]),
                     // EOF or EIO means every slave is closed: the command is gone.
                     _ => master_open = false,
@@ -235,7 +238,10 @@ impl PtySession {
                 match unistd::read(std::io::stdin(), &mut buf) {
                     Ok(n) if n > 0 => {
                         if master_open {
-                            let _ = unistd::write(unsafe { std::os::fd::BorrowedFd::borrow_raw(master) }, &buf[..n]);
+                            let _ = unistd::write(
+                                unsafe { std::os::fd::BorrowedFd::borrow_raw(master) },
+                                &buf[..n],
+                            );
                         }
                     }
                     _ => stdin_open = false,
