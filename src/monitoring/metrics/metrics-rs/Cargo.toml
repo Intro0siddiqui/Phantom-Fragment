@@ -8,7 +8,6 @@ serde = { workspace = true }
 types-rs = { path = "../../../core/types/types-rs" }
 log = "0.4"
 actix-web = { version = "4", optional = true }
-tokio = { workspace = true }
 
 [features]
 server = ["dep:actix-web"]

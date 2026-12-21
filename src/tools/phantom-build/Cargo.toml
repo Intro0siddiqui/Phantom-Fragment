@@ -34,7 +34,7 @@ flate2 = "1.0"
 # Progress tracking
 
 # Async for parallel builds
-tokio = { version = "1.35", features = ["full"] }
+tokio = { version = "1.35", features = ["rt-multi-thread", "macros"] }
 
 # HTTP client for ADD instruction (URL downloads)
 reqwest = { workspace = true }

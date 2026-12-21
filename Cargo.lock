@@ -1915,7 +1915,6 @@ dependencies = [
  "serde_json",
  "sha2",
  "tar",
- "tokio",
  "uuid",
 ]
 
@@ -2322,7 +2321,6 @@ dependencies = [
  "actix-web",
  "log",
  "serde",
- "tokio",
  "types-rs",
 ]
 
@@ -3381,7 +3379,6 @@ dependencies = [
  "log",
  "nix 0.31.3",
  "serde",
- "tokio",
  "types-rs",
 ]
 
