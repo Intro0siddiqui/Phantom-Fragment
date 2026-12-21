@@ -435,59 +435,29 @@ pub fn write_message_with_fds(stream: &UnixStream, message: &Message, fds: &[Raw
     let data = message.serialize()?;
     let mut sent = 0usize;
 
+    use nix::sys::socket::{ControlMessage, MsgFlags, sendmsg};
+    use std::io::IoSlice;
+
     while sent < data.len() {
-        let iov = libc::iovec {
-            // SAFETY: the pointer is only read by the kernel during sendmsg and
-            // `data` outlives the call.
-            iov_base: data[sent..].as_ptr() as *mut libc::c_void,
-            iov_len: data.len() - sent,
-        };
-        let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-        hdr.msg_iov = &iov as *const libc::iovec as *mut libc::iovec;
-        hdr.msg_iovlen = 1;
-
-        // The control buffer must stay alive until sendmsg returns. It is
-        // built empty unless this is the first chunk and fds were requested.
-        let payload_len = std::mem::size_of_val(fds);
-        let mut control: Vec<u8> = if !fds.is_empty() && sent == 0 {
-            // SAFETY: CMSG_SPACE is a pure arithmetic helper.
-            let space = unsafe { libc::CMSG_SPACE(payload_len as u32) } as usize;
-            vec![0u8; space]
+        let iov = [IoSlice::new(&data[sent..])];
+        let cmsgs: [ControlMessage<'_>; 1];
+        let cmsg_slice: &[ControlMessage<'_>] = if !fds.is_empty() && sent == 0 {
+            cmsgs = [ControlMessage::ScmRights(fds)];
+            &cmsgs
         } else {
-            Vec::new()
+            &[]
         };
-
-        if !control.is_empty() {
-            hdr.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-            hdr.msg_controllen = control.len();
-
-            // SAFETY: the buffer was sized with CMSG_SPACE for this payload.
-            unsafe {
-                let cmsg = libc::CMSG_FIRSTHDR(&hdr);
-                if cmsg.is_null() {
-                    anyhow::bail!("Failed to build SCM_RIGHTS control message");
-                }
-                (*cmsg).cmsg_level = libc::SOL_SOCKET;
-                (*cmsg).cmsg_type = libc::SCM_RIGHTS;
-                (*cmsg).cmsg_len = libc::CMSG_LEN(payload_len as u32) as usize;
-                std::ptr::copy_nonoverlapping(
-                    fds.as_ptr() as *const u8,
-                    libc::CMSG_DATA(cmsg),
-                    payload_len,
-                );
-            }
+        match sendmsg::<()>(
+            stream.as_raw_fd(),
+            &iov,
+            cmsg_slice,
+            MsgFlags::empty(),
+            None,
+        ) {
+            Ok(n) => sent += n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => return Err(std::io::Error::from(e)).context("Failed to send message"),
         }
-
-        // SAFETY: a valid msghdr over live buffers.
-        let n = unsafe { libc::sendmsg(stream.as_raw_fd(), &hdr, 0) };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(err).context("Failed to send message");
-        }
-        sent += n as usize;
     }
 
     Ok(())
@@ -499,57 +469,34 @@ pub fn write_message_with_fds(stream: &UnixStream, message: &Message, fds: &[Raw
 /// can never inherit them by accident. The caller owns the returned fds and must
 /// close them.
 pub fn read_message_with_fds(stream: &UnixStream, fds: &mut Vec<RawFd>) -> Result<Message> {
-    let mut header = [0u8; HEADER_SIZE];
-    let mut control = vec![0u8; 256];
+    use nix::sys::socket::{ControlMessageOwned, MsgFlags, recvmsg};
+    use std::io::IoSliceMut;
 
-    let mut iov = libc::iovec {
-        iov_base: header.as_mut_ptr() as *mut libc::c_void,
-        iov_len: HEADER_SIZE,
-    };
-    let mut hdr: libc::msghdr = unsafe { std::mem::zeroed() };
-    hdr.msg_iov = &mut iov as *mut libc::iovec;
-    hdr.msg_iovlen = 1;
-    hdr.msg_control = control.as_mut_ptr() as *mut libc::c_void;
-    hdr.msg_controllen = control.len();
+    let mut header = [0u8; HEADER_SIZE];
+    let mut control = nix::cmsg_space!([RawFd; MAX_FDS_PER_MESSAGE]);
+    let mut iov = [IoSliceMut::new(&mut header)];
 
     // MSG_WAITALL blocks until the full header arrives, so a short read here is
     // a real framing error rather than a partial one.
-    let n = loop {
-        let rc = unsafe {
-            libc::recvmsg(
-                stream.as_raw_fd(),
-                &mut hdr,
-                libc::MSG_WAITALL | libc::MSG_CMSG_CLOEXEC,
-            )
-        };
-        if rc < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
+    let flags = MsgFlags::MSG_WAITALL | MsgFlags::MSG_CMSG_CLOEXEC;
+    let msg = loop {
+        match recvmsg::<()>(stream.as_raw_fd(), &mut iov, Some(&mut control), flags) {
+            Ok(m) => break m,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => return Err(std::io::Error::from(e)).context("Failed to read message header"),
         }
-        break rc;
     };
-    if n < 0 {
-        return Err(std::io::Error::last_os_error()).context("Failed to read message header");
-    }
-
+    let n = msg.bytes;
     let fds_start = fds.len();
-    // SAFETY: the control buffer was filled by the kernel; CMSG_* walk it within
-    // msg_controllen.
-    unsafe {
-        let mut cmsg = libc::CMSG_FIRSTHDR(&hdr);
-        while !cmsg.is_null() {
-            if (*cmsg).cmsg_level == libc::SOL_SOCKET && (*cmsg).cmsg_type == libc::SCM_RIGHTS {
-                let base = libc::CMSG_LEN(0) as usize;
-                let count = ((*cmsg).cmsg_len.saturating_sub(base)) / std::mem::size_of::<RawFd>();
-                let data = libc::CMSG_DATA(cmsg) as *const RawFd;
-                for i in 0..count {
-                    fds.push(*data.add(i));
-                }
+    if let Ok(cmsgs) = msg.cmsgs() {
+        for cmsg in cmsgs {
+            if let ControlMessageOwned::ScmRights(received) = cmsg {
+                fds.extend(received);
             }
-            cmsg = libc::CMSG_NXTHDR(&hdr, cmsg);
         }
     }
 
-    if (n as usize) < HEADER_SIZE {
+    if n < HEADER_SIZE {
         close_fds(&fds.split_off(fds_start));
         anyhow::bail!("Short message header: {} bytes", n);
     }
@@ -916,14 +863,9 @@ fn close_inherited_fds(keep: RawFd) {
         return;
     }
 
-    let mut limit: libc::rlimit = unsafe { std::mem::zeroed() };
-    // SAFETY: getrlimit writes into the provided struct.
-    let max = if unsafe { libc::getrlimit(libc::RLIMIT_NOFILE, &mut limit) } == 0
-        && limit.rlim_cur != libc::RLIM_INFINITY
-    {
-        limit.rlim_cur as libc::c_int
-    } else {
-        1024
+    let max = match nix::sys::resource::getrlimit(nix::sys::resource::Resource::RLIMIT_NOFILE) {
+        Ok((soft, _)) if soft != libc::RLIM_INFINITY => soft as libc::c_int,
+        _ => 1024,
     };
 
     for fd in (keep + 1)..max {
@@ -1040,17 +982,15 @@ fn prepare_namespaces(setup: &MotherSetup) -> Result<()> {
     // the PID namespace the command would see host pids and procfs could not
     // be mounted at all; without IPC/UTS it would share host semaphores and
     // the host hostname.
-    let flags = libc::CLONE_NEWUSER
-        | libc::CLONE_NEWNS
-        | libc::CLONE_NEWPID
-        | libc::CLONE_NEWIPC
-        | libc::CLONE_NEWUTS;
-    // SAFETY: unshare(2) takes a flag mask.
-    if unsafe { libc::unshare(flags) } != 0 {
-        anyhow::bail!(
-            "unshare(user|mount|pid|ipc|uts) failed: {}",
-            std::io::Error::last_os_error()
-        );
+    use nix::sched::{CloneFlags, unshare};
+
+    let flags = CloneFlags::CLONE_NEWUSER
+        | CloneFlags::CLONE_NEWNS
+        | CloneFlags::CLONE_NEWPID
+        | CloneFlags::CLONE_NEWIPC
+        | CloneFlags::CLONE_NEWUTS;
+    if let Err(e) = unshare(flags) {
+        anyhow::bail!("unshare(user|mount|pid|ipc|uts) failed: {}", e);
     }
 
     // `setgroups` does not exist on older kernels; anything else is fatal
@@ -1068,21 +1008,14 @@ fn prepare_namespaces(setup: &MotherSetup) -> Result<()> {
     }
 
     // Make all mounts private so they do not propagate to the parent.
-    // SAFETY: mount(2) with static C strings and no data.
-    if unsafe {
-        libc::mount(
-            std::ptr::null(),
-            c"/".as_ptr(),
-            std::ptr::null(),
-            libc::MS_PRIVATE | libc::MS_REC,
-            std::ptr::null(),
-        )
-    } != 0
-    {
-        anyhow::bail!(
-            "mount(/, MS_PRIVATE|MS_REC) failed: {}",
-            std::io::Error::last_os_error()
-        );
+    if let Err(e) = nix::mount::mount(
+        None::<&str>,
+        c"/",
+        None::<&str>,
+        nix::mount::MsFlags::MS_PRIVATE | nix::mount::MsFlags::MS_REC,
+        None::<&str>,
+    ) {
+        anyhow::bail!("mount(/, MS_PRIVATE|MS_REC) failed: {}", e);
     }
 
     Ok(())
@@ -1144,9 +1077,8 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
         );
     }
 
-    // SAFETY: chdir(2) with a static C string.
-    if unsafe { libc::chdir(c"/".as_ptr()) } != 0 {
-        anyhow::bail!("chdir(/) failed: {}", std::io::Error::last_os_error());
+    if let Err(e) = nix::unistd::chdir(c"/") {
+        anyhow::bail!("chdir(/) failed: {}", e);
     }
 
     // procfs: a cold fragment mounts it, so a warm one must too. Without it
@@ -1154,23 +1086,18 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
     // Mounted once in the mother's private mount namespace; every child
     // inherits it. The mount namespace is owned by the new user namespace, so
     // CAP_SYS_ADMIN is still held here (caps are dropped below).
-    if Path::new("/proc").is_dir() {
-        // SAFETY: mount(2) with static C strings and no data.
-        let rc = unsafe {
-            libc::mount(
-                c"proc".as_ptr(),
-                c"/proc".as_ptr(),
-                c"proc".as_ptr(),
-                libc::MS_NOSUID | libc::MS_NODEV | libc::MS_NOEXEC,
-                std::ptr::null(),
-            )
-        };
-        if rc != 0 {
-            anyhow::bail!(
-                "warm mother: mount(/proc) failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
+    if Path::new("/proc").is_dir()
+        && let Err(e) = nix::mount::mount(
+            Some(c"proc"),
+            c"/proc",
+            Some(c"proc"),
+            nix::mount::MsFlags::MS_NOSUID
+                | nix::mount::MsFlags::MS_NODEV
+                | nix::mount::MsFlags::MS_NOEXEC,
+            None::<&str>,
+        )
+    {
+        anyhow::bail!("warm mother: mount(/proc) failed: {}", e);
     }
 
     // tmpfs hygiene inside the new root. `/run` and `/var/tmp` are included
@@ -1185,22 +1112,14 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
         if !Path::new(path).is_dir() {
             continue;
         }
-        // SAFETY: mount(2) with C strings and a static option string.
-        let rc = unsafe {
-            libc::mount(
-                c"tmpfs".as_ptr(),
-                dir.as_ptr(),
-                c"tmpfs".as_ptr(),
-                0,
-                c"mode=1777".as_ptr().cast(),
-            )
-        };
-        if rc != 0 {
-            anyhow::bail!(
-                "warm mother: mount({}) failed: {}",
-                path,
-                std::io::Error::last_os_error()
-            );
+        if let Err(e) = nix::mount::mount(
+            Some(c"tmpfs"),
+            dir,
+            Some(c"tmpfs"),
+            nix::mount::MsFlags::empty(),
+            Some(c"mode=1777"),
+        ) {
+            anyhow::bail!("warm mother: mount({}) failed: {}", path, e);
         }
     }
 
@@ -1481,31 +1400,32 @@ fn wait_for_child_interruptible(
     // readable exactly when the child exits, so poll can block until either the
     // child is gone or the client sends a signal frame. Kernels before 5.3 have
     // no pidfd_open; there the old cadence remains as a fallback.
-    // SAFETY: pidfd_open(2) takes (pid, flags); flags are 0.
-    let pidfd = unsafe { libc::syscall(libc::SYS_pidfd_open, child.as_raw(), 0) } as RawFd;
-    let code = wait_for_child_with_pidfd(
+    // SAFETY: pidfd_open(2) takes (pid, flags); if >= 0 it returns a new owned fd.
+    let pidfd = unsafe {
+        let raw = libc::syscall(libc::SYS_pidfd_open, child.as_raw(), 0) as RawFd;
+        (raw >= 0).then(|| OwnedFd::from_raw_fd(raw))
+    };
+    wait_for_child_with_pidfd(
         child,
         stream,
-        pidfd,
+        pidfd.as_ref(),
         active_req_id,
         pending_execs,
         pending_signals,
-    );
-    if pidfd >= 0 {
-        let _ = nix::unistd::close(pidfd);
-    }
-    code
+    )
 }
 
 fn wait_for_child_with_pidfd(
     child: Pid,
     stream: &UnixStream,
-    pidfd: RawFd,
+    pidfd: Option<&OwnedFd>,
     active_req_id: Option<u64>,
     pending_execs: &mut VecDeque<(Message, Vec<RawFd>)>,
     pending_signals: &mut HashMap<u64, u8>,
 ) -> i32 {
-    let fd = stream.as_raw_fd();
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::unix::io::AsFd;
+
     loop {
         match nix::sys::wait::waitpid(child, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
             Ok(nix::sys::wait::WaitStatus::Exited(_, code)) => {
@@ -1519,37 +1439,34 @@ fn wait_for_child_with_pidfd(
             Err(_) => return 127,
         }
 
-        let mut pfds = [
-            libc::pollfd {
-                fd: pidfd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+        let mut pfds = Vec::with_capacity(2);
+        if let Some(pfd) = pidfd {
+            pfds.push(PollFd::new(pfd.as_fd(), PollFlags::POLLIN));
+        }
+        let stream_idx = pfds.len();
+        pfds.push(PollFd::new(stream.as_fd(), PollFlags::POLLIN));
+
         // With a pidfd the wait is exact: block until the child exits or a
         // frame arrives. Without one, fall back to the reap cadence.
-        let timeout = if pidfd >= 0 { -1 } else { 50 };
-        // SAFETY: two initialised pollfds.
-        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, timeout) };
-        if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return 127;
-        }
+        let timeout = if pidfd.is_some() {
+            PollTimeout::NONE
+        } else {
+            PollTimeout::from(50u16)
+        };
+        let ready = match poll(&mut pfds, timeout) {
+            Ok(n) => n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return 127,
+        };
         if ready == 0 {
             continue;
         }
-        if (pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR)) == 0 {
+        let stream_revents = pfds[stream_idx].revents().unwrap_or(PollFlags::empty());
+        if !stream_revents.intersects(PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR) {
             // Child exited (pidfd readable; the next waitpid reaps it).
             continue;
         }
-        if (pfds[1].revents & libc::POLLIN) == 0 {
+        if !stream_revents.contains(PollFlags::POLLIN) {
             // Socket hung up or errored with no readable frame left.
             return 127;
         }
@@ -1715,9 +1632,11 @@ fn await_mother_response_pipelined(
     mother_pending: &Arc<Mutex<MotherPendingMap>>,
     client: &UnixStream,
 ) -> Result<Message> {
-    let wake_raw = wake_fd.as_raw_fd();
-    let client_fd = client.as_raw_fd();
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::unix::io::AsFd;
+
     let mut client_open = true;
+    let ready_mask = PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR;
 
     loop {
         match rx.try_recv() {
@@ -1729,34 +1648,25 @@ fn await_mother_response_pipelined(
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
 
-        let mut pfds = [
-            libc::pollfd {
-                fd: wake_raw,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: if client_open { client_fd } else { -1 },
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+        let mut pfds = Vec::with_capacity(2);
+        pfds.push(PollFd::new(wake_fd.as_fd(), PollFlags::POLLIN));
+        let client_idx = if client_open {
+            let idx = pfds.len();
+            pfds.push(PollFd::new(client.as_fd(), PollFlags::POLLIN));
+            Some(idx)
+        } else {
+            None
+        };
 
-        // SAFETY: two valid pollfds; blocks until response eventfd or client signal/EOF.
-        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 2, -1) };
-        if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            return Err(std::io::Error::last_os_error()).context("poll failed");
+        match poll(&mut pfds, PollTimeout::NONE) {
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => return Err(std::io::Error::from(e)).context("poll failed"),
         }
 
-        if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if pfds[0].revents().is_some_and(|r| r.intersects(ready_mask)) {
             let mut val = [0u8; std::mem::size_of::<u64>()];
-            let _ = nix::unistd::read(
-                unsafe { std::os::fd::BorrowedFd::borrow_raw(wake_raw) },
-                &mut val,
-            );
+            let _ = nix::unistd::read(wake_fd, &mut val);
             match rx.try_recv() {
                 Ok(res) => return res,
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => {
@@ -1767,12 +1677,9 @@ fn await_mother_response_pipelined(
             }
         }
 
-        if pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+        if client_idx.is_some_and(|i| pfds[i].revents().is_some_and(|r| r.intersects(ready_mask))) {
             let mut byte = [0u8; 1];
-            let (signo, eof) = match nix::unistd::read(
-                unsafe { std::os::fd::BorrowedFd::borrow_raw(client_fd) },
-                &mut byte,
-            ) {
+            let (signo, eof) = match nix::unistd::read(client, &mut byte) {
                 Ok(n) if n > 0 => (byte[0], false),
                 _ => (libc::SIGKILL as u8, true),
             };
@@ -3006,11 +2913,13 @@ fn execute_command(
     let req_id = state.mother_next_req_id.fetch_add(1, Ordering::Relaxed);
     payload.extend_from_slice(&req_id.to_le_bytes());
 
-    let raw_eventfd = unsafe { libc::eventfd(0, libc::EFD_NONBLOCK | libc::EFD_CLOEXEC) };
-    if raw_eventfd < 0 {
-        return Err(std::io::Error::last_os_error()).context("Failed to create waiter eventfd");
-    }
-    let wake_fd = Arc::new(unsafe { OwnedFd::from_raw_fd(raw_eventfd) });
+    let wake_fd = Arc::new(OwnedFd::from(
+        nix::sys::eventfd::EventFd::from_value_and_flags(
+            0,
+            nix::sys::eventfd::EfdFlags::EFD_NONBLOCK | nix::sys::eventfd::EfdFlags::EFD_CLOEXEC,
+        )
+        .context("Failed to create waiter eventfd")?,
+    ));
     let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Message>>(1);
 
     struct PendingGuard<'a> {
@@ -3084,24 +2993,20 @@ fn pty_drainer_loop(
     pty_master: Arc<OwnedFd>,
     ring_buffer: Arc<Mutex<RingBuffer>>,
 ) {
-    let master_fd = pty_master.as_raw_fd();
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::unix::io::AsFd;
+
     let mut buf = [0u8; 4096];
     loop {
         if !state.running.load(Ordering::SeqCst) {
             break;
         }
-        let mut pfd = libc::pollfd {
-            fd: master_fd,
-            events: libc::POLLIN,
-            revents: 0,
+        let mut pfds = [PollFd::new(pty_master.as_fd(), PollFlags::POLLIN)];
+        let ret = match poll(&mut pfds, PollTimeout::from(100u16)) {
+            Ok(n) => n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
         };
-        let ret = unsafe { libc::poll(&mut pfd, 1, 100) };
-        if ret < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
 
         {
             let session_guard = state.active_sessions.lock().unwrap();
@@ -3110,13 +3015,14 @@ fn pty_drainer_loop(
             }
         }
 
-        if ret > 0 && (pfd.revents & libc::POLLIN) != 0 {
+        if ret > 0
+            && pfds[0]
+                .revents()
+                .is_some_and(|r| r.contains(PollFlags::POLLIN))
+        {
             let mut eof = false;
             loop {
-                match nix::unistd::read(
-                    unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) },
-                    &mut buf,
-                ) {
+                match nix::unistd::read(pty_master.as_ref(), &mut buf) {
                     Ok(0) => {
                         eof = true;
                         break;
@@ -3146,7 +3052,11 @@ fn pty_drainer_loop(
             }
         }
 
-        if ret > 0 && (pfd.revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+        if ret > 0
+            && pfds[0]
+                .revents()
+                .is_some_and(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
+        {
             break;
         }
     }
@@ -3225,7 +3135,6 @@ fn run_attached_client_relay(
     stream: &mut UnixStream,
     session_name: &str,
 ) -> Result<()> {
-    let stream_fd = stream.as_raw_fd();
     let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel::<i32>(1);
     let (pty_master, command_pid, command_pid_is_host, already_exited) = {
         let mut session_guard = state.active_sessions.lock().unwrap();
@@ -3315,21 +3224,19 @@ fn run_attached_client_relay(
             Err(std::sync::mpsc::TryRecvError::Empty) => {}
         }
 
-        let mut pfds = [libc::pollfd {
-            fd: stream_fd,
-            events: libc::POLLIN,
-            revents: 0,
-        }];
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        use std::os::unix::io::AsFd;
 
-        let ret = unsafe { libc::poll(pfds.as_mut_ptr(), 1, 100) };
-        if ret < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
-            }
-            break;
-        }
+        let mut pfds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
 
-        if ret > 0 && (pfds[0].revents & libc::POLLIN) != 0 {
+        let ret = match poll(&mut pfds, PollTimeout::from(100u16)) {
+            Ok(n) => n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+        };
+        let revents = pfds[0].revents().unwrap_or(PollFlags::empty());
+
+        if ret > 0 && revents.contains(PollFlags::POLLIN) {
             let mut fds = Vec::new();
             match read_message_with_fds(stream, &mut fds) {
                 Ok(msg) => match msg.msg_type {
@@ -3398,7 +3305,7 @@ fn run_attached_client_relay(
             }
         }
 
-        if ret > 0 && (pfds[0].revents & (libc::POLLHUP | libc::POLLERR)) != 0 {
+        if ret > 0 && revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
             break;
         }
     }
@@ -3933,7 +3840,6 @@ pub fn attach_session(socket_path: &Path, session_name: &str) -> Result<i32> {
 #[allow(dead_code)]
 fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i32, bool)> {
     let control_fd = control.as_raw_fd();
-    let relay_fd = relay.as_raw_fd();
     let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
 
     let mut buf = [0u8; 4096];
@@ -3961,33 +3867,28 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i
     loop {
         check_winsize(control, &mut last_ws);
 
-        let mut pfds = [
-            libc::pollfd {
-                fd: control_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: relay_fd,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-            libc::pollfd {
-                fd: libc::STDIN_FILENO,
-                events: libc::POLLIN,
-                revents: 0,
-            },
-        ];
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        use std::os::unix::io::AsFd;
 
-        let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 3, 100) };
-        if ready < 0 {
-            if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                continue;
+        let stdin = std::io::stdin();
+        let (r0, r1, r2) = {
+            let mut pfds = [
+                PollFd::new(control.as_fd(), PollFlags::POLLIN),
+                PollFd::new(relay.as_fd(), PollFlags::POLLIN),
+                PollFd::new(stdin.as_fd(), PollFlags::POLLIN),
+            ];
+            match poll(&mut pfds, PollTimeout::from(100u16)) {
+                Ok(_) => (
+                    pfds[0].revents().unwrap_or(PollFlags::empty()),
+                    pfds[1].revents().unwrap_or(PollFlags::empty()),
+                    pfds[2].revents().unwrap_or(PollFlags::empty()),
+                ),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => break,
             }
-            break;
-        }
+        };
 
-        if (pfds[0].revents & libc::POLLIN) != 0 {
+        if r0.contains(PollFlags::POLLIN) {
             let mut fds = Vec::new();
             if let Ok(msg) = read_message_with_fds(control, &mut fds) {
                 close_fds(&fds);
@@ -4000,11 +3901,8 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i
             break;
         }
 
-        if (pfds[1].revents & libc::POLLIN) != 0 {
-            match nix::unistd::read(
-                unsafe { std::os::fd::BorrowedFd::borrow_raw(relay_fd) },
-                &mut buf,
-            ) {
+        if r1.contains(PollFlags::POLLIN) {
+            match nix::unistd::read(relay, &mut buf) {
                 Ok(n) if n > 0 => {
                     let _ = std::io::stdout().write_all(&buf[..n]);
                     let _ = std::io::stdout().flush();
@@ -4013,14 +3911,14 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i
             }
         }
 
-        if (pfds[2].revents & libc::POLLIN) != 0
-            && let Ok(n) = nix::unistd::read(std::io::stdin(), &mut buf)
+        if r2.contains(PollFlags::POLLIN)
+            && let Ok(n) = nix::unistd::read(&stdin, &mut buf)
             && n > 0
         {
             let _ = (&*relay).write_all(&buf[..n]);
         }
 
-        if (pfds[0].revents | pfds[1].revents) & (libc::POLLHUP | libc::POLLERR) != 0 {
+        if (r0 | r1).intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
             break;
         }
     }
@@ -4063,13 +3961,11 @@ where
 /// inherits the launcher's session and process group: a `Ctrl+C` in the shell
 /// that ran `phantom warm create` would signal the daemon and every warm child.
 fn detach_daemon_session() {
-    // SAFETY: setsid(2) takes no arguments.
-    if unsafe { libc::setsid() } < 0 {
-        let err = std::io::Error::last_os_error();
-        // EPERM means the caller already leads a session: nothing to detach.
-        if err.raw_os_error() != Some(libc::EPERM) {
-            log::warn!("setsid() failed: {}", err);
-        }
+    // EPERM means the caller already leads a session: nothing to detach.
+    if let Err(err) = nix::unistd::setsid()
+        && err != nix::errno::Errno::EPERM
+    {
+        log::warn!("setsid() failed: {}", err);
     }
 
     // A detached daemon has no controlling terminal, but an explicit SIGHUP
@@ -4081,12 +3977,8 @@ fn detach_daemon_session() {
 
     // The launcher exits as soon as the socket is ready; clear any inherited
     // parent-death signal so that does not kill the daemon.
-    // SAFETY: prctl with PR_SET_PDEATHSIG takes the signal number (0 = none).
-    if unsafe { libc::prctl(PR_SET_PDEATHSIG, 0, 0, 0, 0) } != 0 {
-        log::warn!(
-            "PR_SET_PDEATHSIG(0) failed: {}",
-            std::io::Error::last_os_error()
-        );
+    if let Err(err) = nix::sys::prctl::set_pdeathsig(None) {
+        log::warn!("PR_SET_PDEATHSIG(0) failed: {}", err);
     }
 }
 

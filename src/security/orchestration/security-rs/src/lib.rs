@@ -1,3 +1,5 @@
+#![deny(unsafe_code)]
+
 use anyhow::Result;
 #[cfg(feature = "bpf-lsm")]
 use aya::Ebpf;
@@ -73,7 +75,7 @@ fn has_cap_sys_admin() -> bool {
         }
     }
     // Fallback: check if we're running as root
-    unsafe { libc::geteuid() == 0 }
+    nix::unistd::geteuid().is_root()
 }
 
 /// Check which security features need elevated privileges

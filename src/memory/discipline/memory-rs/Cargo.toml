@@ -10,5 +10,4 @@ numa = []
 [dependencies]
 parking_lot = "0.12"
 types-rs = { path = "../../../core/types/types-rs" }
-libc = "0.2"
-
+nix = { version = "0.31", features = ["sched", "process"] }

@@ -20,7 +20,7 @@ unsafe extern "C" {
     fn phantom_zygote_pool_create(size: usize) -> i32;
     fn phantom_zygote_pool_destroy() -> i32;
     fn phantom_zygote_pool_refill() -> i32;
-    fn phantom_numa_pool_get() -> i32;
+    fn phantom_zygote_pool_get() -> i32;
     fn phantom_zygote_pool_put(pid: i32) -> i32;
     fn phantom_zygote_pool_status() -> i32;
     fn phantom_zygote_pool_size() -> i32;
@@ -345,7 +345,7 @@ impl ZygotePool {
     pub fn spawn(&mut self) -> Result<i32, PhantomError> {
         // SAFETY: the FFI entry point marks a free slot in use and returns its
         // PID, or -1 when the pool is exhausted.
-        let pid = unsafe { phantom_numa_pool_get() };
+        let pid = unsafe { phantom_zygote_pool_get() };
         if pid <= 0 {
             return Err(PhantomError::Internal("No zygotes available".into()));
         }

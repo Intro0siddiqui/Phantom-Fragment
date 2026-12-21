@@ -52,28 +52,6 @@ const Mutex = struct {
 
 const SIGCHLD: usize = 17;
 
-const SYS_clone: usize = 56;
-const SYS_kill: usize = 62;
-const SYS_getpid: usize = 39;
-const SYS_getppid: usize = 110;
-const SYS_wait4: usize = 61;
-const SYS_close: usize = 3;
-const SYS_open: usize = 2;
-const SYS_getdents64: usize = 217;
-const SYS_socketpair: usize = 53;
-const SYS_read: usize = 0;
-const SYS_write: usize = 1;
-const SYS_execve: usize = 59;
-const SYS_chdir: usize = 80;
-const SYS_unshare: usize = 272;
-const SYS_setsid: usize = 112;
-const SYS_dup2: usize = 33;
-const SYS_fcntl: usize = 72;
-const SYS_pivot_root: usize = 155;
-const SYS_mount: usize = 165;
-const SYS_umount2: usize = 166;
-const SYS_fork: usize = 57;
-
 const F_DUPFD_CLOEXEC: usize = 1030;
 const EINTR: isize = 4;
 const WNOHANG: i32 = 1;
@@ -123,61 +101,38 @@ var g_pool_capacity: usize = 0;
 var g_initialized: bool = false;
 var g_pool_mutex: Mutex = .{};
 
+fn is_sys_err(ret: usize) bool {
+    const signed: isize = @bitCast(ret);
+    return signed < 0 and signed >= -4095;
+}
+
 fn getpid_syscall() i32 {
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_getpid),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    return @intCast(ret);
+    return @intCast(linux.syscall0(.getpid));
 }
 
 fn kill_syscall(pid: i32, sig: i32) i32 {
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_kill),
-          [pid] "{rdi}" (@as(usize, @bitCast(@as(isize, pid)))),
-          [sig] "{rsi}" (@as(usize, @intCast(sig))),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) {
-        return -1;
-    }
-    return 0;
+    const ret = linux.syscall2(
+        .kill,
+        @as(usize, @bitCast(@as(isize, pid))),
+        @as(usize, @intCast(sig)),
+    );
+    return if (is_sys_err(ret)) -1 else 0;
 }
 
 fn close_syscall(fd: i32) void {
     if (fd < 0) return;
-    _ = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_close),
-          [fd] "{rdi}" (@as(usize, @intCast(fd))),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+    _ = linux.syscall1(.close, @as(usize, @intCast(fd)));
 }
 
 fn read_syscall(fd: i32, buf: [*]u8, len: usize) isize {
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_read),
-          [fd] "{rdi}" (@as(usize, @intCast(fd))),
-          [buf] "{rsi}" (@intFromPtr(buf)),
-          [len] "{rdx}" (len),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) {
-        return -@as(isize, @intCast(ret & 0xFFF));
-    }
+    const ret = linux.syscall3(.read, @as(usize, @intCast(fd)), @intFromPtr(buf), len);
+    if (is_sys_err(ret)) return @bitCast(ret);
     return @intCast(ret);
 }
 
 fn write_syscall(fd: i32, buf: [*]const u8, len: usize) isize {
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_write),
-          [fd] "{rdi}" (@as(usize, @intCast(fd))),
-          [buf] "{rsi}" (@intFromPtr(buf)),
-          [len] "{rdx}" (len),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) {
-        return -@as(isize, @intCast(ret & 0xFFF));
-    }
+    const ret = linux.syscall3(.write, @as(usize, @intCast(fd)), @intFromPtr(buf), len);
+    if (is_sys_err(ret)) return @bitCast(ret);
     return @intCast(ret);
 }
 
@@ -206,57 +161,39 @@ fn read_exact(fd: i32, buf: [*]u8, len: usize) bool {
 }
 
 fn socketpair_syscall(domain: i32, sock_type: i32, protocol: i32, sv: *[2]i32) i32 {
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_socketpair),
-          [domain] "{rdi}" (@as(usize, @intCast(domain))),
-          [sock_type] "{rsi}" (@as(usize, @intCast(sock_type))),
-          [protocol] "{rdx}" (@as(usize, @intCast(protocol))),
-          [sv] "{r10}" (@intFromPtr(sv)),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) {
-        return -1;
-    }
-    return 0;
+    const ret = linux.syscall4(
+        .socketpair,
+        @as(usize, @intCast(domain)),
+        @as(usize, @intCast(sock_type)),
+        @as(usize, @intCast(protocol)),
+        @intFromPtr(sv),
+    );
+    return if (is_sys_err(ret)) -1 else 0;
 }
 
 fn chdir_syscall(path: [*:0]const u8) i32 {
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_chdir),
-          [path] "{rdi}" (@intFromPtr(path)),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) {
-        return -1;
-    }
-    return 0;
+    const ret = linux.syscall1(.chdir, @intFromPtr(path));
+    return if (is_sys_err(ret)) -1 else 0;
 }
 
 fn unshare_syscall(flags: u32) i32 {
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_unshare),
-          [flags] "{rdi}" (@as(usize, flags)),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) {
-        return -1;
-    }
-    return 0;
+    const ret = linux.syscall1(.unshare, @as(usize, flags));
+    return if (is_sys_err(ret)) -1 else 0;
 }
 
 /// wait4 with EINTR retries. Returns the pid on success, 0 with WNOHANG when
 /// the child is still running, or a negative errno.
 fn wait4_retry(pid: i32, status: *i32, options: i32) isize {
     while (true) {
-        const ret = asm volatile ("syscall"
-            : [ret] "={rax}" (-> usize),
-            : [sys] "{rax}" (SYS_wait4),
-              [pid] "{rdi}" (@as(usize, @bitCast(@as(isize, pid)))),
-              [status] "{rsi}" (@intFromPtr(status)),
-              [options] "{rdx}" (@as(usize, @bitCast(@as(isize, options)))),
-            : .{ .rcx = true, .r11 = true, .memory = true });
-        if (ret > 0xFFFFFFFFFFFFF000) {
-            const err = -@as(isize, @intCast(ret & 0xFFF));
+        const ret = linux.syscall4(
+            .wait4,
+            @as(usize, @bitCast(@as(isize, pid))),
+            @intFromPtr(status),
+            @as(usize, @bitCast(@as(isize, options))),
+            0,
+        );
+        if (is_sys_err(ret)) {
+            const err: isize = @bitCast(ret);
             if (err == -EINTR) continue;
             return err;
         }
@@ -265,87 +202,53 @@ fn wait4_retry(pid: i32, status: *i32, options: i32) isize {
 }
 
 fn execve_syscall(path: [*:0]const u8, argv: [*]?[*:0]u8, envp: [*]?[*:0]u8) usize {
-    return asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_execve),
-          [path] "{rdi}" (@intFromPtr(path)),
-          [argv] "{rsi}" (@intFromPtr(argv)),
-          [envp] "{rdx}" (@intFromPtr(envp)),
-        : .{ .rcx = true, .r11 = true, .memory = true });
+    return linux.syscall3(.execve, @intFromPtr(path), @intFromPtr(argv), @intFromPtr(envp));
 }
 
 fn open_syscall(path: [*:0]const u8, flags: linux.O) i32 {
     const flags_int: u32 = @bitCast(flags);
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_open),
-          [path] "{rdi}" (@intFromPtr(path)),
-          [flags] "{rsi}" (@as(usize, flags_int)),
-          [mode] "{rdx}" (@as(usize, 0o644)),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) {
-        return -1;
-    }
-    return @intCast(ret);
+    const ret = linux.syscall4(
+        .openat,
+        @as(usize, @bitCast(@as(isize, linux.AT.FDCWD))),
+        @intFromPtr(path),
+        @as(usize, flags_int),
+        @as(usize, 0o644),
+    );
+    return if (is_sys_err(ret)) -1 else @intCast(ret);
 }
 
 fn pivot_root_syscall(new_root: [*:0]const u8, put_old: [*:0]const u8) i32 {
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_pivot_root),
-          [new_root] "{rdi}" (@intFromPtr(new_root)),
-          [put_old] "{rsi}" (@intFromPtr(put_old)),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) return -1;
-    return 0;
+    const ret = linux.syscall2(.pivot_root, @intFromPtr(new_root), @intFromPtr(put_old));
+    return if (is_sys_err(ret)) -1 else 0;
 }
 
 fn mount_syscall(source: [*:0]const u8, target: [*:0]const u8, filesystemtype: [*:0]const u8, mountflags: usize, data: ?*const anyopaque) i32 {
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_mount),
-          [source] "{rdi}" (@intFromPtr(source)),
-          [target] "{rsi}" (@intFromPtr(target)),
-          [fstype] "{rdx}" (@intFromPtr(filesystemtype)),
-          [flags] "{r10}" (mountflags),
-          [data] "{r8}" (@intFromPtr(data)),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) return -1;
-    return 0;
+    const ret = linux.syscall5(
+        .mount,
+        @intFromPtr(source),
+        @intFromPtr(target),
+        @intFromPtr(filesystemtype),
+        mountflags,
+        @intFromPtr(data),
+    );
+    return if (is_sys_err(ret)) -1 else 0;
 }
 
 fn umount2_syscall(target: [*:0]const u8, flags: i32) i32 {
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_umount2),
-          [target] "{rdi}" (@intFromPtr(target)),
-          [flags] "{rsi}" (@as(usize, @intCast(flags))),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) return -1;
-    return 0;
+    const ret = linux.syscall2(.umount2, @intFromPtr(target), @as(usize, @intCast(flags)));
+    return if (is_sys_err(ret)) -1 else 0;
 }
 
 fn fork_syscall() i32 {
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_fork),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) return -1;
-    return @intCast(ret);
+    return do_clone();
 }
 
 /// Move `fd` to a descriptor above stdio so it is never confused with
 /// stdin/stdout/stderr (and never closed by `close_all_fds_except_stdio`).
 fn dup_high(fd: i32) i32 {
     if (fd > 2) return fd;
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_fcntl),
-          [fd] "{rdi}" (@as(usize, @intCast(fd))),
-          [cmd] "{rsi}" (F_DUPFD_CLOEXEC),
-          [arg] "{rdx}" (@as(usize, 3)),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-    if (ret > 0xFFFFFFFFFFFFF000) {
+    const ret = linux.syscall3(.fcntl, @as(usize, @intCast(fd)), F_DUPFD_CLOEXEC, @as(usize, 3));
+    if (is_sys_err(ret)) {
         close_syscall(fd);
         return -1;
     }
@@ -373,16 +276,8 @@ fn close_all_fds_except_stdio(except_fd: i32) void {
     var buf: [1024]u8 = undefined;
 
     while (true) {
-        const nread = asm volatile ("syscall"
-            : [ret] "={rax}" (-> usize),
-            : [sys] "{rax}" (SYS_getdents64),
-              [fd] "{rdi}" (@as(usize, @intCast(fd_dir))),
-              [buf] "{rsi}" (@intFromPtr(&buf)),
-              [len] "{rdx}" (buf.len),
-            : .{ .rcx = true, .r11 = true, .memory = true });
-
-        if (nread == 0) break;
-        if (nread > 0xFFFFFFFFFFFFF000) break;
+        const nread = linux.syscall3(.getdents64, @as(usize, @intCast(fd_dir)), @intFromPtr(&buf), buf.len);
+        if (nread == 0 or is_sys_err(nread)) break;
 
         var b: usize = 0;
         while (b < nread) {
@@ -409,19 +304,8 @@ fn close_all_fds_except_stdio(except_fd: i32) void {
 }
 
 fn do_clone() i32 {
-    const ret = asm volatile ("syscall"
-        : [ret] "={rax}" (-> usize),
-        : [sys] "{rax}" (SYS_clone),
-          [flags] "{rdi}" (SIGCHLD),
-          [stack] "{rsi}" (@as(usize, 0)),
-          [ptid] "{rdx}" (@as(usize, 0)),
-          [ctid] "{r10}" (@as(usize, 0)),
-          [tls] "{r8}" (@as(usize, 0)),
-        : .{ .rcx = true, .r11 = true, .memory = true });
-
-    if (ret > 0xFFFFFFFFFFFFF000) {
-        return -1;
-    }
+    const ret = linux.syscall5(.clone, SIGCHLD, 0, 0, 0, 0);
+    if (is_sys_err(ret)) return -1;
     return @intCast(ret);
 }
 
@@ -792,13 +676,22 @@ fn child_loop(socket_fd: i32) noreturn {
                     write_error(socket_fd, "exec_path required");
                     continue :cmd_loop;
                 };
+                var rem_flags = flags;
+                if (rootfs) |rs| {
+                    if (setup_rootfs(rs)) |err_msg| {
+                        write_error(socket_fd, err_msg);
+                        // Mount namespace may be half-configured; never reuse.
+                        linux.exit(1);
+                    }
+                    rem_flags &= ~CLONE_NEWNS;
+                }
                 if (cwd) |dir| {
                     if (chdir_syscall(dir) < 0) {
                         write_error(socket_fd, "chdir failed");
                         continue :cmd_loop;
                     }
                 }
-                if (flags != 0 and unshare_syscall(flags) < 0) {
+                if (rem_flags != 0 and unshare_syscall(rem_flags) < 0) {
                     write_error(socket_fd, "unshare failed");
                     continue :cmd_loop;
                 }
@@ -948,7 +841,7 @@ export fn phantom_zygote_pool_create(size: usize) c_int {
     return @intCast(g_pool_size);
 }
 
-export fn phantom_numa_pool_get() c_int {
+export fn phantom_zygote_pool_get() c_int {
     g_pool_mutex.lock();
     defer g_pool_mutex.unlock();
 
@@ -1118,7 +1011,7 @@ export fn phantom_zygote_fork() c_int {
         }
     }
 
-    return phantom_numa_pool_get();
+    return phantom_zygote_pool_get();
 }
 
 export fn phantom_zygote_pool_status() c_int {

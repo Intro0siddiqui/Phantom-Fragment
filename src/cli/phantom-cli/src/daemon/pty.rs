@@ -13,9 +13,12 @@
 
 use anyhow::{Context, Result};
 use nix::errno::Errno;
+use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+use nix::pty::openpty;
+use nix::sys::termios::{SetArg, Termios, cfmakeraw, tcgetattr, tcsetattr};
 use nix::unistd;
 use std::io::IsTerminal;
-use std::os::unix::io::{AsRawFd, FromRawFd, IntoRawFd, OwnedFd, RawFd};
+use std::os::unix::io::{AsFd, AsRawFd, IntoRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 
 use super::{Message, close_fds, read_message_with_fds};
@@ -28,32 +31,15 @@ const ZERO_WS: libc::winsize = libc::winsize {
 };
 
 fn openpty_owned(ws: &libc::winsize) -> Option<(OwnedFd, OwnedFd)> {
-    let mut master: RawFd = -1;
-    let mut slave: RawFd = -1;
-    // SAFETY: both out-parameters are valid; a null name/termios asks for
-    // defaults, and `ws` carries the terminal size.
-    let rc = unsafe {
-        libc::openpty(
-            &mut master,
-            &mut slave,
-            std::ptr::null_mut(),
-            std::ptr::null(),
-            ws,
-        )
-    };
-    if rc != 0 {
-        return None;
-    }
-    // SAFETY: openpty succeeded and returned two newly allocated, owned fds.
-    let (master, slave) = unsafe { (OwnedFd::from_raw_fd(master), OwnedFd::from_raw_fd(slave)) };
-    Some((master, slave))
+    let pty = openpty(Some(ws), None).ok()?;
+    Some((pty.master, pty.slave))
 }
 
 /// A pty owned by the client, with the caller's terminal in raw mode.
 pub struct PtySession {
     master: Option<OwnedFd>,
     slave: Option<OwnedFd>,
-    saved: Option<libc::termios>,
+    saved: Option<Termios>,
     raw: bool,
     last_ws: libc::winsize,
 }
@@ -69,7 +55,8 @@ impl PtySession {
         // output goes there. A tty on stdin with stdout redirected (`run ... >
         // file`) must keep the plain fd path, or the file would receive CRLF and
         // terminal escape sequences.
-        if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        let stdin = std::io::stdin();
+        if !stdin.is_terminal() || !std::io::stdout().is_terminal() {
             return None;
         }
 
@@ -81,25 +68,23 @@ impl PtySession {
 
         let (master, slave) = openpty_owned(&ws)?;
 
-        // SAFETY: zeroed termios is a valid output buffer for tcgetattr.
-        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-        let mut raw = false;
-        // SAFETY: stdin is a terminal (checked above); tcgetattr fills `saved`
-        // and cfmakeraw/tcsetattr operate on a copy of it.
-        unsafe {
-            if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) == 0 {
-                let mut raw_mode = saved;
-                libc::cfmakeraw(&mut raw_mode);
-                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw_mode) == 0 {
-                    raw = true;
+        let (saved, raw) = match tcgetattr(&stdin) {
+            Ok(orig) => {
+                let mut raw_mode = orig.clone();
+                cfmakeraw(&mut raw_mode);
+                if tcsetattr(&stdin, SetArg::TCSANOW, &raw_mode).is_ok() {
+                    (Some(orig), true)
+                } else {
+                    (None, false)
                 }
             }
-        }
+            Err(_) => (None, false),
+        };
 
         Some(Self {
             master: Some(master),
             slave: Some(slave),
-            saved: raw.then_some(saved),
+            saved,
             raw,
             last_ws: ws,
         })
@@ -169,41 +154,47 @@ impl PtySession {
     /// because output must keep flowing while the command runs: a full pty
     /// buffer would otherwise block the command while everyone waits.
     pub fn proxy(&mut self, stream: &UnixStream) -> Result<Message> {
-        let sock = stream.as_raw_fd();
-        let master = self.master_fd();
+        let stdin = std::io::stdin();
+        let stdout = std::io::stdout();
         let mut buf = [0u8; 8192];
-        let mut master_open = master >= 0;
+        let mut master_open = self.master.is_some();
         let mut stdin_open = true;
+        let ready_mask = PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR;
 
         loop {
-            let mut pfds = [
-                libc::pollfd {
-                    fd: if master_open { master } else { -1 },
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: if stdin_open { libc::STDIN_FILENO } else { -1 },
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-                libc::pollfd {
-                    fd: sock,
-                    events: libc::POLLIN,
-                    revents: 0,
-                },
-            ];
+            let (ready, sock_ready, master_ready, stdin_ready) = {
+                let mut pfds = Vec::with_capacity(3);
+                let master_idx = if master_open && let Some(ref master) = self.master {
+                    let idx = pfds.len();
+                    pfds.push(PollFd::new(master.as_fd(), PollFlags::POLLIN));
+                    Some(idx)
+                } else {
+                    None
+                };
+                let stdin_idx = if stdin_open {
+                    let idx = pfds.len();
+                    pfds.push(PollFd::new(stdin.as_fd(), PollFlags::POLLIN));
+                    Some(idx)
+                } else {
+                    None
+                };
+                let sock_idx = pfds.len();
+                pfds.push(PollFd::new(stream.as_fd(), PollFlags::POLLIN));
 
-            // SAFETY: three initialised pollfds; the timeout bounds resize
-            // polling rather than liveness.
-            let ready = unsafe { libc::poll(pfds.as_mut_ptr(), 3, 100) };
-            if ready < 0 {
-                let err = std::io::Error::last_os_error();
-                if err.kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return Err(err).context("poll failed while proxying the terminal");
-            }
+                let ready = match poll(&mut pfds, PollTimeout::from(100u16)) {
+                    Ok(n) => n,
+                    Err(Errno::EINTR) => continue,
+                    Err(e) => return Err(e).context("poll failed while proxying the terminal"),
+                };
+                let sock_ready = pfds[sock_idx]
+                    .revents()
+                    .is_some_and(|r| r.intersects(ready_mask));
+                let master_ready = master_idx
+                    .is_some_and(|i| pfds[i].revents().is_some_and(|r| r.intersects(ready_mask)));
+                let stdin_ready = stdin_idx
+                    .is_some_and(|i| pfds[i].revents().is_some_and(|r| r.intersects(ready_mask)));
+                (ready, sock_ready, master_ready, stdin_ready)
+            };
 
             // The terminal can be resized at any moment; SIGWINCH is not
             // forwarded into the mother, so copy the size directly.
@@ -214,7 +205,7 @@ impl PtySession {
             }
 
             // The daemon answered: the command has exited.
-            if pfds[2].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+            if sock_ready {
                 let mut fds = Vec::new();
                 let response = read_message_with_fds(stream, &mut fds)?;
                 close_fds(&fds);
@@ -222,26 +213,19 @@ impl PtySession {
                 return Ok(response);
             }
 
-            if master_open && pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0
-            {
-                match unistd::read(
-                    unsafe { std::os::fd::BorrowedFd::borrow_raw(master) },
-                    &mut buf,
-                ) {
-                    Ok(n) if n > 0 => write_all(libc::STDOUT_FILENO, &buf[..n]),
+            if master_ready && let Some(ref master) = self.master {
+                match unistd::read(master, &mut buf) {
+                    Ok(n) if n > 0 => write_all(&stdout, &buf[..n]),
                     // EOF or EIO means every slave is closed: the command is gone.
                     _ => master_open = false,
                 }
             }
 
-            if stdin_open && pfds[1].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
-                match unistd::read(std::io::stdin(), &mut buf) {
+            if stdin_ready {
+                match unistd::read(&stdin, &mut buf) {
                     Ok(n) if n > 0 => {
-                        if master_open {
-                            let _ = unistd::write(
-                                unsafe { std::os::fd::BorrowedFd::borrow_raw(master) },
-                                &buf[..n],
-                            );
+                        if master_open && let Some(ref master) = self.master {
+                            let _ = unistd::write(master, &buf[..n]);
                         }
                     }
                     _ => stdin_open = false,
@@ -277,28 +261,20 @@ impl PtySession {
     /// (every slave closed), not for a fixed number of reads: a fixed count
     /// truncated anything larger than a few buffers.
     fn drain(&mut self, buf: &mut [u8]) {
-        let Some(master) = self.master.as_ref().map(AsRawFd::as_raw_fd) else {
+        let Some(ref master) = self.master else {
             return;
         };
+        let stdout = std::io::stdout();
         loop {
-            let mut pfd = libc::pollfd {
-                fd: master,
-                events: libc::POLLIN,
-                revents: 0,
-            };
-            // SAFETY: one valid pollfd.
-            let ready = unsafe { libc::poll(&mut pfd, 1, 200) };
-            if ready < 0 {
-                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
-                    continue;
-                }
-                return;
+            let mut pfds = [PollFd::new(master.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut pfds, PollTimeout::from(200u16)) {
+                Ok(0) => return,
+                Ok(_) => {}
+                Err(Errno::EINTR) => continue,
+                Err(_) => return,
             }
-            if ready == 0 {
-                return;
-            }
-            match unistd::read(unsafe { std::os::fd::BorrowedFd::borrow_raw(master) }, buf) {
-                Ok(n) if n > 0 => write_all(libc::STDOUT_FILENO, &buf[..n]),
+            match unistd::read(master, buf) {
+                Ok(n) if n > 0 => write_all(&stdout, &buf[..n]),
                 Err(Errno::EINTR) => continue,
                 _ => return,
             }
@@ -313,19 +289,16 @@ impl Drop for PtySession {
         if self.raw
             && let Some(ref saved) = self.saved
         {
-            // SAFETY: `saved` was filled by tcgetattr on this fd.
-            unsafe {
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, saved);
-            }
+            let _ = tcsetattr(std::io::stdin(), SetArg::TCSANOW, saved);
         }
         // OwnedFd fields `slave` and `master` are closed automatically on drop.
     }
 }
 
 /// Write the whole buffer to a descriptor, retrying short writes and EINTR.
-fn write_all(fd: RawFd, mut data: &[u8]) {
+fn write_all(fd: impl AsFd, mut data: &[u8]) {
     while !data.is_empty() {
-        match unistd::write(unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) }, data) {
+        match unistd::write(&fd, data) {
             Ok(0) => return,
             Ok(n) => data = &data[n..],
             Err(Errno::EINTR) => continue,
@@ -337,38 +310,31 @@ fn write_all(fd: RawFd, mut data: &[u8]) {
 /// RAII guard that puts the caller terminal into raw mode and restores it on drop.
 #[allow(dead_code)]
 pub struct RawTerminalGuard {
-    saved: libc::termios,
+    saved: Termios,
     active: bool,
 }
 
 impl RawTerminalGuard {
     pub fn enter() -> Option<Self> {
-        if !std::io::stdin().is_terminal() {
+        let stdin = std::io::stdin();
+        if !stdin.is_terminal() {
             return None;
         }
-        let mut saved: libc::termios = unsafe { std::mem::zeroed() };
-        unsafe {
-            if libc::tcgetattr(libc::STDIN_FILENO, &mut saved) == 0 {
-                let mut raw = saved;
-                libc::cfmakeraw(&mut raw);
-                if libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &raw) == 0 {
-                    return Some(Self {
-                        saved,
-                        active: true,
-                    });
-                }
-            }
-        }
-        None
+        let saved = tcgetattr(&stdin).ok()?;
+        let mut raw = saved.clone();
+        cfmakeraw(&mut raw);
+        tcsetattr(&stdin, SetArg::TCSANOW, &raw).ok()?;
+        Some(Self {
+            saved,
+            active: true,
+        })
     }
 }
 
 impl Drop for RawTerminalGuard {
     fn drop(&mut self) {
         if self.active {
-            unsafe {
-                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, &self.saved);
-            }
+            let _ = tcsetattr(std::io::stdin(), SetArg::TCSANOW, &self.saved);
         }
     }
 }

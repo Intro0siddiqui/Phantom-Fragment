@@ -4,6 +4,7 @@
 //!
 //! Note: Interactive prompts for privilege failures have been moved to the CLI layer
 //! for unified permission handling. This crate now only returns errors.
+#![deny(unsafe_code)]
 
 pub mod bpf_loader;
 
@@ -117,7 +118,7 @@ impl BpfLsmSecurity {
         }
 
         // Fallback: check if we're running as root (euid == 0)
-        unsafe { libc::geteuid() == 0 }
+        nix::unistd::geteuid().is_root()
     }
 
     /// Load BPF bytecode from embedded file or compiled output

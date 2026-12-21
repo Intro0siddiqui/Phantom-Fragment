@@ -284,8 +284,7 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
 
     // Capture CLI PID before fork so the sandbox child can verify its parent
     // after installing PR_SET_PDEATHSIG.
-    // SAFETY: getpid(2) is always safe.
-    let cli_pid = unsafe { libc::getpid() };
+    let cli_pid = nix::unistd::getpid().as_raw();
 
     let child = match unsafe { libc::fork() } {
         -1 => {
@@ -333,18 +332,7 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
     Ok(code)
 }
 
-/// Translate a wait status to a shell-style exit code.
-fn exit_code(status: libc::c_int) -> i32 {
-    if libc::WIFEXITED(status) {
-        libc::WEXITSTATUS(status)
-    } else if libc::WIFSIGNALED(status) {
-        128 + libc::WTERMSIG(status)
-    } else {
-        SETUP_FAILED
-    }
-}
-
-/// Wait for `pid` from the parent using `nix`, retrying on `EINTR`.
+/// Wait for `pid` using `nix`, retrying on `EINTR`.
 fn wait_for_parent(pid: libc::pid_t) -> i32 {
     use nix::errno::Errno;
     use nix::sys::wait::{WaitStatus, waitpid};
@@ -359,22 +347,6 @@ fn wait_for_parent(pid: libc::pid_t) -> i32 {
             Err(Errno::EINTR) => continue,
             Err(_) => return SETUP_FAILED,
         }
-    }
-}
-
-/// Wait for `pid`, retrying on `EINTR`.
-fn wait_for(pid: libc::pid_t) -> libc::c_int {
-    let mut status = 0;
-    loop {
-        // SAFETY: waitpid writes into `status` for the given pid.
-        let r = unsafe { libc::waitpid(pid, &mut status, 0) };
-        if r == pid {
-            return status;
-        }
-        if r < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        }
-        return -1;
     }
 }
 
@@ -454,17 +426,18 @@ fn run_sandbox(
         }
     }
 
-    let mut flags = libc::CLONE_NEWUSER
-        | libc::CLONE_NEWNS
-        | libc::CLONE_NEWPID
-        | libc::CLONE_NEWIPC
-        | libc::CLONE_NEWUTS;
+    use nix::sched::{CloneFlags, unshare};
+
+    let mut flags = CloneFlags::CLONE_NEWUSER
+        | CloneFlags::CLONE_NEWNS
+        | CloneFlags::CLONE_NEWPID
+        | CloneFlags::CLONE_NEWIPC
+        | CloneFlags::CLONE_NEWUTS;
     if !ctx.spec.network {
-        flags |= libc::CLONE_NEWNET;
+        flags |= CloneFlags::CLONE_NEWNET;
     }
 
-    // SAFETY: unshare(2) with a flag mask.
-    if unsafe { libc::unshare(flags) } != 0 {
+    if unshare(flags).is_err() {
         report(report_fd, b'U', "unshare");
     }
 
@@ -487,16 +460,14 @@ fn run_sandbox(
     }
 
     // Make all mounts private so they do not propagate to the host.
-    // SAFETY: mount(2) with a static target and no source or data.
-    if unsafe {
-        libc::mount(
-            std::ptr::null(),
-            c"/".as_ptr(),
-            std::ptr::null(),
-            libc::MS_PRIVATE | libc::MS_REC,
-            std::ptr::null(),
-        )
-    } != 0
+    if nix::mount::mount(
+        None::<&str>,
+        c"/",
+        None::<&str>,
+        nix::mount::MsFlags::MS_PRIVATE | nix::mount::MsFlags::MS_REC,
+        None::<&str>,
+    )
+    .is_err()
     {
         report(report_fd, b'U', "mount / private");
     }
@@ -512,9 +483,9 @@ fn run_sandbox(
     // SAFETY: closing our copy of the report pipe.
     unsafe { libc::close(report_fd) };
 
-    let status = wait_for(reaper);
+    let code = wait_for_parent(reaper);
     // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
-    unsafe { libc::_exit(exit_code(status)) }
+    unsafe { libc::_exit(code) }
 }
 
 /// Body of the PID-1 reaper: mount the image root, switch into it, fork.
@@ -529,8 +500,7 @@ fn run_reaper(
     // namespace. Note: inside a new PID namespace `getppid()` always returns 0
     // for PID 1 because the parent lives in an outer PID namespace, so we do
     // NOT compare `getppid()` against the sandbox child's host PID here.
-    // SAFETY: prctl with PR_SET_PDEATHSIG takes a signal number as arg2.
-    unsafe { libc::prctl(PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0) };
+    let _ = nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL);
 
     // The layer comes first: everything below writes into the fragment's own
     // upper, not into the shared image. A failure is fatal on purpose; falling
@@ -545,95 +515,92 @@ fn run_reaper(
     let read_only =
         !ctx.spec.policy.file_write || ctx.spec.layer.as_ref().is_some_and(|l| l.read_only);
 
+    use nix::fcntl::{OFlag, open};
+    use nix::mount::{MsFlags, mount};
+    use nix::sys::stat::Mode;
+
     // Mount points must exist before the mounts. `mkdir` only, no allocation:
     // this process was forked from a multi-threaded runtime. Skip on read-only
     // roots so we never mutate the shared lower image.
-    // SAFETY: mkdir(2) with C strings; EEXIST is the normal case.
     if !read_only {
-        unsafe {
-            for dir in [
-                &setup.proc_dir,
-                &setup.tmp_dir,
-                &setup.run_dir,
-                &setup.vartmp_dir,
-                &setup.dev_dir,
-            ] {
-                libc::mkdir(dir.as_ptr(), 0o755);
-            }
+        for dir in [
+            &setup.proc_dir,
+            &setup.tmp_dir,
+            &setup.run_dir,
+            &setup.vartmp_dir,
+            &setup.dev_dir,
+        ] {
+            let _ = nix::unistd::mkdir(dir.as_c_str(), Mode::from_bits_truncate(0o755));
         }
     }
 
-    // SAFETY: mount(2) calls with C strings built before the fork. A failure
-    // here means the host cannot give us a usable /proc or writable /tmp, which
-    // is what bubblewrap is a fallback for.
-    unsafe {
-        if libc::mount(
-            c"tmpfs".as_ptr(),
-            setup.dev_dir.as_ptr(),
-            c"tmpfs".as_ptr(),
-            libc::MS_NOSUID,
-            c"mode=0755".as_ptr().cast(),
-        ) != 0
-        {
-            report(report_fd, b'U', "mount /dev");
-        }
-        // The tmpfs hides the image's /dev, so its subdirectories have to be
-        // recreated on the new filesystem.
-        libc::mkdir(setup.devpts_dir.as_ptr(), 0o755);
-        libc::mkdir(setup.devshm_dir.as_ptr(), 0o755);
-        if libc::mount(
-            c"tmpfs".as_ptr(),
-            setup.tmp_dir.as_ptr(),
-            c"tmpfs".as_ptr(),
-            libc::MS_NOSUID | libc::MS_NODEV,
-            c"mode=1777".as_ptr().cast(),
-        ) != 0
-        {
-            report(report_fd, b'U', "mount /tmp");
-        }
-        // Runtime directories stay writable even when the root is read-only.
-        // They are per-fragment either way, so nothing here can leak.
-        for dir in [&setup.run_dir, &setup.vartmp_dir] {
-            let _ = libc::mount(
-                c"tmpfs".as_ptr(),
-                dir.as_ptr(),
-                c"tmpfs".as_ptr(),
-                libc::MS_NOSUID | libc::MS_NODEV,
-                c"mode=1777".as_ptr().cast(),
-            );
-        }
-        // procfs can only be mounted from the PID namespace that will own it,
-        // which is why this happens here and not before the fork.
-        if libc::mount(
-            c"proc".as_ptr(),
-            setup.proc_dir.as_ptr(),
-            c"proc".as_ptr(),
-            0,
-            std::ptr::null(),
-        ) != 0
-        {
-            report(report_fd, b'U', "mount /proc");
-        }
+    if mount(
+        Some(c"tmpfs"),
+        setup.dev_dir.as_c_str(),
+        Some(c"tmpfs"),
+        MsFlags::MS_NOSUID,
+        Some(c"mode=0755"),
+    )
+    .is_err()
+    {
+        report(report_fd, b'U', "mount /dev");
+    }
+    // The tmpfs hides the image's /dev, so its subdirectories have to be
+    // recreated on the new filesystem.
+    let _ = nix::unistd::mkdir(setup.devpts_dir.as_c_str(), Mode::from_bits_truncate(0o755));
+    let _ = nix::unistd::mkdir(setup.devshm_dir.as_c_str(), Mode::from_bits_truncate(0o755));
+    if mount(
+        Some(c"tmpfs"),
+        setup.tmp_dir.as_c_str(),
+        Some(c"tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        Some(c"mode=1777"),
+    )
+    .is_err()
+    {
+        report(report_fd, b'U', "mount /tmp");
+    }
+    // Runtime directories stay writable even when the root is read-only.
+    // They are per-fragment either way, so nothing here can leak.
+    for dir in [&setup.run_dir, &setup.vartmp_dir] {
+        let _ = mount(
+            Some(c"tmpfs"),
+            dir.as_c_str(),
+            Some(c"tmpfs"),
+            MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+            Some(c"mode=1777"),
+        );
+    }
+    // procfs can only be mounted from the PID namespace that will own it,
+    // which is why this happens here and not before the fork.
+    if mount(
+        Some(c"proc"),
+        setup.proc_dir.as_c_str(),
+        Some(c"proc"),
+        MsFlags::empty(),
+        None::<&str>,
+    )
+    .is_err()
+    {
+        report(report_fd, b'U', "mount /proc");
     }
 
     for (source, target) in &setup.dev_targets {
         // Create the target inode on the fresh tmpfs, then bind the host node
         // over it. The host path is still reachable: the root switch is below.
-        // SAFETY: open(2) with a valid C string.
-        let created = unsafe { libc::open(target.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o600) };
-        if created >= 0 {
-            unsafe { libc::close(created) };
-        }
-        // SAFETY: mount(2) with a valid source and target.
-        if unsafe {
-            libc::mount(
-                source.as_ptr(),
-                target.as_ptr(),
-                std::ptr::null(),
-                libc::MS_BIND,
-                std::ptr::null(),
-            )
-        } != 0
+        let _ = open(
+            target.as_c_str(),
+            OFlag::O_CREAT | OFlag::O_WRONLY,
+            Mode::from_bits_truncate(0o600),
+        );
+        if mount(
+            Some(*source),
+            target.as_c_str(),
+            None::<&str>,
+            MsFlags::MS_BIND,
+            None::<&str>,
+        )
+        .is_err()
         {
             report(report_fd, b'U', "bind /dev node");
         }
@@ -642,30 +609,24 @@ fn run_reaper(
     // A fresh devpts instance keeps the host's terminals out of the image. The
     // kernel refuses `newinstance` on some configurations; binding the host's
     // /dev/pts read-only is the weaker fallback the design document calls for.
-    // SAFETY: mount(2) with static strings.
-    let devpts = unsafe {
-        libc::mount(
-            c"devpts".as_ptr(),
-            setup.devpts_dir.as_ptr(),
-            c"devpts".as_ptr(),
-            0,
-            c"newinstance,ptmxmode=0666,mode=0620".as_ptr().cast(),
+    let devpts = mount(
+        Some(c"devpts"),
+        setup.devpts_dir.as_c_str(),
+        Some(c"devpts"),
+        MsFlags::empty(),
+        Some(c"newinstance,ptmxmode=0666,mode=0620"),
+    );
+    if devpts.is_err()
+        && mount(
+            Some(c"/dev/pts"),
+            setup.devpts_dir.as_c_str(),
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_RDONLY,
+            None::<&str>,
         )
-    };
-    if devpts != 0 {
-        // SAFETY: mount(2) with a static source and a valid target.
-        if unsafe {
-            libc::mount(
-                c"/dev/pts".as_ptr(),
-                setup.devpts_dir.as_ptr(),
-                std::ptr::null(),
-                libc::MS_BIND | libc::MS_RDONLY,
-                std::ptr::null(),
-            )
-        } != 0
-        {
-            report(report_fd, b'U', "bind /dev/pts");
-        }
+        .is_err()
+    {
+        report(report_fd, b'U', "bind /dev/pts");
     }
 
     // SAFETY: unlink(2), symlink(2) and mount(2) with valid C strings.
@@ -748,9 +709,9 @@ fn run_reaper(
     // SAFETY: closing our copy of the report pipe.
     unsafe { libc::close(report_fd) };
 
-    let status = wait_for(child);
+    let code = wait_for_parent(child);
     // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
-    unsafe { libc::_exit(exit_code(status)) }
+    unsafe { libc::_exit(code) }
 }
 
 /// Write a decimal errno value into a stack buffer without heap allocation.

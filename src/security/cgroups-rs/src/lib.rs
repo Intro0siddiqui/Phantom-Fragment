@@ -2,7 +2,9 @@
 //!
 //! This crate provides cgroup v2 resource management.
 //! Note: Interactive prompts have been moved to the CLI layer for unified permission handling.
+#![deny(unsafe_code)]
 
+use nix::unistd::{getgid, getuid};
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -423,7 +425,7 @@ pub enum UserSliceStatus {
 
 /// Check if systemd user slice exists and is accessible
 pub fn check_user_slice_status() -> UserSliceStatus {
-    let uid = unsafe { libc::getuid() };
+    let uid = getuid().as_raw();
     let slice_path = format!("/sys/fs/cgroup/user.slice/user-{}.slice", uid);
     let path = Path::new(&slice_path);
 
@@ -439,7 +441,7 @@ pub fn check_user_slice_status() -> UserSliceStatus {
                         let mode = m.mode();
                         uid == 0
                             || (m.uid() == uid && (mode & 0o200 != 0))
-                            || (m.gid() == unsafe { libc::getgid() } && (mode & 0o020 != 0))
+                            || (m.gid() == getgid().as_raw() && (mode & 0o020 != 0))
                             || (mode & 0o002 != 0)
                     }
                     Err(_) => false,
@@ -616,7 +618,7 @@ fn try_systemd_run_user_scope() -> bool {
 /// Attempts to create the user slice directory with proper ownership.
 /// This requires either root access or pre-existing delegation.
 fn setup_cgroup_v2_user_slice() -> Result<(), CgroupError> {
-    let uid = unsafe { libc::getuid() };
+    let uid = getuid().as_raw();
     let slice_path = format!("/sys/fs/cgroup/user.slice/user-{}.slice", uid);
     let path = Path::new(&slice_path);
 
@@ -699,7 +701,7 @@ fn setup_cgroup_v2_user_slice() -> Result<(), CgroupError> {
 
 /// Setup cgroup v1 user slice (legacy support)
 fn setup_cgroup_v1_user_slice() -> Result<(), CgroupError> {
-    let uid = unsafe { libc::getuid() };
+    let uid = getuid().as_raw();
 
     // cgroup v1 has separate hierarchies for each controller
     let controllers = ["memory", "cpu", "pids", "blkio"];
@@ -743,7 +745,7 @@ fn setup_cgroup_v1_user_slice() -> Result<(), CgroupError> {
 
 /// Get the current user's cgroup slice path
 pub fn get_user_slice_path() -> String {
-    let uid = unsafe { libc::getuid() };
+    let uid = getuid().as_raw();
     format!("/sys/fs/cgroup/user.slice/user-{}.slice", uid)
 }
 
@@ -752,7 +754,7 @@ pub fn is_in_user_slice() -> bool {
     // Read current process cgroup
     let cgroup_path = Path::new("/proc/self/cgroup");
     if let Ok(content) = fs::read_to_string(cgroup_path) {
-        let uid = unsafe { libc::getuid() };
+        let uid = getuid().as_raw();
         let user_slice_marker = format!("user-{}.slice", uid);
         return content.contains(&user_slice_marker);
     }
@@ -801,7 +803,7 @@ mod tests {
     #[test]
     fn test_get_user_slice_path() {
         let path = get_user_slice_path();
-        let uid = unsafe { libc::getuid() };
+        let uid = getuid().as_raw();
         let expected = format!("/sys/fs/cgroup/user.slice/user-{}.slice", uid);
         assert_eq!(path, expected);
     }

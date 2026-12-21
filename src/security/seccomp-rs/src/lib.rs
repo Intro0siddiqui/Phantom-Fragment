@@ -1,3 +1,5 @@
+#![cfg_attr(not(test), deny(unsafe_code))]
+
 use libseccomp::*;
 use thiserror::Error;
 
@@ -10,19 +12,11 @@ pub enum SeccompError {
 }
 
 pub fn is_supported() -> bool {
-    // Check if seccomp is supported by the kernel
-    // We can use prctl with PR_GET_SECCOMP (21) which returns 0 if seccomp is supported
-    // but not enabled for the current process, or 1/2 if enabled.
-    // If it returns -1 with EINVAL, it's not supported.
-    unsafe {
-        let ret = libc::prctl(21, 0, 0, 0, 0);
-        if ret < 0 {
-            let err = *libc::__errno_location();
-            err != libc::EINVAL
-        } else {
-            true
-        }
-    }
+    // Linux exposes `Seccomp: <0|1|2>` in /proc/self/status whenever CONFIG_SECCOMP
+    // is enabled (0 = disabled, 1 = strict, 2 = filter).
+    std::fs::read_to_string("/proc/self/status")
+        .map(|status| status.lines().any(|line| line.starts_with("Seccomp:")))
+        .unwrap_or(false)
 }
 
 pub fn apply_profile(name: &str) -> Result<(), SeccompError> {

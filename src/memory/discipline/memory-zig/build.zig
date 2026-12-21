@@ -14,19 +14,5 @@ pub fn build(b: *std.Build) void {
         }),
     });
 
-    lib.linkLibC();
-
-    // Try to link numa, but don't fail if not available
-    // NUMA functions will return errors at runtime if library is missing
-    const numa_option = b.option(
-        bool,
-        "numa",
-        "Enable NUMA support (requires libnuma)",
-    ) orelse false;
-
-    if (numa_option) {
-        lib.linkSystemLibrary("numa");
-    }
-
     b.installArtifact(lib);
 }

@@ -5,7 +5,7 @@ edition.workspace = true
 
 [dependencies]
 colored = "2.0"
-libc = { workspace = true }
+nix = { version = "0.31", features = ["user"] }
 thiserror = { workspace = true }
 anyhow = { workspace = true }
 log = "0.4"

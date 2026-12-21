@@ -10,7 +10,3 @@ std = []
 [dependencies]
 serde = { workspace = true }
 thiserror = { workspace = true }
-libc = { workspace = true }
-
-[build-dependencies]
-cbindgen = { workspace = true }

@@ -3,6 +3,7 @@
 //! A comprehensive debugging and monitoring library for Phantom Fragment containers.
 //! Provides functionality for attaching debuggers, inspecting runtime state, monitoring
 //! resources, analyzing logs, and profiling performance.
+#![deny(unsafe_code)]
 
 pub mod attacher;
 pub mod error;

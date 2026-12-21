@@ -58,7 +58,6 @@ fn main() {
             "x86_64-linux-gnu",
             "-O",
             "ReleaseFast",
-            "-lc",
         ])
         .status();
 
@@ -78,12 +77,4 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", out_dir);
     println!("cargo:rustc-link-lib=static=phantom_memory");
     println!("cargo:rerun-if-changed={}", zig_file.display());
-    println!(
-        "cargo:rerun-if-changed={}/../memory-zig/src/buffer_pool.zig",
-        manifest_dir
-    );
-    println!(
-        "cargo:rerun-if-changed={}/../memory-zig/src/ksm_manager.zig",
-        manifest_dir
-    );
 }

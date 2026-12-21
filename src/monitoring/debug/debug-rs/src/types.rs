@@ -285,20 +285,12 @@ impl DebugInspector {
     /// Get system information (kernel, arch, CPU, memory)
     pub fn get_system_info(&self) -> crate::Result<SystemInfo> {
         // Get kernel release and architecture from uname(2)
-        let (kernel, arch) = unsafe {
-            let mut utsname = std::mem::MaybeUninit::<libc::utsname>::uninit();
-            if libc::uname(utsname.as_mut_ptr()) == 0 {
-                let utsname = utsname.assume_init();
-                let release = std::ffi::CStr::from_ptr(utsname.release.as_ptr())
-                    .to_string_lossy()
-                    .into_owned();
-                let machine = std::ffi::CStr::from_ptr(utsname.machine.as_ptr())
-                    .to_string_lossy()
-                    .into_owned();
-                (release, machine)
-            } else {
-                ("unknown".to_string(), "unknown".to_string())
-            }
+        let (kernel, arch) = match nix::sys::utsname::uname() {
+            Ok(utsname) => (
+                utsname.release().to_string_lossy().into_owned(),
+                utsname.machine().to_string_lossy().into_owned(),
+            ),
+            Err(_) => ("unknown".to_string(), "unknown".to_string()),
         };
 
         let cpu_cores = std::thread::available_parallelism()

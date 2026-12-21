@@ -78,7 +78,6 @@ crossbeam = "0.8"
 libloading = "0.8"
 
 # Build tools
-cbindgen = "0.29"
 which = "8"
 keyring = { version = "3", features = ["async-secret-service", "tokio", "crypto-rust"] }
 serde_yaml_ng = "0.10"

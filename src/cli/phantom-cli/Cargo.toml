@@ -23,7 +23,7 @@ serde_json = "1.0"
 serde_yaml_ng = { workspace = true }
 toml = { workspace = true }
 reqwest = { workspace = true }
-nix = { version = "0.31", features = ["user", "signal", "process", "socket", "dir", "env", "fs"] }
+nix = { version = "0.31", features = ["user", "signal", "process", "socket", "dir", "env", "fs", "event", "poll", "term", "resource", "sched", "mount"] }
 which = { workspace = true }
 ctrlc = { version = "3.4", features = ["termination"] }
 libc = "0.2"

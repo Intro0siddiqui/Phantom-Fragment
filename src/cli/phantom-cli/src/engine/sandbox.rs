@@ -10,7 +10,6 @@ use std::path::Path;
 
 /// `prctl(2)` options that `libc` does not export for linux-gnu.
 const PR_CAPBSET_DROP: libc::c_int = 24;
-const PR_SET_NO_NEW_PRIVS: libc::c_int = 38;
 
 /// `_LINUX_CAPABILITY_VERSION_3`: two 32-bit words per capability set.
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
@@ -164,8 +163,7 @@ pub(crate) fn drop_child_capabilities(
     }
 
     // no_new_privs is what makes the drop stick across execve.
-    // SAFETY: prctl with PR_SET_NO_NEW_PRIVS takes the flag value as arg2.
-    if unsafe { libc::prctl(PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0) } != 0 {
+    if nix::sys::prctl::set_no_new_privs().is_err() {
         return Err("prctl(PR_SET_NO_NEW_PRIVS) failed");
     }
 
@@ -177,40 +175,29 @@ pub(crate) fn drop_child_capabilities(
 /// Used for `/proc/self/{setgroups,uid_map,gid_map}` after entering a user
 /// namespace. The kernel requires the mapping to be written in one call.
 pub(crate) fn write_proc_file(path: &str, data: &[u8]) -> std::io::Result<()> {
+    use nix::fcntl::{OFlag, open};
+    use nix::sys::stat::Mode;
+
     let bytes = path.as_bytes();
     let mut buf = [0u8; 128];
     if bytes.len() >= buf.len() || bytes.contains(&0) {
         return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
     }
     buf[..bytes.len()].copy_from_slice(bytes);
+    let cpath = std::ffi::CStr::from_bytes_until_nul(&buf)
+        .map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
 
-    // SAFETY: `buf` is NUL-terminated and strictly owned by this stack frame.
-    let fd = unsafe { libc::open(buf.as_ptr().cast(), libc::O_WRONLY | libc::O_CLOEXEC) };
-    if fd < 0 {
-        return Err(std::io::Error::last_os_error());
-    }
+    let fd = open(cpath, OFlag::O_WRONLY | OFlag::O_CLOEXEC, Mode::empty())
+        .map_err(std::io::Error::from)?;
 
     let mut written = 0;
-    let res = loop {
-        if written == data.len() {
-            break Ok(());
+    while written < data.len() {
+        match nix::unistd::write(&fd, &data[written..]) {
+            Ok(0) => return Err(std::io::Error::from(std::io::ErrorKind::WriteZero)),
+            Ok(n) => written += n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(e) => return Err(std::io::Error::from(e)),
         }
-        // SAFETY: `fd` is a valid open descriptor and the slice stays in bounds.
-        let n = unsafe { libc::write(fd, data[written..].as_ptr().cast(), data.len() - written) };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break Err(err);
-        }
-        if n == 0 {
-            break Err(std::io::Error::from(std::io::ErrorKind::WriteZero));
-        }
-        written += n as usize;
-    };
-
-    // SAFETY: `fd` was opened above and is closed exactly once.
-    unsafe { libc::close(fd) };
-    res
+    }
+    Ok(())
 }

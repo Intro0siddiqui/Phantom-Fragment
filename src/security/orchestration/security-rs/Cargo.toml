@@ -12,7 +12,7 @@ anyhow = { workspace = true }
 log = { workspace = true }
 serde = { workspace = true }
 libc = { workspace = true }
-nix = { workspace = true }
+nix = { workspace = true, features = ["user"] }
 types-rs = { path = "../../../core/types/types-rs" }
 tokio = { workspace = true }
 aya = { version = "0.16", optional = true }
