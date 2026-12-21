@@ -8,7 +8,7 @@ A low-latency, rootless container runtime with measured cold starts and layered 
 
 ### Core Value Proposition:
 - **Measured Performance**: ~6 ms cold start on this host (release build, `alpine` cached), versus ~224 ms for rootless podman on the earlier host.
-- **Small Footprint**: ~19 MB binary, dynamically linked against glibc, OpenSSL and libseccomp; no daemon memory when no warm daemon is running.
+- **Small Footprint**: ~8 MB stripped release binary (7.9 MiB default; ~22 MB / 21.6 MiB with opt-in `--features wasm`), dynamically linked against glibc, OpenSSL and libseccomp; no daemon memory when no warm daemon is running.
 - **Layered Security**: The native cold engine and the warm path both apply seccomp, Landlock and capability dropping; only the warm path adds cgroups v2. The bubblewrap fallback applies namespace isolation only and is never used for a profile that requires confinement. BPF-LSM is optional, requires root, and is not attached to image fragments yet.
 - **Rootless by Design**: Normal execution uses user namespaces and a native sandbox, with `bubblewrap` as a fallback, without elevated privileges.
 
@@ -29,7 +29,7 @@ A low-latency, rootless container runtime with measured cold starts and layered 
 | **Cold Start** | **5.9 ms (measured, this host)** | 224 ms | Podman not measured on this host |
 | **Warm Start (Beta/Experimental)** | **6.1 ms (measured)** | — | Same as cold; see below |
 | **Overlay Mount+Umount** | **0.12 ms (measured)** | — | Per-fragment overlay upper, this host |
-| **Binary Size** | **~19 MB** | — | Dynamically linked: glibc, OpenSSL, libseccomp |
+| **Binary Size** | **~8 MB default (~22 MB with `--features wasm`)** | — | Stripped release (`7.9 MiB` default / `21.6 MiB` WASM); dynamically linked: glibc, OpenSSL, libseccomp |
 | **Daemon RSS** | **0 MB cold / ~16 MB RSS (~7.5 MB PSS) per idle warm pool** | — | Listener + supervisor + mother, 1 slot, measured |
 
 Docker was not measured on this machine; podman is the measured comparison. Numbers move
@@ -60,7 +60,7 @@ Phantom Fragment utilizes a tiered isolation model, selecting the optimal execut
 - **Rootless Execution**: Uses user namespaces and a native cold engine, with `bubblewrap` as a classified fallback, for non-privileged operation.
 - **Security Stack**: Seccomp, Landlock and capability dropping on both the native cold path and the warm path, with graceful degradation for older kernels. The `bubblewrap` fallback applies namespace isolation only.
 - **Hardware Isolation**: Native NUMA node binding and CPU affinity management.
-- **WASM Support**: Native WebAssembly execution mode using Wasmtime/WASI.
+- **WASM Support (Opt-in)**: Native WebAssembly execution mode using Wasmtime/WASI, enabled at build time with `--features wasm` (off by default to keep the release binary at ~8 MB).
 
 ## 🚧 Beta / Partial Features
 
@@ -115,6 +115,8 @@ headers (`libseccomp-dev` on Debian/Ubuntu, `libseccomp-devel` on Fedora/RHEL).
 git clone https://github.com/Intro0siddiqui/Phantom-Fragment
 cd Phantom-Fragment
 cargo build --release
+# Optional: include Wasmtime/WASI support (~22 MB binary)
+# cargo build --release --features wasm
 
 # Binary: target/release/phantom
 ./target/release/phantom --version
