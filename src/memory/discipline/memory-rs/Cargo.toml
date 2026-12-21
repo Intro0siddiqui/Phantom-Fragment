@@ -3,10 +3,6 @@ name = "memory-rs"
 version.workspace = true
 edition.workspace = true
 
-[build-dependencies]
-cc = "1.0"
-pkg-config = "0.3"
-
 [features]
 default = ["numa"]
 numa = []

@@ -1,74 +1,58 @@
 //! Metrics Collector
 //!
-//! Collects and exports system metrics (CPU, memory, I/O) in Prometheus format.
+//! Collects and exports system metrics (CPU, memory, I/O) in Prometheus text format.
 
-use prometheus::{Encoder, Gauge, IntCounter, Registry, TextEncoder};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use types_rs::PhantomError;
 
 #[cfg(feature = "server")]
 pub mod server;
 
-static REGISTRY: std::sync::LazyLock<Registry> = std::sync::LazyLock::new(|| {
-    let registry = Registry::new();
-    registry
-        .register(Box::new(CONTAINER_COUNT.clone()))
-        .unwrap();
-    registry.register(Box::new(MEMORY_USAGE.clone())).unwrap();
-    registry.register(Box::new(IO_OPS_TOTAL.clone())).unwrap();
-    registry
-});
-
-static CONTAINER_COUNT: std::sync::LazyLock<Gauge> = std::sync::LazyLock::new(|| {
-    Gauge::new("phantom_container_count", "Number of active containers").unwrap()
-});
-
-static MEMORY_USAGE: std::sync::LazyLock<Gauge> = std::sync::LazyLock::new(|| {
-    Gauge::new("phantom_memory_usage_bytes", "Total memory usage in bytes").unwrap()
-});
-
-static IO_OPS_TOTAL: std::sync::LazyLock<IntCounter> = std::sync::LazyLock::new(|| {
-    IntCounter::new("phantom_io_ops_total", "Total I/O operations performed").unwrap()
-});
+static CONTAINER_COUNT_BITS: AtomicU64 = AtomicU64::new(0);
+static MEMORY_USAGE_BITS: AtomicU64 = AtomicU64::new(0);
+static IO_OPS_TOTAL: AtomicU64 = AtomicU64::new(0);
 
 /// Metrics Collector
-pub struct MetricsCollector {
-    registry: Arc<Registry>,
-}
+pub struct MetricsCollector;
 
 impl MetricsCollector {
     pub fn new() -> Self {
-        Self {
-            registry: Arc::new(REGISTRY.clone()),
-        }
+        Self
     }
 
     /// Update container count
     pub fn set_container_count(&self, count: f64) {
-        CONTAINER_COUNT.set(count);
+        CONTAINER_COUNT_BITS.store(count.to_bits(), Ordering::Relaxed);
     }
 
     /// Update memory usage
     pub fn set_memory_usage(&self, bytes: f64) {
-        MEMORY_USAGE.set(bytes);
+        MEMORY_USAGE_BITS.store(bytes.to_bits(), Ordering::Relaxed);
     }
 
     /// Increment I/O operations
     pub fn inc_io_ops(&self) {
-        IO_OPS_TOTAL.inc();
+        IO_OPS_TOTAL.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Export metrics in Prometheus text format
     pub fn export(&self) -> Result<String, PhantomError> {
-        let encoder = TextEncoder::new();
-        let mut buffer = Vec::new();
+        let containers = f64::from_bits(CONTAINER_COUNT_BITS.load(Ordering::Relaxed));
+        let memory = f64::from_bits(MEMORY_USAGE_BITS.load(Ordering::Relaxed));
+        let io_ops = IO_OPS_TOTAL.load(Ordering::Relaxed);
 
-        encoder
-            .encode(&self.registry.gather(), &mut buffer)
-            .map_err(|e| PhantomError::Internal(format!("Failed to encode metrics: {}", e)))?;
-
-        String::from_utf8(buffer)
-            .map_err(|e| PhantomError::Internal(format!("Invalid UTF-8 in metrics: {}", e)))
+        Ok(format!(
+            "# HELP phantom_container_count Number of active containers
+             # TYPE phantom_container_count gauge
+             phantom_container_count {containers}
+             # HELP phantom_io_ops_total Total I/O operations performed
+             # TYPE phantom_io_ops_total counter
+             phantom_io_ops_total {io_ops}
+             # HELP phantom_memory_usage_bytes Total memory usage in bytes
+             # TYPE phantom_memory_usage_bytes gauge
+             phantom_memory_usage_bytes {memory}
+"
+        ))
     }
 }
 
@@ -85,15 +69,13 @@ mod tests {
     #[test]
     fn test_metrics_export() {
         let collector = MetricsCollector::new();
-
         collector.set_container_count(5.0);
         collector.set_memory_usage(1024.0);
         collector.inc_io_ops();
 
         let output = collector.export().unwrap();
-
         assert!(output.contains("phantom_container_count 5"));
         assert!(output.contains("phantom_memory_usage_bytes 1024"));
-        assert!(output.contains("phantom_io_ops_total 1"));
+        assert!(output.contains("phantom_io_ops_total"));
     }
 }

@@ -2,10 +2,8 @@
 
 use crate::{RegistryError, Result};
 use futures::StreamExt;
-use indicatif::{MultiProgress, ProgressBar, ProgressStyle};
 use reqwest::Client;
 use std::path::PathBuf;
-use std::sync::Arc;
 use tokio::fs::OpenOptions;
 use tokio::io::AsyncWriteExt;
 
@@ -70,7 +68,6 @@ impl Downloader {
 
     /// Download multiple layers in parallel
     pub async fn download_layers(&self, tasks: Vec<DownloadTask>) -> Result<Vec<PathBuf>> {
-        let multi_progress = Arc::new(MultiProgress::new());
         let client = self.client.clone();
         let config = self.config.clone();
 
@@ -79,9 +76,7 @@ impl Downloader {
             .map(|task| {
                 let client = client.clone();
                 let config = config.clone();
-                let mp = multi_progress.clone();
-
-                async move { Self::download_layer(client, config, task, mp).await }
+                async move { Self::download_layer(client, config, task).await }
             })
             .buffer_unordered(config.max_concurrent); // Run N in parallel
 
@@ -102,7 +97,6 @@ impl Downloader {
         client: Client,
         config: DownloaderConfig,
         task: DownloadTask,
-        mp: Arc<MultiProgress>,
     ) -> Result<PathBuf> {
         let file_name = digest_file_name(&task.digest)?;
         let file_path = config.cache_dir.join(&file_name);
@@ -124,14 +118,9 @@ impl Downloader {
             }
         }
 
-        // Setup progress bar
-        let pb = mp.add(ProgressBar::new(task.size));
-        pb.set_style(ProgressStyle::default_bar()
-            .template("{spinner:.green} [{elapsed_precise}] [{bar:40.cyan/blue}] {bytes}/{total_bytes} ({eta}) {msg}")
-            .unwrap()
-            .progress_chars("#>-"));
-        pb.set_message(format!("Layer {}", short_digest(&task.digest)));
-        pb.set_position(current_size);
+        let label = short_digest(&task.digest);
+        let mut downloaded = current_size;
+        let mut last_pct: u64 = 0;
 
         // Make request with Range header when resuming
         let mut req = client
@@ -157,7 +146,7 @@ impl Downloader {
             opts.append(true);
         } else {
             opts.truncate(true);
-            pb.set_position(0);
+            downloaded = 0;
         }
         let mut file = opts.open(&file_path).await?;
 
@@ -167,10 +156,16 @@ impl Downloader {
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(RegistryError::Network)?;
             file.write_all(&chunk).await?;
-            pb.inc(chunk.len() as u64);
+            downloaded += chunk.len() as u64;
+            if let Some(pct) = downloaded.saturating_mul(100).checked_div(task.size)
+                && (pct >= last_pct + 10 || downloaded == task.size)
+            {
+                last_pct = pct;
+                eprint!("\rLayer {label}: {pct}% ({downloaded}/{} bytes)", task.size);
+            }
         }
 
-        pb.finish_with_message("Done");
+        eprintln!("\rLayer {label}: Done ({downloaded}/{} bytes)", task.size);
 
         // Verify size
         let final_size = tokio::fs::metadata(&file_path).await?.len();

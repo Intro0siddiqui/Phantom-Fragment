@@ -6,7 +6,6 @@ edition.workspace = true
 [dependencies]
 serde = { workspace = true }
 types-rs = { path = "../../../core/types/types-rs" }
-prometheus = "0.13"
 log = "0.4"
 actix-web = { version = "4", optional = true }
 tokio = { workspace = true }

@@ -9,5 +9,3 @@ nix = { version = "0.31", features = ["process", "sched", "signal"] }
 log = "0.4"
 types-rs = { path = "../types/types-rs" }
 
-[build-dependencies]
-cc = "1.0"

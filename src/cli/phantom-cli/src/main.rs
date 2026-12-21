@@ -1,6 +1,5 @@
 use clap::{Parser, Subcommand};
 use colored::Colorize;
-use tracing_subscriber::{EnvFilter, fmt, prelude::*};
 
 mod commands;
 mod config;
@@ -17,30 +16,28 @@ mod ui;
 use commands::CommandContext;
 use fragment_registry::FragmentRegistry;
 
-/// Initialize tracing/logging for the application
+/// Initialize logging for the application
 fn init_logging() {
-    // Try to initialize tracing subscriber
-    // Use JSON format for production (when RUST_LOG=json is set)
     let use_json = std::env::var("PHANTOM_LOG_JSON")
-        .map(|v| v == "1" || v.to_lowercase() == "true")
+        .map(|v| v == "1" || v.eq_ignore_ascii_case("true"))
         .unwrap_or(false);
 
-    let fmt_layer = if use_json {
-        fmt::layer().json().boxed()
-    } else {
-        fmt::layer().boxed()
-    };
-
-    tracing_subscriber::registry()
-        .with(EnvFilter::from_default_env())
-        .with(fmt_layer)
-        .try_init()
-        .unwrap_or_else(|_| {
-            // If tracing is already initialized, fall back to env_logger
-            let _ = env_logger::try_init();
+    let mut builder = env_logger::Builder::from_env(env_logger::Env::default());
+    if use_json {
+        builder.format(|buf, record| {
+            use std::io::Write;
+            let msg = serde_json::to_string(&record.args().to_string()).unwrap_or_default();
+            writeln!(
+                buf,
+                r#"{{"level":"{}","target":"{}","message":{}}}"#,
+                record.level(),
+                record.target(),
+                msg
+            )
         });
-
-    tracing::debug!("Logging initialized");
+    }
+    let _ = builder.try_init();
+    log::debug!("Logging initialized");
 }
 
 #[derive(Parser)]

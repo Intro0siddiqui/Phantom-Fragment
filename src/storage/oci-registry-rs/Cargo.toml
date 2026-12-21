@@ -8,7 +8,7 @@ description = "OCI Registry client for Phantom Fragment - pull and push containe
 reqwest = { workspace = true, features = ["stream"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
-tokio = { version = "1.0", features = ["full"] }
+tokio = { version = "1.0", features = ["fs", "io-util", "time", "macros", "rt"] }
 futures = "0.3"
 base64 = "0.21"
 sha2 = "0.10"
@@ -16,13 +16,10 @@ log = "0.4"
 thiserror = { workspace = true }
 home = "0.5"
 which = { workspace = true }
-indicatif = "0.17"
 chrono = { version = "0.4", features = ["serde"] }
 types-rs = { path = "../../core/types/types-rs" }
 
 # Password security
-argon2 = "0.5"
 zeroize = "1.7"
-keyring = { workspace = true }
 aes-gcm = "0.10"
 rand = "0.8"

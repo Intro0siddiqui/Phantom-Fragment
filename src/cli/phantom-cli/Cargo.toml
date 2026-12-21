@@ -30,8 +30,6 @@ libc = "0.2"
 base64 = "0.21"
 
 # Tracing and structured logging
-tracing = "0.1"
-tracing-subscriber = { version = "0.3", features = ["json", "env-filter"] }
 
 # HTTP server for metrics
 
@@ -40,7 +38,6 @@ debug-rs = { path = "../../monitoring/debug/debug-rs", package = "phantom-debug"
 
 # Password security
 rpassword = "7.0"
-argon2 = "0.5"
 zeroize = "1.7"
 keyring = { workspace = true }
 aes-gcm = "0.10"
@@ -53,17 +50,14 @@ task-analyzer-rs = { path = "../../core/task-analyzer-rs" }
 execution-rs = { path = "../../core/execution/execution-rs" }
 health-rs = { path = "../../monitoring/health/health-rs" }
 metrics-rs = { path = "../../monitoring/metrics/metrics-rs" }
-policy-dsl-rs = { path = "../../security/policy-dsl-rs" }
 security-rs = { path = "../../security/orchestration/security-rs" }
 bpf-lsm-rs = { path = "../../security/bpf-lsm/bpf-lsm-rs", features = ["interactive"] }
 zygote-rs = { path = "../../core/zygote-rs" }
-types-rs = { path = "../../core/types/types-rs" }
 memory-rs = { path = "../../memory/discipline/memory-rs" }
 network-rs = { path = "../../core/network-rs" }
 landlock-rs = { path = "../../security/landlock-rs" }
 cgroups-rs = { path = "../../security/cgroups-rs" }
 seccomp-rs = { path = "../../security/seccomp-rs" }
-storage-rs = { path = "../../storage/storage-rs" }
 image-puller = { path = "../../storage/image-puller" }
 image-store-rs = { path = "../../storage/image-store-rs" }
 oci-registry-rs = { path = "../../storage/oci-registry-rs" }

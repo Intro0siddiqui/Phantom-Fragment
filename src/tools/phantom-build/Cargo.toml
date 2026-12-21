@@ -32,13 +32,12 @@ tar = "0.4"
 flate2 = "1.0"
 
 # Progress tracking
-indicatif = "0.17"
 
 # Async for parallel builds
 tokio = { version = "1.35", features = ["full"] }
 
 # HTTP client for ADD instruction (URL downloads)
-reqwest = { workspace = true, features = ["blocking"] }
+reqwest = { workspace = true }
 
 # Our crates
 image-store-rs = { path = "../../storage/image-store-rs" }
