@@ -346,10 +346,8 @@ impl SessionStore {
         if path.exists() {
             let _ = fs::remove_file(path);
         }
-        let lock_path = lock_file(&self.dir, name);
-        if lock_path.exists() {
-            let _ = fs::remove_file(lock_path);
-        }
+        // Leave the advisory lock file in place so concurrent waiters never
+        // contend on different inodes after unlink.
         Ok(())
     }
 

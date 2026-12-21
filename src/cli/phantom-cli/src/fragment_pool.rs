@@ -190,7 +190,7 @@ impl FragmentPool {
         let lock_path = self.pool_path.join(".meta.lock");
         let _lock = PoolLock::acquire(&lock_path)?;
 
-        self.reload_locked();
+        self.reload_locked()?;
 
         // If this daemon is hosting active sessions, do not return it to available_pids
         if self.meta.sessions.get(&pid).map_or(0, |v| v.len()) > 0 {
@@ -216,7 +216,7 @@ impl FragmentPool {
         let lock_path = self.pool_path.join(".meta.lock");
         let _lock = PoolLock::acquire(&lock_path)?;
 
-        self.reload_locked();
+        self.reload_locked()?;
 
         if let Some(sessions) = self.meta.sessions.get_mut(&daemon_pid) {
             sessions.retain(|name| name != session_name);
@@ -239,7 +239,7 @@ impl FragmentPool {
         let lock_path = self.pool_path.join(".meta.lock");
         let _lock = PoolLock::acquire(&lock_path)?;
 
-        self.reload_locked();
+        self.reload_locked()?;
 
         self.meta.busy_leases.remove(&pid);
         self.meta.sessions.remove(&pid);
@@ -295,7 +295,10 @@ impl FragmentPool {
         let lock_path = self.pool_path.join(".meta.lock");
         let _lock = PoolLock::acquire(&lock_path).ok()?;
 
-        self.reload_locked();
+        if let Err(e) = self.reload_locked() {
+            log::warn!("Failed to reload pool metadata: {}", e);
+            return None;
+        }
         self.acquire_pid_inner()
     }
 
@@ -310,7 +313,7 @@ impl FragmentPool {
         let lock_path = self.pool_path.join(".meta.lock");
         let _lock = PoolLock::acquire(&lock_path)?;
 
-        self.reload_locked();
+        self.reload_locked()?;
         self.acquire_session_pid_inner(session_name)
     }
 
@@ -533,7 +536,7 @@ impl FragmentPool {
         let lock_path = self.pool_path.join(".meta.lock");
         let _lock = PoolLock::acquire(&lock_path)?;
 
-        self.reload_locked();
+        self.reload_locked()?;
 
         if !self.meta.available_pids.contains(&pid) && !self.meta.busy_pids.contains(&pid) {
             self.meta.available_pids.push(pid);
@@ -602,9 +605,7 @@ impl FragmentPool {
                     let entry_path = entry.path();
                     if entry_path.is_dir() {
                         let lock_path = entry_path.join(".meta.lock");
-                        if let Ok(lock) = PoolLock::acquire(&lock_path) {
-                            _locks.push(lock);
-                        }
+                        _locks.push(PoolLock::acquire(&lock_path)?);
                     }
                 }
             }
@@ -616,12 +617,17 @@ impl FragmentPool {
     }
 
     /// Reload latest metadata from disk while .meta.lock is held
-    fn reload_locked(&mut self) {
+    fn reload_locked(&mut self) -> Result<()> {
         let meta_path = self.pool_path.join("meta.json");
-        if let Ok(data) = fs::read_to_string(&meta_path) {
-            if let Ok(fresh_meta) = serde_json::from_str::<FragmentPoolMeta>(&data) {
+        match fs::read_to_string(&meta_path) {
+            Ok(data) => {
+                let fresh_meta = serde_json::from_str::<FragmentPoolMeta>(&data)
+                    .with_context(|| format!("Failed to parse pool metadata: {:?}", meta_path))?;
                 self.meta = fresh_meta;
+                Ok(())
             }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(e).with_context(|| format!("Failed to read pool metadata: {:?}", meta_path)),
         }
     }
 
@@ -645,7 +651,7 @@ impl FragmentPool {
             .context("Failed to serialize fragment pool meta")?;
 
         // Write to temp file first, then rename for atomicity
-        let temp_path = meta_path.with_extension("json.tmp");
+        let temp_path = meta_path.with_extension(format!("json.{}.tmp", std::process::id()));
         let mut temp_file = File::create(&temp_path)?;
         temp_file.write_all(data.as_bytes())?;
         // Atomic rename covers process-crash consistency; omit sync_all on hot path

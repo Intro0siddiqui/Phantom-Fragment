@@ -152,7 +152,11 @@ pub async fn run(args: Args) -> Result<()> {
             std::fs::remove_dir_all(&dest_rootfs).context("Failed to remove existing image")?;
         }
 
-        std::fs::create_dir_all(dest_rootfs.parent().unwrap()).unwrap();
+        let parent = dest_rootfs
+            .parent()
+            .context("Destination rootfs has no parent directory")?;
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create rootfs parent directory: {}", parent.display()))?;
 
         // Try rename first, fallback to copy if cross-device
         if let Err(e) = std::fs::rename(&executor.context.build_rootfs, &dest_rootfs) {

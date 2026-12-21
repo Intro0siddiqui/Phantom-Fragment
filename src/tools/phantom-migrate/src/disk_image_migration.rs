@@ -239,8 +239,13 @@ fn extract_rootfs_with_guestfish(raw_path: &Path, rootfs_dir: &Path) -> Result<(
 
     // Extract the filesystem using guestfish tar command
     let tar_output = Command::new("guestfish")
-        .args(["--ro", "-a", raw_path.to_str().unwrap(), "-i"])
-        .args(["tar-out", "/", rootfs_dir.to_str().unwrap()])
+        .arg("--ro")
+        .arg("-a")
+        .arg(raw_path)
+        .arg("-i")
+        .arg("tar-out")
+        .arg("/")
+        .arg(rootfs_dir)
         .output()
         .context("Failed to run guestfish tar-out")?;
 
@@ -282,7 +287,8 @@ fn extract_rootfs_with_mount(raw_path: &Path, rootfs_dir: &Path) -> Result<()> {
 
     // Use losetup to create a loop device
     let loop_output = Command::new("losetup")
-        .args(["-f", "--show", "-P", raw_path.to_str().unwrap()])
+        .args(["-f", "--show", "-P"])
+        .arg(raw_path)
         .output()
         .context("Failed to setup loop device")?;
 
@@ -298,11 +304,23 @@ fn extract_rootfs_with_mount(raw_path: &Path, rootfs_dir: &Path) -> Result<()> {
         .to_string();
     log::info!("Loop device: {}", loop_device);
 
-    // Cleanup function
-    let cleanup = || {
-        let _ = Command::new("losetup").args(["-d", &loop_device]).status();
-        let _ = umount2(&mount_point, MntFlags::MNT_DETACH);
-        let _ = fs::remove_dir_all(&mount_point);
+    // RAII guard: unmount before detaching the loop device on any exit path.
+    struct MountLoopGuard {
+        loop_device: String,
+        mount_point: std::path::PathBuf,
+    }
+    impl Drop for MountLoopGuard {
+        fn drop(&mut self) {
+            let _ = umount2(&self.mount_point, MntFlags::MNT_DETACH);
+            let _ = Command::new("losetup")
+                .args(["-d", &self.loop_device])
+                .status();
+            let _ = fs::remove_dir_all(&self.mount_point);
+        }
+    }
+    let _guard = MountLoopGuard {
+        loop_device: loop_device.clone(),
+        mount_point: mount_point.clone(),
     };
 
     // Try to mount partitions
@@ -337,7 +355,6 @@ fn extract_rootfs_with_mount(raw_path: &Path, rootfs_dir: &Path) -> Result<()> {
                     log::info!("Rootfs copied successfully");
                 }
                 _ => {
-                    cleanup();
                     anyhow::bail!("Failed to copy rootfs");
                 }
             }
@@ -347,12 +364,10 @@ fn extract_rootfs_with_mount(raw_path: &Path, rootfs_dir: &Path) -> Result<()> {
     }
 
     if !mounted {
-        cleanup();
         anyhow::bail!("Could not find a mountable partition in the raw image");
     }
 
     // Cleanup
-    cleanup();
     log::info!("Mount point cleaned up");
 
     Ok(())

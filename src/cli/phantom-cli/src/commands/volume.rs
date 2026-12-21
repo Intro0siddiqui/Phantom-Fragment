@@ -41,12 +41,25 @@ pub enum VolumeCommands {
 
 use crate::commands::CommandContext;
 
+fn validate_volume_name(name: &str) -> Result<()> {
+    if name.is_empty()
+        || name.starts_with('.')
+        || name.contains('/')
+        || name.contains('\\')
+        || name.contains("..")
+    {
+        anyhow::bail!("Invalid volume name '{}': must not contain path separators, '..', or start with '.'", name);
+    }
+    Ok(())
+}
+
 pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()> {
     let CommandContext { paths, .. } = ctx;
     let volume_dir = paths.volumes();
 
     match command {
         VolumeCommands::Create { name, driver } => {
+            validate_volume_name(&name)?;
             std::fs::create_dir_all(&volume_dir)?;
             let vol_path = volume_dir.join(&name);
             if vol_path.exists() {
@@ -90,6 +103,7 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
             }
         }
         VolumeCommands::Inspect { name } => {
+            validate_volume_name(&name)?;
             let vol_path = volume_dir.join(&name).join("volume.json");
             if !vol_path.exists() {
                 anyhow::bail!("Volume '{}' not found", name);
@@ -98,6 +112,7 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
             println!("{}", content);
         }
         VolumeCommands::Remove { name, force } => {
+            validate_volume_name(&name)?;
             let vol_path = volume_dir.join(&name);
             if !vol_path.exists() {
                 anyhow::bail!("Volume '{}' not found", name);

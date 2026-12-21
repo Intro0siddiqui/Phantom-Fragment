@@ -524,11 +524,10 @@ impl BuildExecutor {
                 self.context.layers.push(layer_hash);
             }
             Ok(status) => {
-                log::warn!("      ⚠ Command exited with status: {}", status);
+                anyhow::bail!("RUN command exited with non-zero status: {}", status);
             }
             Err(e) => {
-                // bwrap not available, log and continue
-                log::warn!("      ⚠ bwrap not available ({}), simulating execution", e);
+                anyhow::bail!("Failed to execute RUN command with bwrap: {}", e);
             }
         }
 

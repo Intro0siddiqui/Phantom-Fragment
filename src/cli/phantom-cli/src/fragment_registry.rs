@@ -337,7 +337,7 @@ impl FragmentRegistry {
         let lock_path = self.registry_path.with_extension("json.lock");
         let _lock = RegistryLock::acquire(&lock_path)?;
 
-        let temp_path = self.registry_path.with_extension("json.tmp");
+        let temp_path = self.registry_path.with_extension(format!("json.{}.tmp", std::process::id()));
         {
             let mut file = fs::File::create(&temp_path)
                 .with_context(|| format!("Failed to create temporary registry: {:?}", temp_path))?;

@@ -192,6 +192,14 @@ fn inspect_container(container_id: &str) -> Result<ContainerConfig> {
 pub fn generate_fragmentfile_from_pod(container: &ContainerConfig, output: &PathBuf) -> Result<()> {
     log::info!("Generating Fragmentfile for container: {}", container.name);
 
+    if container.image.is_empty()
+        || container
+            .image
+            .chars()
+            .any(|c| c.is_whitespace() || c.is_control())
+    {
+        anyhow::bail!("Invalid container image reference: {:?}", container.image);
+    }
     let mut fragmentfile = format!("FROM {}\n", container.image);
 
     // Add environment variables
@@ -205,7 +213,7 @@ pub fn generate_fragmentfile_from_pod(container: &ContainerConfig, output: &Path
 
     // Add command if specified
     if let Some(cmd) = &container.command {
-        fragmentfile.push_str(&format!("CMD {:?}\n", cmd));
+        fragmentfile.push_str(&format!("CMD {}\n", serde_json::to_string(cmd)?));
     }
 
     std::fs::write(output, fragmentfile)?;
