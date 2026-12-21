@@ -71,10 +71,8 @@ pub fn is_image_name(s: &str) -> bool {
 }
 
 pub fn strip_timestamp(line: &str) -> String {
-    if let Some(pos) = line.find(" │ ") {
-        if pos + 3 < line.len() {
-            return line[pos + 3..].to_string();
-        }
+    if let Some((_prefix, rest)) = line.split_once(" │ ") {
+        return rest.to_string();
     }
     line.to_string()
 }

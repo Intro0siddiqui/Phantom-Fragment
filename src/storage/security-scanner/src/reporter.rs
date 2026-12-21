@@ -290,11 +290,14 @@ impl ScanReport {
 
 // Helper functions for formatting
 fn truncate(s: &str, max_len: usize) -> String {
-    if s.len() > max_len {
-        format!("{}...", &s[..max_len - 3])
-    } else {
-        s.to_string()
+    if s.chars().count() <= max_len {
+        return s.to_string();
     }
+    if max_len < 3 {
+        return s.chars().take(max_len).collect();
+    }
+    let prefix: String = s.chars().take(max_len - 3).collect();
+    format!("{}...", prefix)
 }
 
 fn format_severity(severity: &crate::vulnerability_db::Severity) -> String {

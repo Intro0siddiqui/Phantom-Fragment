@@ -174,14 +174,16 @@ impl Config {
 
         if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
             let path = PathBuf::from(home).join(".phantom").join("config.toml");
-            if let Ok(user_config) = Self::from_file(&path) {
+            if path.exists() {
+                let user_config = Self::from_file(&path)?;
                 config.merge_user_config(user_config);
                 return Ok(config);
             }
         }
 
         let path = PathBuf::from("/etc/phantom/config.toml");
-        if let Ok(user_config) = Self::from_file(&path) {
+        if path.exists() {
+            let user_config = Self::from_file(&path)?;
             config.merge_user_config(user_config);
             return Ok(config);
         }

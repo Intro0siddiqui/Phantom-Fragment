@@ -319,6 +319,9 @@ impl PolicyCompiler {
                     "make_fifo" => 0x0200,
                     "make_dir" => 0x0400,
                     "make_sym" => 0x0800,
+                    "refer" => 0x1000,
+                    "truncate" => 0x2000,
+                    "ioctl_dev" => 0x4000,
                     _ => {
                         return Err(PhantomError::Internal(format!(
                             "Invalid landlock access: {}",

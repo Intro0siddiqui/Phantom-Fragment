@@ -711,7 +711,27 @@ fn remove_registry_config(name: &str) -> Result<bool> {
 
 /// Remove registry credentials
 fn remove_registry_credentials(name: &str) -> Result<bool> {
-    remove_registry_config(name)
+    let mut removed = remove_registry_config(name)?;
+
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .unwrap_or_else(|_| ".".to_string());
+    let creds_path = PathBuf::from(&home)
+        .join(".phantom")
+        .join("credentials")
+        .join("credentials.json");
+    if creds_path.exists() {
+        let content = std::fs::read_to_string(&creds_path)?;
+        let mut creds: serde_json::Value = serde_json::from_str(&content)?;
+        if let Some(obj) = creds.as_object_mut() {
+            if obj.remove(name).is_some() {
+                std::fs::write(&creds_path, serde_json::to_string_pretty(&creds)?)?;
+                removed = true;
+            }
+        }
+    }
+
+    Ok(removed)
 }
 
 /// Test registry connection
@@ -734,9 +754,9 @@ async fn test_registry_connection(name: &str) -> Result<bool> {
 
             match client.pull(test_image).await {
                 Ok(_) => Ok(true),
-                Err(_) => {
-                    // Connection test - just check if we can reach the registry
-                    Ok(true) // Simplified - in production, actually test connectivity
+                Err(e) => {
+                    log::warn!("Registry connectivity test to '{}' failed: {}", name, e);
+                    Ok(false)
                 }
             }
         }

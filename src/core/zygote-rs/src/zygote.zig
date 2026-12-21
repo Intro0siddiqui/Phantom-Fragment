@@ -6,17 +6,47 @@
 const std = @import("std");
 const linux = std.os.linux;
 
-/// Spin mutex compatible with the C ABI entry points, which cannot take an
-/// `std.Io` instance. Critical sections here are short pool bookkeeping.
+/// Futex-backed mutex compatible with the C ABI entry points.
+/// Avoids burning 100% CPU when held across blocking IPC or wait4().
 const Mutex = struct {
-    state: std.atomic.Mutex = .unlocked,
+    // 0 = unlocked, 1 = locked (no waiters), 2 = locked (possible waiters)
+    state: u32 = 0,
+
+    const SYS_futex: usize = 202;
+    const FUTEX_WAIT_PRIVATE: usize = 0 | 128;
+    const FUTEX_WAKE_PRIVATE: usize = 1 | 128;
 
     fn lock(self: *Mutex) void {
-        while (!self.state.tryLock()) std.atomic.spinLoopHint();
+        if (@cmpxchgStrong(u32, &self.state, 0, 1, .acquire, .monotonic) == null) {
+            return;
+        }
+        while (true) {
+            const prev = @atomicRmw(u32, &self.state, .Xchg, 2, .acquire);
+            if (prev == 0) return;
+            _ = linux.syscall6(
+                @enumFromInt(SYS_futex),
+                @intFromPtr(&self.state),
+                FUTEX_WAIT_PRIVATE,
+                2,
+                0,
+                0,
+                0,
+            );
+        }
     }
 
     fn unlock(self: *Mutex) void {
-        self.state.unlock();
+        if (@atomicRmw(u32, &self.state, .Xchg, 0, .release) == 2) {
+            _ = linux.syscall6(
+                @enumFromInt(SYS_futex),
+                @intFromPtr(&self.state),
+                FUTEX_WAKE_PRIVATE,
+                1,
+                0,
+                0,
+                0,
+            );
+        }
     }
 };
 

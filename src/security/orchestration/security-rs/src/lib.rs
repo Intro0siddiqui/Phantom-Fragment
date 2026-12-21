@@ -568,6 +568,22 @@ impl SecurityManager {
             )));
         }
 
+        struct CgroupCleanupGuard<'a> {
+            manager: &'a CgroupManager,
+            active: bool,
+        }
+        impl Drop for CgroupCleanupGuard<'_> {
+            fn drop(&mut self) {
+                if self.active {
+                    let _ = self.manager.destroy();
+                }
+            }
+        }
+        let mut _cg_guard = CgroupCleanupGuard {
+            manager: &manager,
+            active: true,
+        };
+
         info!("  Cgroup created: {}", container_id);
 
         if let Some(limit_mb) = cgroups.memory_limit_mb {
@@ -613,6 +629,7 @@ impl SecurityManager {
             info!("  I/O limits set for device {}:{}", major, minor);
         }
 
+        _cg_guard.active = false;
         info!("✅ Cgroup limits applied");
         Ok(())
     }

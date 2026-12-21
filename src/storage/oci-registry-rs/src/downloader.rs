@@ -7,7 +7,7 @@ use reqwest::Client;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::fs::OpenOptions;
-use tokio::io::{AsyncSeekExt, AsyncWriteExt};
+use tokio::io::AsyncWriteExt;
 
 /// Configuration for the downloader
 #[derive(Debug, Clone)]
@@ -133,33 +133,37 @@ impl Downloader {
         pb.set_message(format!("Layer {}", short_digest(&task.digest)));
         pb.set_position(current_size);
 
-        // Open file for appending
-        let mut file = OpenOptions::new()
-            .create(true)
-            .write(true)
-            .append(true)
-            .open(&file_path)
-            .await?;
-
-        // Seek to end (just to be safe)
-        file.seek(std::io::SeekFrom::Start(current_size)).await?;
-
-        // Make request with Range header
-        let response = client
+        // Make request with Range header when resuming
+        let mut req = client
             .get(&task.url)
-            .header("Authorization", format!("Bearer {}", task.token))
-            .header("Range", format!("bytes={}-", current_size))
+            .header("Authorization", format!("Bearer {}", task.token));
+        if current_size > 0 {
+            req = req.header("Range", format!("bytes={}-", current_size));
+        }
+        let response = req
             .send()
             .await
             .map_err(RegistryError::Network)?;
 
-        if !response.status().is_success() && response.status() != 206 {
+        let status = response.status();
+        if !status.is_success() && status != 206 {
             return Err(RegistryError::Other(format!(
                 "Failed to download layer: {} (status {})",
                 task.digest,
-                response.status()
+                status
             )));
         }
+
+        // Only append when server honored Range (206); truncate on 200 OK.
+        let mut opts = OpenOptions::new();
+        opts.create(true).write(true);
+        if current_size > 0 && status == 206 {
+            opts.append(true);
+        } else {
+            opts.truncate(true);
+            pb.set_position(0);
+        }
+        let mut file = opts.open(&file_path).await?;
 
         // Stream content
         let mut stream = response.bytes_stream();
