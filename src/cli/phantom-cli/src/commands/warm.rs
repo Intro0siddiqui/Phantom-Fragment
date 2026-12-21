@@ -92,13 +92,12 @@ fn kill_existing_daemons(pid_file_dir: &Path) -> Result<usize> {
         for entry in entries.flatten() {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) == Some("pid") {
-                if let Ok(pid_str) = std::fs::read_to_string(&path) {
-                    if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                        if is_warm_daemon_process(pid) {
-                            let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
-                            killed_pids.push(pid);
-                        }
-                    }
+                if let Ok(pid_str) = std::fs::read_to_string(&path)
+                    && let Ok(pid) = pid_str.trim().parse::<u32>()
+                    && is_warm_daemon_process(pid)
+                {
+                    let _ = kill(Pid::from_raw(pid as i32), Signal::SIGKILL);
+                    killed_pids.push(pid);
                 }
                 let _ = std::fs::remove_file(&path);
             }
@@ -310,17 +309,17 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             println!("\n{} Removing all fragment pools...", "→".yellow());
             // Stop every daemon first, same reason as Remove.
             let pools_dir = crate::config::PhantomPaths::new().fragment_pools();
-            if pools_dir.exists() {
-                if let Ok(entries) = std::fs::read_dir(&pools_dir) {
-                    for entry in entries.flatten() {
-                        let dir = entry.path();
-                        if let Some(image) = dir.file_name().and_then(|s| s.to_str()) {
-                            let _ = kill_existing_daemons(&dir);
-                            crate::layer::remove(&crate::layer::pool_layer_dir(
-                                &crate::config::PhantomPaths::new().layers(),
-                                image,
-                            ));
-                        }
+            if pools_dir.exists()
+                && let Ok(entries) = std::fs::read_dir(&pools_dir)
+            {
+                for entry in entries.flatten() {
+                    let dir = entry.path();
+                    if let Some(image) = dir.file_name().and_then(|s| s.to_str()) {
+                        let _ = kill_existing_daemons(&dir);
+                        crate::layer::remove(&crate::layer::pool_layer_dir(
+                            &crate::config::PhantomPaths::new().layers(),
+                            image,
+                        ));
                     }
                 }
             }
@@ -492,16 +491,16 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             if !pid_files.is_empty() {
                 println!("\n{} Registered daemon PIDs:", "→".yellow());
                 for pid_file in pid_files {
-                    if let Ok(pid_str) = std::fs::read_to_string(pid_file.path()) {
-                        if let Ok(pid) = pid_str.trim().parse::<u32>() {
-                            let is_alive = is_process_alive(pid);
-                            let status = if is_alive {
-                                "alive".green()
-                            } else {
-                                "dead".red()
-                            };
-                            println!("  PID {}: {}", pid, status);
-                        }
+                    if let Ok(pid_str) = std::fs::read_to_string(pid_file.path())
+                        && let Ok(pid) = pid_str.trim().parse::<u32>()
+                    {
+                        let is_alive = is_process_alive(pid);
+                        let status = if is_alive {
+                            "alive".green()
+                        } else {
+                            "dead".red()
+                        };
+                        println!("  PID {}: {}", pid, status);
                     }
                 }
             }

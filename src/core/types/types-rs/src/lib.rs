@@ -167,22 +167,22 @@ pub unsafe extern "C" fn phantom_container_new(
         env_len: 0,
     });
 
-    if let Some(binds_vec) = binds_opt {
-        if !binds_vec.is_empty() {
-            let boxed = binds_vec.into_boxed_slice();
-            container.binds_len = boxed.len();
-            container.binds = Box::into_raw(boxed) as *const *const c_char;
-        }
+    if let Some(binds_vec) = binds_opt
+        && !binds_vec.is_empty()
+    {
+        let boxed = binds_vec.into_boxed_slice();
+        container.binds_len = boxed.len();
+        container.binds = Box::into_raw(boxed) as *const *const c_char;
     }
 
-    if let Some((keys_vec, values_vec)) = env_opt {
-        if !keys_vec.is_empty() {
-            let keys_box = keys_vec.into_boxed_slice();
-            let values_box = values_vec.into_boxed_slice();
-            container.env_len = keys_box.len();
-            container.env_keys = Box::into_raw(keys_box) as *const *const c_char;
-            container.env_values = Box::into_raw(values_box) as *const *const c_char;
-        }
+    if let Some((keys_vec, values_vec)) = env_opt
+        && !keys_vec.is_empty()
+    {
+        let keys_box = keys_vec.into_boxed_slice();
+        let values_box = values_vec.into_boxed_slice();
+        container.env_len = keys_box.len();
+        container.env_keys = Box::into_raw(keys_box) as *const *const c_char;
+        container.env_values = Box::into_raw(values_box) as *const *const c_char;
     }
 
     Box::into_raw(container)

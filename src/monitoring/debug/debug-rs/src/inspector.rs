@@ -171,26 +171,24 @@ impl FragmentInspector {
                 .map_err(|e| DebugError::SystemCall(format!("failed to read processes: {}", e)))?;
 
             for proc in all_procs.flatten() {
-                if let Ok(cmdline) = proc.cmdline() {
-                    if cmdline.iter().any(|arg| arg.contains(&fragment_id)) {
-                        return Ok(proc.pid);
-                    }
+                if let Ok(cmdline) = proc.cmdline()
+                    && cmdline.iter().any(|arg| arg.contains(&fragment_id))
+                {
+                    return Ok(proc.pid);
                 }
 
-                if let Ok(comm) = proc.stat().map(|s| s.comm) {
-                    if comm.contains(&fragment_id) {
-                        return Ok(proc.pid);
-                    }
+                if let Ok(comm) = proc.stat().map(|s| s.comm)
+                    && comm.contains(&fragment_id)
+                {
+                    return Ok(proc.pid);
                 }
 
-                if let Ok(environ) = proc.environ() {
-                    if let Some(frag_id) =
+                if let Ok(environ) = proc.environ()
+                    && let Some(frag_id) =
                         environ.get(&std::ffi::OsString::from("PHANTOM_FRAGMENT_ID"))
-                    {
-                        if frag_id.to_string_lossy() == fragment_id {
-                            return Ok(proc.pid);
-                        }
-                    }
+                    && frag_id.to_string_lossy() == fragment_id
+                {
+                    return Ok(proc.pid);
                 }
             }
 
@@ -440,12 +438,11 @@ impl FragmentInspector {
 
         if let Ok(link) = fs::read_link(format!("{}/pid", ns_dir)).await {
             let s = link.to_string_lossy();
-            if let Some(start) = s.find('[') {
-                if let Some(end) = s.find(']') {
-                    if let Ok(id) = s[start + 1..end].parse::<i32>() {
-                        state.namespaces.pid = id;
-                    }
-                }
+            if let Some(start) = s.find('[')
+                && let Some(end) = s.find(']')
+                && let Ok(id) = s[start + 1..end].parse::<i32>()
+            {
+                state.namespaces.pid = id;
             }
         }
 
@@ -677,17 +674,17 @@ impl FragmentInspector {
             let syscall_path = format!("/proc/{}/syscall", pid);
             if let Ok(content) = std::fs::read_to_string(&syscall_path) {
                 let parts: Vec<&str> = content.split_whitespace().collect();
-                if !parts.is_empty() {
-                    if let Ok(syscall_num) = parts[0].parse::<u64>() {
-                        // Map syscall number to name (simplified mapping for common syscalls)
-                        let syscall_name = Self::syscall_num_to_name(syscall_num);
-                        syscalls.push(SyscallInfo {
-                            name: syscall_name,
-                            count: 1,
-                            total_time: std::time::Duration::from_secs(0),
-                            errors: 0,
-                        });
-                    }
+                if !parts.is_empty()
+                    && let Ok(syscall_num) = parts[0].parse::<u64>()
+                {
+                    // Map syscall number to name (simplified mapping for common syscalls)
+                    let syscall_name = Self::syscall_num_to_name(syscall_num);
+                    syscalls.push(SyscallInfo {
+                        name: syscall_name,
+                        count: 1,
+                        total_time: std::time::Duration::from_secs(0),
+                        errors: 0,
+                    });
                 }
             }
 

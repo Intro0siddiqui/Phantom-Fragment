@@ -210,11 +210,11 @@ impl BuildExecutor {
             );
 
             // Check cache first
-            if self.context.enable_cache {
-                if let Some(cached_layer) = self.check_cache(instruction).await? {
-                    log::info!("    → Using cached layer: {}", cached_layer);
-                    continue;
-                }
+            if self.context.enable_cache
+                && let Some(cached_layer) = self.check_cache(instruction).await?
+            {
+                log::info!("    → Using cached layer: {}", cached_layer);
+                continue;
             }
 
             // Execute instruction
@@ -631,10 +631,10 @@ impl BuildExecutor {
             let mut dest_path = resolve_within(&self.context.build_rootfs, &destination)?;
 
             // If destination ends with /, treat as directory and append source filename
-            if destination.ends_with('/') {
-                if let Some(file_name) = source_path.file_name() {
-                    dest_path = dest_path.join(file_name);
-                }
+            if destination.ends_with('/')
+                && let Some(file_name) = source_path.file_name()
+            {
+                dest_path = dest_path.join(file_name);
             }
 
             // Create parent directories
@@ -944,10 +944,10 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
         let file_type = entry.file_type()?;
 
         // Skip common ignore directories
-        if let Some(name) = file_name.to_str() {
-            if name == ".git" || name == "target" || name == "node_modules" || name == ".phantom" {
-                continue;
-            }
+        if let Some(name) = file_name.to_str()
+            && (name == ".git" || name == "target" || name == "node_modules" || name == ".phantom")
+        {
+            continue;
         }
 
         let dst_path = dst.join(&file_name);
@@ -956,14 +956,14 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
             copy_dir_recursive(&src_path, &dst_path)?;
         } else if file_type.is_symlink() {
             // Preserve symlinks
-            if let Ok(link_target) = std::fs::read_link(&src_path) {
-                if let Err(e) = std::os::unix::fs::symlink(&link_target, &dst_path) {
-                    log::warn!(
-                        "      ⚠ Failed to create symlink {}: {}",
-                        dst_path.display(),
-                        e
-                    );
-                }
+            if let Ok(link_target) = std::fs::read_link(&src_path)
+                && let Err(e) = std::os::unix::fs::symlink(&link_target, &dst_path)
+            {
+                log::warn!(
+                    "      ⚠ Failed to create symlink {}: {}",
+                    dst_path.display(),
+                    e
+                );
             }
         } else {
             // Use copy, but handle errors gracefully for special files

@@ -157,13 +157,13 @@ impl PolicyCompiler {
             return Ok(None);
         }
 
-        if let Some(quota) = cgroups.cpu_quota {
-            if !quota.is_finite() || quota < 0.0 {
-                return Err(PhantomError::Internal(format!(
-                    "Invalid cgroup cpu_quota: {} (must be finite and >= 0)",
-                    quota
-                )));
-            }
+        if let Some(quota) = cgroups.cpu_quota
+            && (!quota.is_finite() || quota < 0.0)
+        {
+            return Err(PhantomError::Internal(format!(
+                "Invalid cgroup cpu_quota: {} (must be finite and >= 0)",
+                quota
+            )));
         }
 
         Ok(Some(cgroups.clone()))

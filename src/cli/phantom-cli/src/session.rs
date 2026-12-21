@@ -185,15 +185,15 @@ pub fn session_is_alive(meta: &SessionMeta) -> bool {
         if let Some(cg) = cg_path {
             let freeze_file = cg.join("cgroup.freeze");
             let procs_file = cg.join("cgroup.procs");
-            if let Ok(freeze_val) = fs::read_to_string(freeze_file) {
-                if freeze_val.trim() != "1" {
-                    return false;
-                }
+            if let Ok(freeze_val) = fs::read_to_string(freeze_file)
+                && freeze_val.trim() != "1"
+            {
+                return false;
             }
-            if let Ok(procs_val) = fs::read_to_string(procs_file) {
-                if procs_val.trim().is_empty() {
-                    return false;
-                }
+            if let Ok(procs_val) = fs::read_to_string(procs_file)
+                && procs_val.trim().is_empty()
+            {
+                return false;
             }
         }
     }

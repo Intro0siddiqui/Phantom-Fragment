@@ -213,25 +213,25 @@ impl AdaptiveEngine {
         };
 
         // Release zygote slot if this was a zygote-spawned process
-        if let Ok(mut zygote_pids) = self.zygote_pids.lock() {
-            if zygote_pids.remove(&pid) {
-                log::debug!("Releasing zygote slot for PID {}", pid);
-                if let Ok(mut guard) = self.zygote_pool.lock() {
-                    if let Some(ref mut pool) = *guard {
-                        pool.release(pid);
-                    }
-                }
+        if let Ok(mut zygote_pids) = self.zygote_pids.lock()
+            && zygote_pids.remove(&pid)
+        {
+            log::debug!("Releasing zygote slot for PID {}", pid);
+            if let Ok(mut guard) = self.zygote_pool.lock()
+                && let Some(ref mut pool) = *guard
+            {
+                pool.release(pid);
             }
         }
 
         // Clean up cgroup if one was created for this process
-        if let Ok(mut cgroups) = self.cgroup_names.lock() {
-            if let Some(cgroup_name) = cgroups.remove(&pid) {
-                log::debug!("Cleaning up cgroup {} for PID {}", cgroup_name, pid);
-                let manager = CgroupManager::new(&cgroup_name);
-                if let Err(e) = manager.destroy() {
-                    log::warn!("Failed to clean up cgroup {}: {:?}", cgroup_name, e);
-                }
+        if let Ok(mut cgroups) = self.cgroup_names.lock()
+            && let Some(cgroup_name) = cgroups.remove(&pid)
+        {
+            log::debug!("Cleaning up cgroup {} for PID {}", cgroup_name, pid);
+            let manager = CgroupManager::new(&cgroup_name);
+            if let Err(e) = manager.destroy() {
+                log::warn!("Failed to clean up cgroup {}: {:?}", cgroup_name, e);
             }
         }
 
@@ -266,49 +266,49 @@ impl AdaptiveEngine {
         // doing so would restrict the CLI itself. Only take the fast path when
         // no per-container security policy was requested.
         if mode == ExecutionMode::Sandbox && security_policy.is_none() && hardware.is_none() {
-            if let Ok(mut guard) = self.zygote_pool.lock() {
-                if let Some(ref mut pool) = *guard {
-                    if pool.available() > 0 {
-                        let mut parts = command.split_whitespace();
-                        if let Some(p) = parts.next() {
-                            let exec_path = p.to_string();
-                            let args: Vec<String> = parts.map(|s| s.to_string()).collect();
+            if let Ok(mut guard) = self.zygote_pool.lock()
+                && let Some(ref mut pool) = *guard
+            {
+                if pool.available() > 0 {
+                    let mut parts = command.split_whitespace();
+                    if let Some(p) = parts.next() {
+                        let exec_path = p.to_string();
+                        let args: Vec<String> = parts.map(|s| s.to_string()).collect();
 
-                            let mut zygote_cmd = ZygoteCommand::new(exec_path)
-                                .args(args)
-                                .cwd(
-                                    std::env::current_dir()
-                                        .map(|p| p.to_string_lossy().to_string())
-                                        .unwrap_or_else(|_| "/".to_string()),
-                                )
-                                .flags(0);
+                        let mut zygote_cmd = ZygoteCommand::new(exec_path)
+                            .args(args)
+                            .cwd(
+                                std::env::current_dir()
+                                    .map(|p| p.to_string_lossy().to_string())
+                                    .unwrap_or_else(|_| "/".to_string()),
+                            )
+                            .flags(0);
 
-                            for (key, value) in std::env::vars() {
-                                zygote_cmd = zygote_cmd.env(&key, &value);
+                        for (key, value) in std::env::vars() {
+                            zygote_cmd = zygote_cmd.env(&key, &value);
+                        }
+
+                        log::info!("Executing command via Zygote pool FFI...");
+                        match pool.execute(zygote_cmd) {
+                            Ok(status) => {
+                                let exit_code = zygote_rs::decode_exit_status(status);
+                                log::info!(
+                                    "Zygote execution completed with exit code {}",
+                                    exit_code
+                                );
+                                return Ok(SpawnOutcome::Completed(exit_code));
                             }
-
-                            log::info!("Executing command via Zygote pool FFI...");
-                            match pool.execute(zygote_cmd) {
-                                Ok(status) => {
-                                    let exit_code = zygote_rs::decode_exit_status(status);
-                                    log::info!(
-                                        "Zygote execution completed with exit code {}",
-                                        exit_code
-                                    );
-                                    return Ok(SpawnOutcome::Completed(exit_code));
-                                }
-                                Err(e) => {
-                                    log::warn!(
-                                        "Zygote pool execution failed: {:?}, falling back to cold start",
-                                        e
-                                    );
-                                    // Fall through to cold fork-exec below
-                                }
+                            Err(e) => {
+                                log::warn!(
+                                    "Zygote pool execution failed: {:?}, falling back to cold start",
+                                    e
+                                );
+                                // Fall through to cold fork-exec below
                             }
                         }
-                    } else {
-                        log::debug!("Zygote pool empty/unavailable, falling back to cold start");
                     }
+                } else {
+                    log::debug!("Zygote pool empty/unavailable, falling back to cold start");
                 }
             }
         } else {
@@ -366,10 +366,10 @@ impl AdaptiveEngine {
                         child_pid
                     );
 
-                    if let Some(hw) = hardware {
-                        if let Err(e) = self.apply_cgroup_limits(child_pid, hw) {
-                            log::warn!("Failed to apply cgroup limits: {:?}", e);
-                        }
+                    if let Some(hw) = hardware
+                        && let Err(e) = self.apply_cgroup_limits(child_pid, hw)
+                    {
+                        log::warn!("Failed to apply cgroup limits: {:?}", e);
                     }
 
                     if mode == ExecutionMode::Hardened || security_policy.is_some() {
@@ -417,14 +417,14 @@ impl AdaptiveEngine {
                         }
                     }
 
-                    if let Some(hw) = hardware {
-                        if self.apply_hardware_isolation(hw).is_err() {
-                            let _ = nix::unistd::write(
-                                std::io::stderr(),
-                                b"Failed to apply hardware isolation\n",
-                            );
-                            libc::_exit(1);
-                        }
+                    if let Some(hw) = hardware
+                        && self.apply_hardware_isolation(hw).is_err()
+                    {
+                        let _ = nix::unistd::write(
+                            std::io::stderr(),
+                            b"Failed to apply hardware isolation\n",
+                        );
+                        libc::_exit(1);
                     }
 
                     self.exec_command(command);
@@ -615,15 +615,15 @@ impl AdaptiveEngine {
     }
 
     fn apply_hardware_isolation(&self, profile: &HardwareProfile) -> Result<(), PhantomError> {
-        if let Some(ref cpus) = profile.cpu_affinity {
-            if !cpus.is_empty() {
-                if memory_rs::set_cpu_affinity(cpus).is_err() {
-                    return Err(PhantomError::Internal(
-                        "Failed to set CPU affinity".to_string(),
-                    ));
-                }
-                log::info!("✅ CPU affinity applied: {:?}", cpus);
+        if let Some(ref cpus) = profile.cpu_affinity
+            && !cpus.is_empty()
+        {
+            if memory_rs::set_cpu_affinity(cpus).is_err() {
+                return Err(PhantomError::Internal(
+                    "Failed to set CPU affinity".to_string(),
+                ));
             }
+            log::info!("✅ CPU affinity applied: {:?}", cpus);
         }
 
         #[cfg(feature = "numa")]

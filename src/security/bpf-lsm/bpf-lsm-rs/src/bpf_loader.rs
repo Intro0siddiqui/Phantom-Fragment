@@ -319,24 +319,22 @@ impl BpfProgramLoader {
         let value: u32 = if restricted { 1 } else { 0 };
 
         // Prefer updating the in-process loaded Ebpf map handle when present.
-        if let Some(ref instance) = self.bpf_instance {
-            if let Ok(mut guard) = instance.lock() {
-                if let Some(ref mut bpf) = *guard {
-                    if let Some(map) = bpf.map_mut("policy_map") {
-                        let mut hash_map: HashMap<_, u32, u32> = HashMap::try_from(map)
-                            .map_err(|e| anyhow::anyhow!("Invalid policy_map type: {:?}", e))?;
-                        hash_map
-                            .insert(&pid, &value, 0)
-                            .map_err(|e| anyhow::anyhow!("Failed to update policy_map: {:?}", e))?;
-                        log::info!(
-                            "Updated BPF policy map: PID {} -> restricted={}",
-                            pid,
-                            restricted
-                        );
-                        return Ok(());
-                    }
-                }
-            }
+        if let Some(ref instance) = self.bpf_instance
+            && let Ok(mut guard) = instance.lock()
+            && let Some(ref mut bpf) = *guard
+            && let Some(map) = bpf.map_mut("policy_map")
+        {
+            let mut hash_map: HashMap<_, u32, u32> = HashMap::try_from(map)
+                .map_err(|e| anyhow::anyhow!("Invalid policy_map type: {:?}", e))?;
+            hash_map
+                .insert(&pid, &value, 0)
+                .map_err(|e| anyhow::anyhow!("Failed to update policy_map: {:?}", e))?;
+            log::info!(
+                "Updated BPF policy map: PID {} -> restricted={}",
+                pid,
+                restricted
+            );
+            return Ok(());
         }
 
         // Fall back to opening the pinned map directly.

@@ -151,60 +151,58 @@ impl ImageAnalyzer {
     /// Detect operating system from release files
     fn detect_os(&self) -> Option<OsInfo> {
         // Check for Alpine
-        if self.rootfs_path.join("etc/alpine-release").exists() {
-            if let Ok(version) = fs::read_to_string(self.rootfs_path.join("etc/alpine-release")) {
-                return Some(OsInfo {
-                    name: "Alpine Linux".to_string(),
-                    version: version.trim().to_string(),
-                    id: "alpine".to_string(),
-                    package_manager: "apk".to_string(),
-                });
-            }
+        if self.rootfs_path.join("etc/alpine-release").exists()
+            && let Ok(version) = fs::read_to_string(self.rootfs_path.join("etc/alpine-release"))
+        {
+            return Some(OsInfo {
+                name: "Alpine Linux".to_string(),
+                version: version.trim().to_string(),
+                id: "alpine".to_string(),
+                package_manager: "apk".to_string(),
+            });
         }
 
         // Check for Debian/Ubuntu
-        if self.rootfs_path.join("etc/debian_version").exists() {
-            if let Ok(version) = fs::read_to_string(self.rootfs_path.join("etc/debian_version")) {
-                let os_name = if self.rootfs_path.join("etc/lsb-release").exists() {
-                    if let Ok(content) =
-                        fs::read_to_string(self.rootfs_path.join("etc/lsb-release"))
-                    {
-                        if content.contains("Ubuntu") {
-                            "Ubuntu"
-                        } else {
-                            "Debian"
-                        }
+        if self.rootfs_path.join("etc/debian_version").exists()
+            && let Ok(version) = fs::read_to_string(self.rootfs_path.join("etc/debian_version"))
+        {
+            let os_name = if self.rootfs_path.join("etc/lsb-release").exists() {
+                if let Ok(content) = fs::read_to_string(self.rootfs_path.join("etc/lsb-release")) {
+                    if content.contains("Ubuntu") {
+                        "Ubuntu"
                     } else {
                         "Debian"
                     }
                 } else {
                     "Debian"
-                };
+                }
+            } else {
+                "Debian"
+            };
 
-                return Some(OsInfo {
-                    name: os_name.to_string(),
-                    version: version.trim().to_string(),
-                    id: if os_name == "Ubuntu" {
-                        "ubuntu"
-                    } else {
-                        "debian"
-                    }
-                    .to_string(),
-                    package_manager: "apt".to_string(),
-                });
-            }
+            return Some(OsInfo {
+                name: os_name.to_string(),
+                version: version.trim().to_string(),
+                id: if os_name == "Ubuntu" {
+                    "ubuntu"
+                } else {
+                    "debian"
+                }
+                .to_string(),
+                package_manager: "apt".to_string(),
+            });
         }
 
         // Check for Red Hat/CentOS
-        if self.rootfs_path.join("etc/redhat-release").exists() {
-            if let Ok(content) = fs::read_to_string(self.rootfs_path.join("etc/redhat-release")) {
-                return Some(OsInfo {
-                    name: content.trim().to_string(),
-                    version: String::new(),
-                    id: "rhel".to_string(),
-                    package_manager: "yum".to_string(),
-                });
-            }
+        if self.rootfs_path.join("etc/redhat-release").exists()
+            && let Ok(content) = fs::read_to_string(self.rootfs_path.join("etc/redhat-release"))
+        {
+            return Some(OsInfo {
+                name: content.trim().to_string(),
+                version: String::new(),
+                id: "rhel".to_string(),
+                package_manager: "yum".to_string(),
+            });
         }
 
         None
@@ -225,40 +223,40 @@ impl ImageAnalyzer {
         let mut packages = Vec::new();
         let apk_db = self.rootfs_path.join("lib/apk/db/installed");
 
-        if apk_db.exists() {
-            if let Ok(content) = fs::read_to_string(&apk_db) {
-                let mut current_pkg: Option<String> = None;
-                let mut current_ver: Option<String> = None;
+        if apk_db.exists()
+            && let Ok(content) = fs::read_to_string(&apk_db)
+        {
+            let mut current_pkg: Option<String> = None;
+            let mut current_ver: Option<String> = None;
 
-                for line in content.lines() {
-                    if let Some(stripped) = line.strip_prefix("P:") {
-                        current_pkg = Some(stripped.trim().to_string());
-                    } else if let Some(stripped) = line.strip_prefix("V:") {
-                        current_ver = Some(stripped.trim().to_string());
-                    } else if line.starts_with("o:") && current_pkg.is_some() {
-                        // End of package entry
-                        if let (Some(pkg), Some(ver)) = (current_pkg.take(), current_ver.take()) {
-                            packages.push(PackageInfo {
-                                name: pkg,
-                                version: ver,
-                                manager: "apk".to_string(),
-                                description: None,
-                                dependencies: Vec::new(),
-                            });
-                        }
+            for line in content.lines() {
+                if let Some(stripped) = line.strip_prefix("P:") {
+                    current_pkg = Some(stripped.trim().to_string());
+                } else if let Some(stripped) = line.strip_prefix("V:") {
+                    current_ver = Some(stripped.trim().to_string());
+                } else if line.starts_with("o:") && current_pkg.is_some() {
+                    // End of package entry
+                    if let (Some(pkg), Some(ver)) = (current_pkg.take(), current_ver.take()) {
+                        packages.push(PackageInfo {
+                            name: pkg,
+                            version: ver,
+                            manager: "apk".to_string(),
+                            description: None,
+                            dependencies: Vec::new(),
+                        });
                     }
                 }
+            }
 
-                // Handle last package
-                if let (Some(pkg), Some(ver)) = (current_pkg, current_ver) {
-                    packages.push(PackageInfo {
-                        name: pkg,
-                        version: ver,
-                        manager: "apk".to_string(),
-                        description: None,
-                        dependencies: Vec::new(),
-                    });
-                }
+            // Handle last package
+            if let (Some(pkg), Some(ver)) = (current_pkg, current_ver) {
+                packages.push(PackageInfo {
+                    name: pkg,
+                    version: ver,
+                    manager: "apk".to_string(),
+                    description: None,
+                    dependencies: Vec::new(),
+                });
             }
         }
 
@@ -270,31 +268,21 @@ impl ImageAnalyzer {
         let mut packages = Vec::new();
         let dpkg_status = self.rootfs_path.join("var/lib/dpkg/status");
 
-        if dpkg_status.exists() {
-            if let Ok(content) = fs::read_to_string(&dpkg_status) {
-                let mut current_pkg: Option<String> = None;
-                let mut current_ver: Option<String> = None;
+        if dpkg_status.exists()
+            && let Ok(content) = fs::read_to_string(&dpkg_status)
+        {
+            let mut current_pkg: Option<String> = None;
+            let mut current_ver: Option<String> = None;
 
-                for line in content.lines() {
-                    if let Some(stripped) = line.strip_prefix("Package:") {
-                        current_pkg = Some(stripped.trim().to_string());
-                    } else if let Some(stripped) = line.strip_prefix("Version:") {
-                        current_ver = Some(stripped.trim().to_string());
-                    } else if line.is_empty() && current_pkg.is_some() {
-                        if let (Some(pkg), Some(ver)) = (current_pkg.take(), current_ver.take()) {
-                            packages.push(PackageInfo {
-                                name: pkg,
-                                version: ver,
-                                manager: "dpkg".to_string(),
-                                description: None,
-                                dependencies: Vec::new(),
-                            });
-                        }
-                    }
-                }
-
-                // Handle last package if file does not end with a blank line
-                if let (Some(pkg), Some(ver)) = (current_pkg, current_ver) {
+            for line in content.lines() {
+                if let Some(stripped) = line.strip_prefix("Package:") {
+                    current_pkg = Some(stripped.trim().to_string());
+                } else if let Some(stripped) = line.strip_prefix("Version:") {
+                    current_ver = Some(stripped.trim().to_string());
+                } else if line.is_empty()
+                    && current_pkg.is_some()
+                    && let (Some(pkg), Some(ver)) = (current_pkg.take(), current_ver.take())
+                {
                     packages.push(PackageInfo {
                         name: pkg,
                         version: ver,
@@ -303,6 +291,17 @@ impl ImageAnalyzer {
                         dependencies: Vec::new(),
                     });
                 }
+            }
+
+            // Handle last package if file does not end with a blank line
+            if let (Some(pkg), Some(ver)) = (current_pkg, current_ver) {
+                packages.push(PackageInfo {
+                    name: pkg,
+                    version: ver,
+                    manager: "dpkg".to_string(),
+                    description: None,
+                    dependencies: Vec::new(),
+                });
             }
         }
 
@@ -321,20 +320,23 @@ impl ImageAnalyzer {
         let mut issues = Vec::new();
 
         // Check for root user
-        if let Ok(passwd) = self.read_file("etc/passwd") {
-            if passwd
+        if let Ok(passwd) = self.read_file("etc/passwd")
+            && passwd
                 .lines()
                 .any(|l: &str| l.starts_with("root:") && !l.contains("/sbin/nologin"))
-            {
-                issues.push(ConfigIssue {
-                    id: "SEC001".to_string(),
-                    severity: "HIGH".to_string(),
-                    title: "Root user enabled".to_string(),
-                    description: "The root user is enabled and can login. Consider using a non-root user.".to_string(),
-                    recommendation: "Create a non-root user and switch to it using USER directive in Dockerfile.".to_string(),
-                    path: Some("etc/passwd".to_string()),
-                });
-            }
+        {
+            issues.push(ConfigIssue {
+                id: "SEC001".to_string(),
+                severity: "HIGH".to_string(),
+                title: "Root user enabled".to_string(),
+                description:
+                    "The root user is enabled and can login. Consider using a non-root user."
+                        .to_string(),
+                recommendation:
+                    "Create a non-root user and switch to it using USER directive in Dockerfile."
+                        .to_string(),
+                path: Some("etc/passwd".to_string()),
+            });
         }
 
         // Check for sensitive files
@@ -422,10 +424,9 @@ impl ImageAnalyzer {
                 if !line.starts_with("root:")
                     && !line.contains("/sbin/nologin")
                     && !line.contains("/bin/false")
+                    && let Some(name) = line.split(':').next()
                 {
-                    if let Some(name) = line.split(':').next() {
-                        return Some(name.to_string());
-                    }
+                    return Some(name.to_string());
                 }
             }
         }
@@ -488,17 +489,17 @@ impl ImageAnalyzer {
 
         for dir in &check_dirs {
             let dir_path = self.rootfs_path.join(dir);
-            if dir_path.exists() {
-                if let Ok(entries) = fs::read_dir(&dir_path) {
-                    for entry in entries.flatten() {
-                        if let Ok(metadata) = entry.metadata() {
-                            let mode = metadata.permissions().mode();
-                            // Check if world-writable (mode & 0o002)
-                            if mode & 0o002 != 0 {
-                                if let Some(path) = entry.path().to_str() {
-                                    world_writable.push(path.to_string());
-                                }
-                            }
+            if dir_path.exists()
+                && let Ok(entries) = fs::read_dir(&dir_path)
+            {
+                for entry in entries.flatten() {
+                    if let Ok(metadata) = entry.metadata() {
+                        let mode = metadata.permissions().mode();
+                        // Check if world-writable (mode & 0o002)
+                        if mode & 0o002 != 0
+                            && let Some(path) = entry.path().to_str()
+                        {
+                            world_writable.push(path.to_string());
                         }
                     }
                 }

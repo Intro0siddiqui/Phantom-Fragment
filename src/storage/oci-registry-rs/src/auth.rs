@@ -179,18 +179,18 @@ impl CredentialHelper {
 
         if let Some(auths) = config.auths {
             // Try exact match first
-            if let Some(entry) = auths.get(registry) {
-                if let Some(auth) = &entry.auth {
-                    return self.decode_auth(auth);
-                }
+            if let Some(entry) = auths.get(registry)
+                && let Some(auth) = &entry.auth
+            {
+                return self.decode_auth(auth);
             }
 
             // Try with https:// prefix
             let registry_url = format!("https://{}", registry);
-            if let Some(entry) = auths.get(&registry_url) {
-                if let Some(auth) = &entry.auth {
-                    return self.decode_auth(auth);
-                }
+            if let Some(entry) = auths.get(&registry_url)
+                && let Some(auth) = &entry.auth
+            {
+                return self.decode_auth(auth);
             }
         }
 

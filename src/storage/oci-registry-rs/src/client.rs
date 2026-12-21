@@ -160,10 +160,10 @@ impl RegistryClient {
                     access_token: Option<String>,
                 }
 
-                if let Ok(token_resp) = response.json::<TokenResponse>().await {
-                    if let Some(token) = token_resp.token.or(token_resp.access_token) {
-                        return Ok(token);
-                    }
+                if let Ok(token_resp) = response.json::<TokenResponse>().await
+                    && let Some(token) = token_resp.token.or(token_resp.access_token)
+                {
+                    return Ok(token);
                 }
             }
             _ => {}

@@ -132,26 +132,24 @@ impl LogAnalyzer {
             .map_err(|e| DebugError::SystemCall(format!("failed to read processes: {}", e)))?;
 
         for proc in all_procs.flatten() {
-            if let Ok(cmdline) = proc.cmdline() {
-                if cmdline.iter().any(|arg| arg.contains(fragment_id)) {
-                    return Ok(proc.pid);
-                }
+            if let Ok(cmdline) = proc.cmdline()
+                && cmdline.iter().any(|arg| arg.contains(fragment_id))
+            {
+                return Ok(proc.pid);
             }
 
-            if let Ok(comm) = proc.stat().map(|s| s.comm) {
-                if comm.contains(fragment_id) {
-                    return Ok(proc.pid);
-                }
+            if let Ok(comm) = proc.stat().map(|s| s.comm)
+                && comm.contains(fragment_id)
+            {
+                return Ok(proc.pid);
             }
 
             // Check environment variables
-            if let Ok(environ) = proc.environ() {
-                if let Some(frag_id) = environ.get(&std::ffi::OsString::from("PHANTOM_FRAGMENT_ID"))
-                {
-                    if frag_id.to_string_lossy() == fragment_id {
-                        return Ok(proc.pid);
-                    }
-                }
+            if let Ok(environ) = proc.environ()
+                && let Some(frag_id) = environ.get(&std::ffi::OsString::from("PHANTOM_FRAGMENT_ID"))
+                && frag_id.to_string_lossy() == fragment_id
+            {
+                return Ok(proc.pid);
             }
         }
 
@@ -182,10 +180,10 @@ impl LogAnalyzer {
     /// Check if a log entry matches the filter criteria
     fn matches_filter(entry: &LogEntry, filter: Option<&str>, level: Option<&str>) -> bool {
         // Level filter
-        if let Some(lvl) = level {
-            if !entry.level.eq_ignore_ascii_case(lvl) {
-                return false;
-            }
+        if let Some(lvl) = level
+            && !entry.level.eq_ignore_ascii_case(lvl)
+        {
+            return false;
         }
 
         // Pattern filter
@@ -312,11 +310,11 @@ impl FragmentLogSource {
         }
 
         // Update last read position
-        if let Ok(metadata) = std::fs::metadata(filename) {
-            if let Ok(modified) = metadata.modified() {
-                self.last_read
-                    .insert(filename.to_string(), DateTime::from(modified));
-            }
+        if let Ok(metadata) = std::fs::metadata(filename)
+            && let Ok(modified) = metadata.modified()
+        {
+            self.last_read
+                .insert(filename.to_string(), DateTime::from(modified));
         }
 
         Ok(logs)
@@ -359,10 +357,9 @@ impl FragmentLogSource {
             if let Some(tid_capture) = Regex::new(r"\[TID:(\d+)\]")
                 .ok()
                 .and_then(|re| re.captures(line).and_then(|c| c.get(1)))
+                && let Ok(tid) = tid_capture.as_str().parse::<i32>()
             {
-                if let Ok(tid) = tid_capture.as_str().parse::<i32>() {
-                    entry.thread_id = tid;
-                }
+                entry.thread_id = tid;
             }
         }
 
@@ -470,11 +467,11 @@ impl LogAnalyzer {
         );
 
         // Calculate rate (entries per minute)
-        if let Ok(duration) = (latest - earliest).to_std() {
-            if duration.as_secs() > 0 {
-                let rate = logs.len() as f64 / duration.as_secs_f64() * 60.0;
-                stats.insert("entries_per_minute".to_string(), rate.into());
-            }
+        if let Ok(duration) = (latest - earliest).to_std()
+            && duration.as_secs() > 0
+        {
+            let rate = logs.len() as f64 / duration.as_secs_f64() * 60.0;
+            stats.insert("entries_per_minute".to_string(), rate.into());
         }
 
         stats

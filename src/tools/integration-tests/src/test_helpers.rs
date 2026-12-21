@@ -146,10 +146,10 @@ pub fn find_large_system_file(min_size_mb: usize) -> Option<PathBuf> {
     for pattern in candidates {
         if let Ok(entries) = glob::glob(pattern) {
             for entry in entries.flatten() {
-                if let Ok(metadata) = fs::metadata(&entry) {
-                    if metadata.len() >= (min_size_mb * 1024 * 1024) as u64 {
-                        return Some(entry);
-                    }
+                if let Ok(metadata) = fs::metadata(&entry)
+                    && metadata.len() >= (min_size_mb * 1024 * 1024) as u64
+                {
+                    return Some(entry);
                 }
             }
         }

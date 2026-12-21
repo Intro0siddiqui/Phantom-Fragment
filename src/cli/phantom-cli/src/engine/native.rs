@@ -121,10 +121,10 @@ static COMMAND_PID: AtomicI32 = AtomicI32::new(0);
 
 extern "C" fn forward_to_reaper(sig: libc::c_int) {
     let pid = REAPER_PID.load(Ordering::Relaxed);
-    if pid > 0 {
-        if let Ok(signal) = nix::sys::signal::Signal::try_from(sig) {
-            let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
-        }
+    if pid > 0
+        && let Ok(signal) = nix::sys::signal::Signal::try_from(sig)
+    {
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
     }
 }
 
@@ -417,7 +417,7 @@ fn report(fd: RawFd, kind: u8, step: &str) -> ! {
 
 /// Report a fatal (non-fallback) failure and exit.
 fn fatal(fd: RawFd, msg: &str) -> ! {
-    write_raw(fd, &[b'F']);
+    write_raw(fd, b"F");
     write_raw(fd, msg.as_bytes());
     // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
     unsafe { libc::_exit(SETUP_FAILED) };
@@ -474,10 +474,10 @@ fn run_sandbox(
     // `setgroups(2)`. They stay in the group list but none of them is mapped in
     // the new namespace, so they appear as the overflow gid (65534) and grant
     // nothing on the host. This matches the warm mother's behaviour.
-    if let Err(e) = write_proc_file("/proc/self/setgroups", b"deny") {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            report(report_fd, b'U', "write /proc/self/setgroups");
-        }
+    if let Err(e) = write_proc_file("/proc/self/setgroups", b"deny")
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        report(report_fd, b'U', "write /proc/self/setgroups");
     }
     if write_proc_file("/proc/self/uid_map", uid_map.as_bytes()).is_err() {
         report(report_fd, b'U', "write /proc/self/uid_map");
@@ -693,17 +693,16 @@ fn run_reaper(
                 }
                 libc::close(created);
             }
-            if !read_only || libc::access(target.as_ptr(), libc::F_OK) == 0 {
-                if libc::mount(
+            if (!read_only || libc::access(target.as_ptr(), libc::F_OK) == 0)
+                && libc::mount(
                     source.as_ptr(),
                     target.as_ptr(),
                     std::ptr::null(),
                     libc::MS_BIND,
                     std::ptr::null(),
                 ) != 0
-                {
-                    report(report_fd, b'U', "bind /etc/resolv.conf");
-                }
+            {
+                report(report_fd, b'U', "bind /etc/resolv.conf");
             }
         }
     }

@@ -115,12 +115,12 @@ mod tests {
         let caps_result = capabilities_rs::drop_capabilities(&["cap_sys_admin"]);
         println!("Capabilities result: {:?}", caps_result);
 
-        if has_kernel_feature("landlock") {
-            if let Some(landlock) = LandlockContext::new() {
-                // Add some filesystem restrictions
-                let result = landlock.add_rule("/tmp", 0);
-                println!("Landlock result: {:?}", result);
-            }
+        if has_kernel_feature("landlock")
+            && let Some(landlock) = LandlockContext::new()
+        {
+            // Add some filesystem restrictions
+            let result = landlock.add_rule("/tmp", 0);
+            println!("Landlock result: {:?}", result);
         }
 
         // In a real scenario, we would apply all and verify enforcement

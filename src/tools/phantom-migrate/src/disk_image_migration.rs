@@ -471,10 +471,10 @@ fn detect_os_from_rootfs(rootfs: &Path) -> Option<(String, String)> {
                 name = value.trim_matches('"').to_string();
             } else if let Some(value) = line.strip_prefix("VERSION=") {
                 version = value.trim_matches('"').to_string();
-            } else if let Some(value) = line.strip_prefix("VERSION_ID=") {
-                if version.is_empty() {
-                    version = value.trim_matches('"').to_string();
-                }
+            } else if let Some(value) = line.strip_prefix("VERSION_ID=")
+                && version.is_empty()
+            {
+                version = value.trim_matches('"').to_string();
             }
         }
 

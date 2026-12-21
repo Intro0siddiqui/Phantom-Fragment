@@ -581,11 +581,11 @@ pub fn read_message_with_fds(stream: &UnixStream, fds: &mut Vec<RawFd>) -> Resul
     }
 
     let mut payload = vec![0u8; length];
-    if length > 0 {
-        if let Err(e) = (&*stream).read_exact(&mut payload) {
-            close_fds(&fds.split_off(fds_start));
-            return Err(e).context("Failed to read message payload");
-        }
+    if length > 0
+        && let Err(e) = (&*stream).read_exact(&mut payload)
+    {
+        close_fds(&fds.split_off(fds_start));
+        return Err(e).context("Failed to read message payload");
     }
 
     Ok(Message {
@@ -849,15 +849,15 @@ impl MotherSetup {
         match cgroup.create() {
             Ok(()) => {
                 if let Some(profile) = config.hardware_profile.as_ref() {
-                    if profile.memory_mb > 0 {
-                        if let Err(e) = cgroup.set_memory_limit(profile.memory_mb as u64) {
-                            log::warn!("Failed to set mother memory limit: {:?}", e);
-                        }
+                    if profile.memory_mb > 0
+                        && let Err(e) = cgroup.set_memory_limit(profile.memory_mb as u64)
+                    {
+                        log::warn!("Failed to set mother memory limit: {:?}", e);
                     }
-                    if profile.cpu_count > 0 {
-                        if let Err(e) = cgroup.set_cpu_limit(profile.cpu_count as u64) {
-                            log::warn!("Failed to set mother CPU limit: {:?}", e);
-                        }
+                    if profile.cpu_count > 0
+                        && let Err(e) = cgroup.set_cpu_limit(profile.cpu_count as u64)
+                    {
+                        log::warn!("Failed to set mother CPU limit: {:?}", e);
                     }
                 }
                 cgroup_procs = Some(
@@ -1055,10 +1055,10 @@ fn prepare_namespaces(setup: &MotherSetup) -> Result<()> {
 
     // `setgroups` does not exist on older kernels; anything else is fatal
     // because gid_map would then be unusable.
-    if let Err(e) = write_proc_file("/proc/self/setgroups", b"deny") {
-        if e.kind() != std::io::ErrorKind::NotFound {
-            anyhow::bail!("Failed to write /proc/self/setgroups: {}", e);
-        }
+    if let Err(e) = write_proc_file("/proc/self/setgroups", b"deny")
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        anyhow::bail!("Failed to write /proc/self/setgroups: {}", e);
     }
     if let Err(e) = write_proc_file("/proc/self/uid_map", setup.uid_map.as_bytes()) {
         anyhow::bail!("Failed to write /proc/self/uid_map: {}", e);
@@ -1273,10 +1273,9 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                 ]);
                 if pending_signals.len() >= MAX_PENDING_EXECS
                     && !pending_signals.contains_key(&target_id)
+                    && let Some(&oldest_id) = pending_signals.keys().min()
                 {
-                    if let Some(&oldest_id) = pending_signals.keys().min() {
-                        pending_signals.remove(&oldest_id);
-                    }
+                    pending_signals.remove(&oldest_id);
                 }
                 pending_signals.insert(target_id, signo);
             }
@@ -1332,11 +1331,11 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                 // The child inherited its own copies; the mother must not keep
                 // them or the client's terminal stays open for the pool's life.
                 close_fds(&fds);
-                if let Some(id) = req_id {
-                    if let Some(signo) = pending_signals.remove(&id) {
-                        let signal = Signal::try_from(signo as i32).unwrap_or(Signal::SIGTERM);
-                        let _ = kill(child, signal);
-                    }
+                if let Some(id) = req_id
+                    && let Some(signo) = pending_signals.remove(&id)
+                {
+                    let signal = Signal::try_from(signo as i32).unwrap_or(Signal::SIGTERM);
+                    let _ = kill(child, signal);
                 }
                 if request.session.is_some() {
                     let pidfd =
@@ -1896,41 +1895,32 @@ impl DaemonState {
     pub fn check_idle_freeze(&self) {
         let mut sessions = self.active_sessions.lock().unwrap();
         for session in sessions.values_mut() {
-            if !session.is_attached && !session.is_frozen {
-                if let (Some(secs), Some(last_detached)) =
+            if !session.is_attached
+                && !session.is_frozen
+                && let (Some(secs), Some(last_detached)) =
                     (session.freeze_after, session.last_detached)
-                {
-                    if last_detached.elapsed() >= Duration::from_secs(secs) {
-                        if let Some(ref cgroup) = session.mother_cgroup {
-                            match cgroup.freeze() {
-                                Ok(()) => {
-                                    if !cgroup.is_frozen().unwrap_or(false) {
-                                        log::warn!(
-                                            "cgroup freeze rejected for idle session '{}'",
-                                            session.name
-                                        );
-                                    } else {
-                                        log::info!(
-                                            "Session '{}' idle frozen after {}s",
-                                            session.name,
-                                            secs
-                                        );
-                                        session.is_frozen = true;
-                                        let _ = SessionStore::update_state(
-                                            &session.name,
-                                            SessionState::Frozen,
-                                        );
-                                    }
-                                }
-                                Err(e) => {
-                                    log::warn!(
-                                        "Failed to freeze cgroup for idle session '{}': {:?}",
-                                        session.name,
-                                        e
-                                    );
-                                }
-                            }
+                && last_detached.elapsed() >= Duration::from_secs(secs)
+                && let Some(ref cgroup) = session.mother_cgroup
+            {
+                match cgroup.freeze() {
+                    Ok(()) => {
+                        if !cgroup.is_frozen().unwrap_or(false) {
+                            log::warn!(
+                                "cgroup freeze rejected for idle session '{}'",
+                                session.name
+                            );
+                        } else {
+                            log::info!("Session '{}' idle frozen after {}s", session.name, secs);
+                            session.is_frozen = true;
+                            let _ = SessionStore::update_state(&session.name, SessionState::Frozen);
                         }
+                    }
+                    Err(e) => {
+                        log::warn!(
+                            "Failed to freeze cgroup for idle session '{}': {:?}",
+                            session.name,
+                            e
+                        );
                     }
                 }
             }
@@ -1964,10 +1954,11 @@ fn spawn_mother_process(
         Ok(ForkResult::Child) => {
             unsafe {
                 libc::close(daemon_fd);
-                if let Some(lfd) = listener_fd {
-                    if lfd != MOTHER_SOCKET_FD && lfd != mother_fd {
-                        libc::close(lfd);
-                    }
+                if let Some(lfd) = listener_fd
+                    && lfd != MOTHER_SOCKET_FD
+                    && lfd != mother_fd
+                {
+                    libc::close(lfd);
                 }
             }
             if mother_fd != MOTHER_SOCKET_FD {
@@ -2294,10 +2285,10 @@ impl WarmDaemon {
         );
         detach_daemon_session();
 
-        if let Some(ref profile) = self.state.config.hardware_profile {
-            if let Err(e) = self.apply_daemon_cgroup(profile) {
-                log::warn!("Failed to apply daemon cgroup: {:?}", e);
-            }
+        if let Some(ref profile) = self.state.config.hardware_profile
+            && let Err(e) = self.apply_daemon_cgroup(profile)
+        {
+            log::warn!("Failed to apply daemon cgroup: {:?}", e);
         }
 
         let running = Arc::clone(&self.state.running);
@@ -2318,10 +2309,10 @@ impl WarmDaemon {
         );
         detach_daemon_session();
 
-        if let Some(ref profile) = self.state.config.hardware_profile {
-            if let Err(e) = self.apply_daemon_cgroup(profile) {
-                log::warn!("Failed to apply daemon cgroup: {:?}", e);
-            }
+        if let Some(ref profile) = self.state.config.hardware_profile
+            && let Err(e) = self.apply_daemon_cgroup(profile)
+        {
+            log::warn!("Failed to apply daemon cgroup: {:?}", e);
         }
 
         self.run_inner(true)
@@ -2707,10 +2698,10 @@ fn handle_session_exec(
         }
     }
 
-    if let Ok(Some(existing)) = SessionStore::load_meta(session_name) {
-        if crate::session::session_is_alive(&existing) {
-            anyhow::bail!("Session '{}' already exists and is active", session_name);
-        }
+    if let Ok(Some(existing)) = SessionStore::load_meta(session_name)
+        && crate::session::session_is_alive(&existing)
+    {
+        anyhow::bail!("Session '{}' already exists and is active", session_name);
     }
 
     let pty = super::pty::PtySession::open_raw(None).context("Failed to allocate daemon PTY")?;
@@ -2719,10 +2710,10 @@ fn handle_session_exec(
     struct FdGuard(Option<RawFd>);
     impl Drop for FdGuard {
         fn drop(&mut self) {
-            if let Some(fd) = self.0.take() {
-                if fd >= 0 {
-                    let _ = nix::unistd::close(fd);
-                }
+            if let Some(fd) = self.0.take()
+                && fd >= 0
+            {
+                let _ = nix::unistd::close(fd);
             }
         }
     }
@@ -3135,10 +3126,10 @@ fn pty_drainer_loop(
                         ring_buffer.lock().unwrap().push(data);
 
                         let mut session_guard = state.active_sessions.lock().unwrap();
-                        if let Some(session) = session_guard.get_mut(&session_name) {
-                            if let Some(ref mut relay) = session.client_relay {
-                                let _ = relay.write_all(data);
-                            }
+                        if let Some(session) = session_guard.get_mut(&session_name)
+                            && let Some(ref mut relay) = session.client_relay
+                        {
+                            let _ = relay.write_all(data);
                         }
                     }
                     Err(nix::errno::Errno::EAGAIN) => break,
@@ -3239,19 +3230,19 @@ fn run_attached_client_relay(
     let (pty_master, command_pid, command_pid_is_host, already_exited) = {
         let mut session_guard = state.active_sessions.lock().unwrap();
         let Some(s) = session_guard.get_mut(session_name) else {
-            if let Ok(Some(meta)) = SessionStore::load_meta(session_name) {
-                if let Some(code) = meta.exit_code {
-                    send_response(
-                        stream,
-                        MessageType::ExecResponse,
-                        &ExecResponse {
-                            exit_code: code,
-                            pid: meta.command_pid,
-                            error: None,
-                        },
-                    )?;
-                    return Ok(());
-                }
+            if let Ok(Some(meta)) = SessionStore::load_meta(session_name)
+                && let Some(code) = meta.exit_code
+            {
+                send_response(
+                    stream,
+                    MessageType::ExecResponse,
+                    &ExecResponse {
+                        exit_code: code,
+                        pid: meta.command_pid,
+                        error: None,
+                    },
+                )?;
+                return Ok(());
             }
             anyhow::bail!("Session gone");
         };
@@ -3363,12 +3354,12 @@ fn run_attached_client_relay(
                     }
                     MessageType::Signal => {
                         close_fds(&fds);
-                        if let Some(&signo) = msg.payload.first() {
-                            if command_pid_is_host && command_pid > 0 {
-                                if let Ok(sig) = Signal::try_from(signo as i32) {
-                                    let _ = kill(Pid::from_raw(command_pid as i32), sig);
-                                }
-                            }
+                        if let Some(&signo) = msg.payload.first()
+                            && command_pid_is_host
+                            && command_pid > 0
+                            && let Ok(sig) = Signal::try_from(signo as i32)
+                        {
+                            let _ = kill(Pid::from_raw(command_pid as i32), sig);
                         }
                     }
                     MessageType::Detach => {
@@ -3389,20 +3380,20 @@ fn run_attached_client_relay(
         // Check if relay stream has incoming data from client to master
         {
             let mut session_guard = state.active_sessions.lock().unwrap();
-            if let Some(session) = session_guard.get_mut(session_name) {
-                if let Some(ref mut relay) = session.client_relay {
-                    let mut inbuf = [0u8; 1024];
-                    match relay.read(&mut inbuf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            let _ = nix::unistd::write(
-                                unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) },
-                                &inbuf[..n],
-                            );
-                        }
-                        Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
-                        Err(_) => break,
+            if let Some(session) = session_guard.get_mut(session_name)
+                && let Some(ref mut relay) = session.client_relay
+            {
+                let mut inbuf = [0u8; 1024];
+                match relay.read(&mut inbuf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let _ = nix::unistd::write(
+                            unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) },
+                            &inbuf[..n],
+                        );
                     }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => break,
                 }
             }
         }
@@ -3436,27 +3427,27 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
         let session = match session_guard.get_mut(&session_name) {
             Some(s) if s.exit_code.is_none() => s,
             _ => {
-                if let Ok(Some(dead_meta)) = SessionStore::load_meta(&session_name) {
-                    if dead_meta.state == SessionState::Dead || dead_meta.exit_code.is_some() {
-                        let exit_code = dead_meta.exit_code.unwrap_or(0);
-                        let pid = dead_meta.command_pid;
-                        let _ = SessionStore::delete_session(&session_name);
-                        crate::layer::remove(&crate::layer::session_layer_dir(
-                            &state.config.layers_path,
-                            &session_name,
-                        ));
-                        session_guard.remove(&session_name);
-                        send_response(
-                            stream,
-                            MessageType::ExecResponse,
-                            &ExecResponse {
-                                exit_code,
-                                pid,
-                                error: None,
-                            },
-                        )?;
-                        return Ok(());
-                    }
+                if let Ok(Some(dead_meta)) = SessionStore::load_meta(&session_name)
+                    && (dead_meta.state == SessionState::Dead || dead_meta.exit_code.is_some())
+                {
+                    let exit_code = dead_meta.exit_code.unwrap_or(0);
+                    let pid = dead_meta.command_pid;
+                    let _ = SessionStore::delete_session(&session_name);
+                    crate::layer::remove(&crate::layer::session_layer_dir(
+                        &state.config.layers_path,
+                        &session_name,
+                    ));
+                    session_guard.remove(&session_name);
+                    send_response(
+                        stream,
+                        MessageType::ExecResponse,
+                        &ExecResponse {
+                            exit_code,
+                            pid,
+                            error: None,
+                        },
+                    )?;
+                    return Ok(());
                 }
                 session_guard.remove(&session_name);
                 send_error(stream, "session not found")?;
@@ -4000,10 +3991,10 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i
             let mut fds = Vec::new();
             if let Ok(msg) = read_message_with_fds(control, &mut fds) {
                 close_fds(&fds);
-                if msg.msg_type == MessageType::ExecResponse {
-                    if let Ok(resp) = parse_exec_response(&msg.payload) {
-                        return Ok((resp.exit_code, true));
-                    }
+                if msg.msg_type == MessageType::ExecResponse
+                    && let Ok(resp) = parse_exec_response(&msg.payload)
+                {
+                    return Ok((resp.exit_code, true));
                 }
             }
             break;
@@ -4022,12 +4013,11 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i
             }
         }
 
-        if (pfds[2].revents & libc::POLLIN) != 0 {
-            if let Ok(n) = nix::unistd::read(std::io::stdin(), &mut buf) {
-                if n > 0 {
-                    let _ = (&*relay).write_all(&buf[..n]);
-                }
-            }
+        if (pfds[2].revents & libc::POLLIN) != 0
+            && let Ok(n) = nix::unistd::read(std::io::stdin(), &mut buf)
+            && n > 0
+        {
+            let _ = (&*relay).write_all(&buf[..n]);
         }
 
         if (pfds[0].revents | pfds[1].revents) & (libc::POLLHUP | libc::POLLERR) != 0 {
@@ -4358,10 +4348,11 @@ pub fn exec_in_daemon(socket_path: &Path, request: &ExecRequest) -> Result<ExecR
 
         // A previous attempt handed its pty to the daemon and closed the slave
         // here, so a retry needs a fresh one; the raw-mode terminal is kept.
-        if let Some(session) = pty.as_mut() {
-            if session.slave_fd() < 0 && !session.reopen() {
-                pty = None;
-            }
+        if let Some(session) = pty.as_mut()
+            && session.slave_fd() < 0
+            && !session.reopen()
+        {
+            pty = None;
         }
 
         // Send request, handing the daemon our stdio so the command writes to
@@ -4499,15 +4490,15 @@ fn validate_exec_request(request: &ExecRequest) -> Result<()> {
             anyhow::bail!("Environment entry too long: {}={}", key, val);
         }
     }
-    if let Some(ref cwd) = request.cwd {
-        if cwd.len() > u16::MAX as usize {
-            anyhow::bail!("Working directory too long: {} bytes", cwd.len());
-        }
+    if let Some(ref cwd) = request.cwd
+        && cwd.len() > u16::MAX as usize
+    {
+        anyhow::bail!("Working directory too long: {} bytes", cwd.len());
     }
-    if let Some(ref session) = request.session {
-        if session.len() > u16::MAX as usize {
-            anyhow::bail!("Session name too long: {} bytes", session.len());
-        }
+    if let Some(ref session) = request.session
+        && session.len() > u16::MAX as usize
+    {
+        anyhow::bail!("Session name too long: {} bytes", session.len());
     }
     Ok(())
 }

@@ -241,25 +241,25 @@ impl ResourceMonitor {
         }
 
         // If no network stats found in namespace, try system-wide
-        if stats.bytes_recv_per_sec == 0.0 {
-            if let Ok(content) = tokio::fs::read_to_string("/proc/net/dev").await {
-                for line in content.lines().skip(2) {
-                    let parts: Vec<&str> = line.split(':').collect();
-                    if parts.len() == 2 {
-                        let values: Vec<&str> = parts[1].split_whitespace().collect();
-                        if values.len() >= 10 && !parts[0].trim().starts_with("lo") {
-                            if let Ok(rx_bytes) = values[0].parse::<u64>() {
-                                stats.bytes_recv_per_sec += rx_bytes as f64;
-                            }
-                            if let Ok(rx_packets) = values[1].parse::<u64>() {
-                                stats.packets_recv_per_sec += rx_packets as f64;
-                            }
-                            if let Ok(tx_bytes) = values[8].parse::<u64>() {
-                                stats.bytes_sent_per_sec += tx_bytes as f64;
-                            }
-                            if let Ok(tx_packets) = values[9].parse::<u64>() {
-                                stats.packets_sent_per_sec += tx_packets as f64;
-                            }
+        if stats.bytes_recv_per_sec == 0.0
+            && let Ok(content) = tokio::fs::read_to_string("/proc/net/dev").await
+        {
+            for line in content.lines().skip(2) {
+                let parts: Vec<&str> = line.split(':').collect();
+                if parts.len() == 2 {
+                    let values: Vec<&str> = parts[1].split_whitespace().collect();
+                    if values.len() >= 10 && !parts[0].trim().starts_with("lo") {
+                        if let Ok(rx_bytes) = values[0].parse::<u64>() {
+                            stats.bytes_recv_per_sec += rx_bytes as f64;
+                        }
+                        if let Ok(rx_packets) = values[1].parse::<u64>() {
+                            stats.packets_recv_per_sec += rx_packets as f64;
+                        }
+                        if let Ok(tx_bytes) = values[8].parse::<u64>() {
+                            stats.bytes_sent_per_sec += tx_bytes as f64;
+                        }
+                        if let Ok(tx_packets) = values[9].parse::<u64>() {
+                            stats.packets_sent_per_sec += tx_packets as f64;
                         }
                     }
                 }
@@ -298,25 +298,23 @@ impl ResourceMonitor {
             .map_err(|e| DebugError::SystemCall(format!("failed to read processes: {}", e)))?;
 
         for proc in all_procs.flatten() {
-            if let Ok(cmdline) = proc.cmdline() {
-                if cmdline.iter().any(|arg| arg.contains(fragment_id)) {
-                    return Ok(proc.pid);
-                }
+            if let Ok(cmdline) = proc.cmdline()
+                && cmdline.iter().any(|arg| arg.contains(fragment_id))
+            {
+                return Ok(proc.pid);
             }
 
-            if let Ok(comm) = proc.stat().map(|s| s.comm) {
-                if comm.contains(fragment_id) {
-                    return Ok(proc.pid);
-                }
+            if let Ok(comm) = proc.stat().map(|s| s.comm)
+                && comm.contains(fragment_id)
+            {
+                return Ok(proc.pid);
             }
 
-            if let Ok(environ) = proc.environ() {
-                if let Some(frag_id) = environ.get(&std::ffi::OsString::from("PHANTOM_FRAGMENT_ID"))
-                {
-                    if frag_id.to_string_lossy() == fragment_id {
-                        return Ok(proc.pid);
-                    }
-                }
+            if let Ok(environ) = proc.environ()
+                && let Some(frag_id) = environ.get(&std::ffi::OsString::from("PHANTOM_FRAGMENT_ID"))
+                && frag_id.to_string_lossy() == fragment_id
+            {
+                return Ok(proc.pid);
             }
         }
 

@@ -177,6 +177,7 @@ mod tests {
         let candidate_libs = [
             "/lib64/ld-linux-x86-64.so.2",
             "/lib/x86_64-linux-gnu/ld-linux-x86-64.so.2",
+            "/usr/lib/x86_64-linux-gnu/libc.so.6",
             "/usr/lib/libc.so.6",
             "/usr/lib64/libc.so.6",
             "/lib/x86_64-linux-gnu/libc.so.6",
@@ -187,13 +188,29 @@ mod tests {
             copy_host_file(&rootfs, Path::new(lib));
         }
 
-        if let Ok(output) = std::process::Command::new("ldd").arg("/bin/sh").output() {
-            if output.status.success() {
-                let stdout = String::from_utf8_lossy(&output.stdout);
-                for line in stdout.lines() {
-                    for token in line.split_whitespace() {
-                        if token.starts_with("/") {
-                            copy_host_file(&rootfs, Path::new(token));
+        if let Ok(output) = std::process::Command::new("ldd").arg("/bin/sh").output()
+            && output.status.success()
+        {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            for line in stdout.lines() {
+                for token in line.split_whitespace() {
+                    if token.starts_with("/") {
+                        copy_host_file(&rootfs, Path::new(token));
+                        if let Some(stripped) = token.strip_prefix("/usr") {
+                            // On usrmerge hosts (e.g. Ubuntu 24.04), ldd may report
+                            // `/usr/lib/...` while the dynamic linker inside a
+                            // synthetic chroot without `/lib -> usr/lib` looks in
+                            // `/lib/...`. Mirror the file to both locations.
+                            let src = Path::new(token);
+                            if src.exists() {
+                                let mirror = rootfs.join(stripped.trim_start_matches('/'));
+                                if !mirror.exists() {
+                                    if let Some(parent) = mirror.parent() {
+                                        let _ = fs::create_dir_all(parent);
+                                    }
+                                    let _ = fs::copy(src, &mirror);
+                                }
+                            }
                         }
                     }
                 }
@@ -627,10 +644,10 @@ mod tests {
 
         if let Ok(entries) = fs::read_dir(base) {
             for entry in entries.flatten() {
-                if let Some(name) = entry.file_name().to_str() {
-                    if name.starts_with("phantom_") || name.starts_with("phantom_warm_") {
-                        cgroups.push(name.to_string());
-                    }
+                if let Some(name) = entry.file_name().to_str()
+                    && (name.starts_with("phantom_") || name.starts_with("phantom_warm_"))
+                {
+                    cgroups.push(name.to_string());
                 }
             }
         }

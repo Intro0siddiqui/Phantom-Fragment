@@ -359,10 +359,10 @@ impl RootfsExecutor {
 
         // Ensure /etc exists in rootfs for DNS bind mount
         let etc_dir = self.rootfs_path.join("etc");
-        if !etc_dir.exists() {
-            if let Err(e) = std::fs::create_dir_all(&etc_dir) {
-                log::warn!("Failed to create /etc in rootfs: {}", e);
-            }
+        if !etc_dir.exists()
+            && let Err(e) = std::fs::create_dir_all(&etc_dir)
+        {
+            log::warn!("Failed to create /etc in rootfs: {}", e);
         }
 
         // Network isolation
@@ -416,10 +416,10 @@ impl RootfsExecutor {
 
         let status = cmd.status().context("Failed to execute command")?;
 
-        if self.use_mounts {
-            if let Err(e) = self.cleanup_mounts(&self.rootfs_path) {
-                log::warn!("Failed to cleanup mounts: {}", e);
-            }
+        if self.use_mounts
+            && let Err(e) = self.cleanup_mounts(&self.rootfs_path)
+        {
+            log::warn!("Failed to cleanup mounts: {}", e);
         }
 
         Ok(status.code().unwrap_or(1))
@@ -481,10 +481,10 @@ impl RootfsExecutor {
         let mounts = ["dev", "sys", "proc"];
         for m in mounts {
             let path = rootfs.join(m);
-            if path.exists() {
-                if let Err(e) = umount2(&path, MntFlags::MNT_DETACH) {
-                    log::warn!("Failed to unmount {}: {}", path.display(), e);
-                }
+            if path.exists()
+                && let Err(e) = umount2(&path, MntFlags::MNT_DETACH)
+            {
+                log::warn!("Failed to unmount {}: {}", path.display(), e);
             }
         }
 

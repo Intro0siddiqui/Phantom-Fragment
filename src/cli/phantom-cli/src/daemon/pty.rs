@@ -310,12 +310,12 @@ impl Drop for PtySession {
     fn drop(&mut self) {
         // Restore the terminal before anything else: a panic or early return
         // must not leave the caller's shell in raw mode.
-        if self.raw {
-            if let Some(ref saved) = self.saved {
-                // SAFETY: `saved` was filled by tcgetattr on this fd.
-                unsafe {
-                    libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, saved);
-                }
+        if self.raw
+            && let Some(ref saved) = self.saved
+        {
+            // SAFETY: `saved` was filled by tcgetattr on this fd.
+            unsafe {
+                libc::tcsetattr(libc::STDIN_FILENO, libc::TCSANOW, saved);
             }
         }
         // OwnedFd fields `slave` and `master` are closed automatically on drop.

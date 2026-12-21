@@ -508,29 +508,27 @@ fn get_configured_registries() -> std::collections::HashMap<String, RegistryConf
         .unwrap_or_else(|_| ".".to_string());
     let config_path = PathBuf::from(&home).join(".docker").join("config.json");
 
-    if config_path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&config_path) {
-            if let Ok(json) = serde_json::from_str::<serde_json::Value>(&content) {
-                if let Some(auths) = json.get("auths").and_then(|v| v.as_object()) {
-                    for (name, auth) in auths {
-                        let url = auth
-                            .get("url")
-                            .and_then(|v| v.as_str())
-                            .unwrap_or(&format!("https://{}", name))
-                            .to_string();
+    if config_path.exists()
+        && let Ok(content) = std::fs::read_to_string(&config_path)
+        && let Ok(json) = serde_json::from_str::<serde_json::Value>(&content)
+        && let Some(auths) = json.get("auths").and_then(|v| v.as_object())
+    {
+        for (name, auth) in auths {
+            let url = auth
+                .get("url")
+                .and_then(|v| v.as_str())
+                .unwrap_or(&format!("https://{}", name))
+                .to_string();
 
-                        registries.insert(
-                            name.clone(),
-                            RegistryConfig {
-                                url,
-                                username: None,
-                                token: None,
-                                insecure: false,
-                            },
-                        );
-                    }
-                }
-            }
+            registries.insert(
+                name.clone(),
+                RegistryConfig {
+                    url,
+                    username: None,
+                    token: None,
+                    insecure: false,
+                },
+            );
         }
     }
 
@@ -712,11 +710,11 @@ fn remove_registry_config(name: &str) -> Result<bool> {
     let content = std::fs::read_to_string(&config_path)?;
     let mut config: serde_json::Value = serde_json::from_str(&content)?;
 
-    if let Some(auths) = config.get_mut("auths").and_then(|v| v.as_object_mut()) {
-        if auths.remove(name).is_some() {
-            std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
-            return Ok(true);
-        }
+    if let Some(auths) = config.get_mut("auths").and_then(|v| v.as_object_mut())
+        && auths.remove(name).is_some()
+    {
+        std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
+        return Ok(true);
     }
 
     Ok(false)
@@ -736,11 +734,11 @@ fn remove_registry_credentials(name: &str) -> Result<bool> {
     if creds_path.exists() {
         let content = std::fs::read_to_string(&creds_path)?;
         let mut creds: serde_json::Value = serde_json::from_str(&content)?;
-        if let Some(obj) = creds.as_object_mut() {
-            if obj.remove(name).is_some() {
-                std::fs::write(&creds_path, serde_json::to_string_pretty(&creds)?)?;
-                removed = true;
-            }
+        if let Some(obj) = creds.as_object_mut()
+            && obj.remove(name).is_some()
+        {
+            std::fs::write(&creds_path, serde_json::to_string_pretty(&creds)?)?;
+            removed = true;
         }
     }
 

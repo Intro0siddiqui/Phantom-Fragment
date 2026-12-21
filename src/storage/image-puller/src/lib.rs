@@ -330,18 +330,17 @@ impl ImagePuller {
                 normalize_within_root(&canonical_dest, &canonical_dest, &entry_path)?;
 
             // Verify symlink and hardlink targets stay within destination root.
-            if entry_type == tar::EntryType::Symlink || entry_type == tar::EntryType::Link {
-                if let Some(link_target) = entry
+            if (entry_type == tar::EntryType::Symlink || entry_type == tar::EntryType::Link)
+                && let Some(link_target) = entry
                     .link_name()
                     .context("Invalid link target in tar entry")?
-                {
-                    let base = if entry_type == tar::EntryType::Link {
-                        canonical_dest.as_path()
-                    } else {
-                        resolved_entry.parent().unwrap_or(&canonical_dest)
-                    };
-                    normalize_within_root(&canonical_dest, base, &link_target)?;
-                }
+            {
+                let base = if entry_type == tar::EntryType::Link {
+                    canonical_dest.as_path()
+                } else {
+                    resolved_entry.parent().unwrap_or(&canonical_dest)
+                };
+                normalize_within_root(&canonical_dest, base, &link_target)?;
             }
 
             if !entry
@@ -440,12 +439,11 @@ impl ImagePuller {
         if self.rootfs_base.exists() {
             for entry in fs::read_dir(&self.rootfs_base)? {
                 let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    if let Some(name) = entry.file_name().to_str() {
-                        if !name.starts_with("temp-") {
-                            images.push(name.to_string());
-                        }
-                    }
+                if entry.file_type()?.is_dir()
+                    && let Some(name) = entry.file_name().to_str()
+                    && !name.starts_with("temp-")
+                {
+                    images.push(name.to_string());
                 }
             }
         }

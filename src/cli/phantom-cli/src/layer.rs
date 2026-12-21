@@ -102,12 +102,12 @@ pub fn remove(root: &Path) {
     // non-root caller cannot descend into it, so `remove_dir_all` aborts with
     // EACCES instead of deleting the rest of the tree.
     let internal = root.join("work").join("work");
-    if let Ok(meta) = fs::symlink_metadata(&internal) {
-        if !meta.file_type().is_symlink() {
-            let mut perms: fs::Permissions = meta.permissions();
-            perms.set_mode(0o700);
-            let _ = fs::set_permissions(&internal, perms);
-        }
+    if let Ok(meta) = fs::symlink_metadata(&internal)
+        && !meta.file_type().is_symlink()
+    {
+        let mut perms: fs::Permissions = meta.permissions();
+        perms.set_mode(0o700);
+        let _ = fs::set_permissions(&internal, perms);
     }
 
     const ATTEMPTS: u32 = 20;

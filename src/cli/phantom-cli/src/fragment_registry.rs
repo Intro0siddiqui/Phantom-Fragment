@@ -276,22 +276,22 @@ impl FragmentRegistry {
         let mut changed = false;
 
         for (name, fragment) in self.fragments.iter_mut() {
-            if fragment.status == FragmentStatus::Running {
-                if let Some(pid) = fragment.pid {
-                    if !Self::validate_pid(pid) {
-                        warn!(
-                            "Stale fragment detected: '{}' (PID {}) - marking as Stopped",
-                            name, pid
-                        );
-                        fragment.status = FragmentStatus::Stopped;
-                        fragment.last_validated = Some(now);
-                        pruned.push(name.clone());
-                        changed = true;
-                    } else {
-                        // Update validation timestamp for alive fragments
-                        fragment.last_validated = Some(now);
-                        changed = true;
-                    }
+            if fragment.status == FragmentStatus::Running
+                && let Some(pid) = fragment.pid
+            {
+                if !Self::validate_pid(pid) {
+                    warn!(
+                        "Stale fragment detected: '{}' (PID {}) - marking as Stopped",
+                        name, pid
+                    );
+                    fragment.status = FragmentStatus::Stopped;
+                    fragment.last_validated = Some(now);
+                    pruned.push(name.clone());
+                    changed = true;
+                } else {
+                    // Update validation timestamp for alive fragments
+                    fragment.last_validated = Some(now);
+                    changed = true;
                 }
             }
         }
@@ -331,19 +331,19 @@ impl FragmentRegistry {
         let mut validated_count = 0;
 
         for fragment in self.fragments.values_mut() {
-            if fragment.status == FragmentStatus::Running {
-                if let Some(pid) = fragment.pid {
-                    let is_alive = Self::validate_pid(pid);
-                    fragment.last_validated = Some(now);
+            if fragment.status == FragmentStatus::Running
+                && let Some(pid) = fragment.pid
+            {
+                let is_alive = Self::validate_pid(pid);
+                fragment.last_validated = Some(now);
 
-                    if is_alive {
-                        validated_count += 1;
-                    } else {
-                        warn!(
-                            "Fragment '{}' (PID {}) validation failed - process may be dead",
-                            fragment.name, pid
-                        );
-                    }
+                if is_alive {
+                    validated_count += 1;
+                } else {
+                    warn!(
+                        "Fragment '{}' (PID {}) validation failed - process may be dead",
+                        fragment.name, pid
+                    );
                 }
             }
         }

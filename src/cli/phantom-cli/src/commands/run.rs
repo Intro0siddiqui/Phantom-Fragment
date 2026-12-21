@@ -31,12 +31,11 @@ impl Default for ImageConfig {
 /// Read image configuration from phantom-config.json
 fn read_image_config(image_path: &Path) -> Option<ImageConfig> {
     let config_path = image_path.join("phantom-config.json");
-    if config_path.exists() {
-        if let Ok(content) = std::fs::read_to_string(&config_path) {
-            if let Ok(config) = serde_json::from_str(&content) {
-                return Some(config);
-            }
-        }
+    if config_path.exists()
+        && let Ok(content) = std::fs::read_to_string(&config_path)
+        && let Ok(config) = serde_json::from_str(&content)
+    {
+        return Some(config);
     }
     None
 }
@@ -48,7 +47,7 @@ fn get_command_for_image(
     paths: &PhantomPaths,
 ) -> (Vec<String>, Option<String>) {
     // Try to find image in rootfs
-    let simple_name = image_name.replace(':', "_").replace('/', "_");
+    let simple_name = image_name.replace([':', '/'], "_");
     let image_path = paths.rootfs().join(&simple_name);
 
     if let Some(config) = read_image_config(&image_path) {
@@ -280,13 +279,13 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
     if app_config.security.memory_limit_mb == Some(0) {
         anyhow::bail!("security.memory_limit_mb must be greater than 0");
     }
-    if let Some(cpu_quota) = app_config.security.cpu_quota {
-        if !cpu_quota.is_finite() || cpu_quota <= 0.0 {
-            anyhow::bail!(
-                "security.cpu_quota must be a finite positive number (got {})",
-                cpu_quota
-            );
-        }
+    if let Some(cpu_quota) = app_config.security.cpu_quota
+        && (!cpu_quota.is_finite() || cpu_quota <= 0.0)
+    {
+        anyhow::bail!(
+            "security.cpu_quota must be a finite positive number (got {})",
+            cpu_quota
+        );
     }
 
     let security_policy = if let Some(p) = app_config.get_profile(&profile_name) {
@@ -871,10 +870,10 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
 
         let (mode, hardware) = if let Some(custom_profile) = app_config.get_profile(&profile_name) {
             let hw = custom_profile.to_hardware_profile();
-            if let Some(ref h) = hw {
-                if let Some(node) = h.numa_node {
-                    ui::info("NUMA Node:", &node.to_string());
-                }
+            if let Some(ref h) = hw
+                && let Some(node) = h.numa_node
+            {
+                ui::info("NUMA Node:", &node.to_string());
             }
             (custom_profile.to_execution_mode(), hw)
         } else {
@@ -911,13 +910,12 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             let container_id = format!("phantom-{}", std::process::id());
             if let Err(e) =
                 security_manager.apply_container_security(&container_id, policy, graceful_security)
+                && !graceful_security
             {
-                if !graceful_security {
-                    ui::error_with_prefix("✗ Security Error:", &format!("{:?}", e));
-                    std::process::exit(1);
-                }
-                // In graceful mode, warnings were already logged
+                ui::error_with_prefix("✗ Security Error:", &format!("{:?}", e));
+                std::process::exit(1);
             }
+            // In graceful mode, warnings were already logged
         }
 
         match engine.spawn(mode, &cmd_str, hardware.as_ref(), security_policy.as_ref()) {

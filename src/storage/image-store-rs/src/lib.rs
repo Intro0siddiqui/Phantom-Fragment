@@ -206,10 +206,10 @@ impl ImageStore {
 
     /// Check if we need cleanup
     pub fn needs_cleanup(&self) -> bool {
-        if let Some(max_size) = self.config.max_size {
-            if self.current_size() > max_size {
-                return true;
-            }
+        if let Some(max_size) = self.config.max_size
+            && self.current_size() > max_size
+        {
+            return true;
         }
         false
     }
@@ -379,11 +379,11 @@ impl ImageStore {
 
     /// Add image to store
     pub fn add_image(&mut self, meta: ImageMetadata) -> Result<()> {
-        if self.needs_cleanup() {
-            if let Some(max_size) = self.config.max_size {
-                let target = (max_size * 90) / 100;
-                self.cleanup_lru(target)?;
-            }
+        if self.needs_cleanup()
+            && let Some(max_size) = self.config.max_size
+        {
+            let target = (max_size * 90) / 100;
+            self.cleanup_lru(target)?;
         }
 
         self.metadata.insert(meta.reference.clone(), meta);
@@ -490,10 +490,10 @@ impl ImageStore {
 
 impl Drop for ImageStore {
     fn drop(&mut self) {
-        if self.dirty {
-            if let Err(e) = self.save_metadata() {
-                log::warn!("Failed to flush metadata on drop: {}", e);
-            }
+        if self.dirty
+            && let Err(e) = self.save_metadata()
+        {
+            log::warn!("Failed to flush metadata on drop: {}", e);
         }
     }
 }

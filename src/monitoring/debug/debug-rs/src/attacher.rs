@@ -103,10 +103,10 @@ impl FragmentAttacher {
         let env_path = format!("/proc/{}/environ", pid);
         if let Ok(data) = tokio::fs::read_to_string(&env_path).await {
             for env_var in data.split('\0') {
-                if let Some(fragment_id_env) = env_var.strip_prefix("PHANTOM_FRAGMENT_ID=") {
-                    if fragment_id_env == fragment_id {
-                        return true;
-                    }
+                if let Some(fragment_id_env) = env_var.strip_prefix("PHANTOM_FRAGMENT_ID=")
+                    && fragment_id_env == fragment_id
+                {
+                    return true;
                 }
             }
         }

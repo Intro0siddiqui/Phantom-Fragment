@@ -168,12 +168,12 @@ impl ZygoteCommand {
         if self.exec_path.len() > MAX_PATH_LEN {
             return Err(PhantomError::InvalidInput("exec_path too long".to_string()));
         }
-        if let Some(rootfs) = &self.rootfs {
-            if rootfs.len() > MAX_PATH_LEN {
-                return Err(PhantomError::InvalidInput(
-                    "rootfs path too long".to_string(),
-                ));
-            }
+        if let Some(rootfs) = &self.rootfs
+            && rootfs.len() > MAX_PATH_LEN
+        {
+            return Err(PhantomError::InvalidInput(
+                "rootfs path too long".to_string(),
+            ));
         }
         if self.cwd.len() > MAX_PATH_LEN {
             return Err(PhantomError::InvalidInput("cwd too long".to_string()));
@@ -416,9 +416,7 @@ impl ZygotePool {
             }
             WaitStatus::Stopped(_, sig) => ((sig as i32) << 8) | 0x7f,
             WaitStatus::Continued(_) => 0xffff,
-            WaitStatus::PtraceEvent(_, sig, event) => {
-                ((event as i32) << 16) | ((sig as i32) << 8) | 0x7f
-            }
+            WaitStatus::PtraceEvent(_, sig, event) => (event << 16) | ((sig as i32) << 8) | 0x7f,
             WaitStatus::PtraceSyscall(_) => ((libc::SIGTRAP | 0x80) << 8) | 0x7f,
             WaitStatus::StillAlive => 0,
         }

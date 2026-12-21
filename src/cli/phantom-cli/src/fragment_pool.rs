@@ -594,17 +594,17 @@ impl FragmentPool {
         let paths = PhantomPaths::new();
         let pools_dir = paths.fragment_pools();
 
-        if pools_dir.exists() {
-            if let Ok(entries) = fs::read_dir(&pools_dir) {
-                for entry in entries.flatten() {
-                    let entry_path = entry.path();
-                    if entry_path.is_dir() {
-                        let lock_path = pool_lock_path(&entry_path);
-                        let _lock = PoolLock::acquire(&lock_path)?;
-                        fs::remove_dir_all(&entry_path).with_context(|| {
-                            format!("Failed to remove fragment pool: {:?}", entry_path)
-                        })?;
-                    }
+        if pools_dir.exists()
+            && let Ok(entries) = fs::read_dir(&pools_dir)
+        {
+            for entry in entries.flatten() {
+                let entry_path = entry.path();
+                if entry_path.is_dir() {
+                    let lock_path = pool_lock_path(&entry_path);
+                    let _lock = PoolLock::acquire(&lock_path)?;
+                    fs::remove_dir_all(&entry_path).with_context(|| {
+                        format!("Failed to remove fragment pool: {:?}", entry_path)
+                    })?;
                 }
             }
         }

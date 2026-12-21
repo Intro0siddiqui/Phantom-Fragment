@@ -107,6 +107,19 @@ jobs:
         with:
           tool: cargo-nextest@0.9.150
 
+      # Ubuntu 24.04 runners restrict unprivileged user namespaces via AppArmor
+      # (`kernel.apparmor_restrict_unprivileged_userns=1`), which blocks the
+      # warm daemon's `unshare(CLONE_NEWUSER)` / `mount(2)` / `chroot(2)` in
+      # `phantom::daemon::tests`. Lift that restriction for the test job.
+      - name: Enable unprivileged user namespaces
+        run: |
+          if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ]; then
+            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
+          fi
+          if [ -f /proc/sys/kernel/unprivileged_userns_clone ]; then
+            sudo sysctl -w kernel.unprivileged_userns_clone=1
+          fi
+
       # `.config/nextest.toml` caps every test with slow-timeout/terminate-after,
       # so the known zygote-pool hangs fail the job instead of hanging it.
       # `--no-fail-fast` makes sure one failure does not hide the rest.

@@ -117,11 +117,11 @@ impl NetworkManager {
         while let Some(link) = links.try_next().await? {
             let mut found = false;
             for nla in &link.attributes {
-                if let LinkAttribute::IfName(n) = nla {
-                    if n == name {
-                        found = true;
-                        break;
-                    }
+                if let LinkAttribute::IfName(n) = nla
+                    && n == name
+                {
+                    found = true;
+                    break;
                 }
             }
 
@@ -143,11 +143,11 @@ impl NetworkManager {
         while let Some(link) = links.try_next().await? {
             let mut found = false;
             for nla in &link.attributes {
-                if let LinkAttribute::IfName(n) = nla {
-                    if n == interface {
-                        found = true;
-                        break;
-                    }
+                if let LinkAttribute::IfName(n) = nla
+                    && n == interface
+                {
+                    found = true;
+                    break;
                 }
             }
 

@@ -66,10 +66,10 @@ pub fn check_image_dependencies(image: &str, registry: &FragmentRegistry) -> Res
     let mut dependents = Vec::new();
 
     for fragment in registry.list() {
-        if let Some(fragment_image) = &fragment.image {
-            if fragment_image == image {
-                dependents.push(fragment.name.clone());
-            }
+        if let Some(fragment_image) = &fragment.image
+            && fragment_image == image
+        {
+            dependents.push(fragment.name.clone());
         }
     }
 
@@ -258,45 +258,44 @@ pub fn exec(ctx: CommandContext, args: DeleteArgs) -> anyhow::Result<()> {
     }
 
     // Check if rootfs is mounted before attempting removal
-    if should_remove_rootfs {
-        if let Some(ref rootfs) = rootfs_path {
-            if is_path_mounted(rootfs)? {
-                error_with_prefix(
-                    "Error:",
-                    &format!(
-                        "Cannot remove rootfs: '{}' is currently mounted",
-                        rootfs.display()
-                    ),
-                );
-                println!(
-                    "{} Use 'umount {}' to unmount before deletion",
-                    "ℹ".blue(),
-                    rootfs.display()
-                );
-                should_remove_rootfs = false;
-            }
-        }
+    if should_remove_rootfs
+        && let Some(ref rootfs) = rootfs_path
+        && is_path_mounted(rootfs)?
+    {
+        error_with_prefix(
+            "Error:",
+            &format!(
+                "Cannot remove rootfs: '{}' is currently mounted",
+                rootfs.display()
+            ),
+        );
+        println!(
+            "{} Use 'umount {}' to unmount before deletion",
+            "ℹ".blue(),
+            rootfs.display()
+        );
+        should_remove_rootfs = false;
     }
 
     // Show PID info and terminate if running
-    if let Some(pid) = fragment.pid {
-        if fragment.status == FragmentStatus::Running {
-            if pid > 0 && pid <= i32::MAX as u32 {
-                println!("  {} Terminating PID {}", "→".yellow(), pid);
-                match nix::sys::signal::kill(
-                    nix::unistd::Pid::from_raw(pid as i32),
-                    nix::sys::signal::Signal::SIGKILL,
-                ) {
-                    Ok(_) => {}
-                    Err(nix::errno::Errno::ESRCH) => {}
-                    Err(e) => warn(&format!("Failed to kill PID {}: {}", pid, e)),
-                }
-            } else {
-                warn(&format!(
-                    "Invalid PID {} for fragment '{}', skipping kill",
-                    pid, name
-                ));
+    if let Some(pid) = fragment.pid
+        && fragment.status == FragmentStatus::Running
+    {
+        if pid > 0 && pid <= i32::MAX as u32 {
+            println!("  {} Terminating PID {}", "→".yellow(), pid);
+            match nix::sys::signal::kill(
+                nix::unistd::Pid::from_raw(pid as i32),
+                nix::sys::signal::Signal::SIGKILL,
+            ) {
+                Ok(_) => {}
+                Err(nix::errno::Errno::ESRCH) => {}
+                Err(e) => warn(&format!("Failed to kill PID {}: {}", pid, e)),
             }
+        } else {
+            warn(&format!(
+                "Invalid PID {} for fragment '{}', skipping kill",
+                pid, name
+            ));
         }
     }
 

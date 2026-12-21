@@ -392,45 +392,41 @@ impl DebugInspector {
         if let Ok(all_procs) = procfs::process::all_processes() {
             for proc_result in all_procs.flatten() {
                 let mut matched = false;
-                if let Ok(stat) = proc_result.stat() {
-                    if stat.comm.contains("zygote") || stat.comm.contains("phantom-zygote") {
-                        matched = true;
-                        total += 1;
-                        let clock_ticks = procfs::ticks_per_second() as f64;
-                        let cpu_time = (stat.utime + stat.stime) as f64 / clock_ticks;
-                        if cpu_time < 1.0 {
-                            available += 1;
-                        }
+                if let Ok(stat) = proc_result.stat()
+                    && (stat.comm.contains("zygote") || stat.comm.contains("phantom-zygote"))
+                {
+                    matched = true;
+                    total += 1;
+                    let clock_ticks = procfs::ticks_per_second() as f64;
+                    let cpu_time = (stat.utime + stat.stime) as f64 / clock_ticks;
+                    if cpu_time < 1.0 {
+                        available += 1;
                     }
                 }
 
                 // Also check environment for zygote markers if not already counted via comm
-                if !matched {
-                    if let Ok(environ) = proc_result.environ() {
-                        if let Some(val) = environ.get(&std::ffi::OsString::from("PHANTOM_ZYGOTE"))
-                        {
-                            total += 1;
-                            if val.to_string_lossy() == "available"
-                                || val.to_string_lossy() == "idle"
-                            {
-                                available += 1;
-                            }
-                        }
+                if !matched
+                    && let Ok(environ) = proc_result.environ()
+                    && let Some(val) = environ.get(&std::ffi::OsString::from("PHANTOM_ZYGOTE"))
+                {
+                    total += 1;
+                    if val.to_string_lossy() == "available" || val.to_string_lossy() == "idle" {
+                        available += 1;
                     }
                 }
             }
         }
 
         // Also try to read from zygote status file if it exists
-        if total == 0 {
-            if let Ok(content) = std::fs::read_to_string("/tmp/phantom-zygote-pool.status") {
-                for line in content.lines() {
-                    if let Some((key, value)) = line.split_once('=') {
-                        match key.trim() {
-                            "total" => total = value.trim().parse().unwrap_or(0),
-                            "available" => available = value.trim().parse().unwrap_or(0),
-                            _ => {}
-                        }
+        if total == 0
+            && let Ok(content) = std::fs::read_to_string("/tmp/phantom-zygote-pool.status")
+        {
+            for line in content.lines() {
+                if let Some((key, value)) = line.split_once('=') {
+                    match key.trim() {
+                        "total" => total = value.trim().parse().unwrap_or(0),
+                        "available" => available = value.trim().parse().unwrap_or(0),
+                        _ => {}
                     }
                 }
             }

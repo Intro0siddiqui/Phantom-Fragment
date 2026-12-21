@@ -84,25 +84,23 @@ impl FragmentProfiler {
             .map_err(|e| DebugError::SystemCall(format!("failed to read processes: {}", e)))?;
 
         for proc in all_procs.flatten() {
-            if let Ok(cmdline) = proc.cmdline() {
-                if cmdline.iter().any(|arg| arg.contains(fragment_id)) {
-                    return Ok(proc.pid);
-                }
+            if let Ok(cmdline) = proc.cmdline()
+                && cmdline.iter().any(|arg| arg.contains(fragment_id))
+            {
+                return Ok(proc.pid);
             }
 
-            if let Ok(comm) = proc.stat().map(|s| s.comm) {
-                if comm.contains(fragment_id) {
-                    return Ok(proc.pid);
-                }
+            if let Ok(comm) = proc.stat().map(|s| s.comm)
+                && comm.contains(fragment_id)
+            {
+                return Ok(proc.pid);
             }
 
-            if let Ok(environ) = proc.environ() {
-                if let Some(frag_id) = environ.get(&std::ffi::OsString::from("PHANTOM_FRAGMENT_ID"))
-                {
-                    if frag_id.to_string_lossy() == fragment_id {
-                        return Ok(proc.pid);
-                    }
-                }
+            if let Ok(environ) = proc.environ()
+                && let Some(frag_id) = environ.get(&std::ffi::OsString::from("PHANTOM_FRAGMENT_ID"))
+                && frag_id.to_string_lossy() == fragment_id
+            {
+                return Ok(proc.pid);
             }
         }
 

@@ -374,10 +374,10 @@ pub struct LayerRefStats {
 
 impl Drop for BlobStore {
     fn drop(&mut self) {
-        if self.dirty {
-            if let Err(e) = self.save_refs() {
-                log::warn!("Failed to save layer refs on drop: {}", e);
-            }
+        if self.dirty
+            && let Err(e) = self.save_refs()
+        {
+            log::warn!("Failed to save layer refs on drop: {}", e);
         }
     }
 }
