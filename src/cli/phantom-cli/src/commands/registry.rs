@@ -605,34 +605,7 @@ async fn save_registry_credentials(name: &str, username: &str, password: &str) -
         std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700))?;
     }
 
-    // Generate/retrieve master key from system keyring on a blocking thread
-    // to avoid keyring 3 async-secret-service + tokio current_thread deadlock
-    let keyring_entry = format!("phantom-fragment-{}", name);
-    let master_key = tokio::task::spawn_blocking(move || -> Result<String> {
-        let entry = keyring::Entry::new("phantom-fragment", &keyring_entry).map_err(|e| {
-            anyhow::anyhow!("System keyring unavailable and no secure fallback: {}", e)
-        })?;
-        match entry.get_password() {
-            Ok(key) => Ok(key),
-            Err(keyring::Error::NoEntry) => {
-                // Generate new key
-                let mut key_bytes = [0u8; 32];
-                AeadOsRng.fill_bytes(&mut key_bytes);
-                use base64::{Engine as _, engine::general_purpose::STANDARD};
-                let new_key = STANDARD.encode(key_bytes);
-                entry
-                    .set_password(&new_key)
-                    .map_err(|e| anyhow::anyhow!("Failed to store master key in keyring: {}", e))?;
-                Ok(new_key)
-            }
-            Err(e) => Err(anyhow::anyhow!(
-                "Failed to read master key from keyring: {}",
-                e
-            )),
-        }
-    })
-    .await
-    .map_err(|e| anyhow::anyhow!("Keyring task failed: {}", e))??;
+    let master_key = get_or_create_master_key(name, &config_dir)?;
 
     // Derive AES key from master key using SHA-256
     use sha2::{Digest, Sha256};
@@ -846,4 +819,103 @@ async fn search_registry(registry: &str, query: &str, limit: usize) -> Result<Ve
     }
 
     Ok(results)
+}
+
+/// Retrieve or create the 32-byte base64 master key for encrypting registry
+/// credentials, without pulling in a D-Bus client stack:
+/// 1. `PHANTOM_REGISTRY_KEY` env var (for CI / automation).
+/// 2. Desktop Secret Service via `secret-tool` CLI (stdin/stdout, zero crates).
+/// 3. `0o600` local keyfile inside the `0o700` credentials directory (headless fallback).
+fn get_or_create_master_key(name: &str, config_dir: &std::path::Path) -> Result<String> {
+    use aes_gcm::aead::OsRng as AeadOsRng;
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use rand::RngCore;
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    if let Ok(env_key) = std::env::var("PHANTOM_REGISTRY_KEY")
+        && !env_key.trim().is_empty()
+    {
+        return Ok(env_key.trim().to_string());
+    }
+
+    // Try desktop Secret Service via `secret-tool` (GNOME Keyring / KWallet).
+    if let Ok(out) = Command::new("secret-tool")
+        .args(["lookup", "service", "phantom-fragment", "registry", name])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        && out.status.success()
+    {
+        let existing = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !existing.is_empty() {
+            return Ok(existing);
+        }
+    }
+
+    let safe_name: String = name
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let keyfile_path = config_dir.join(format!("master-{}.key", safe_name));
+
+    if let Ok(existing) = std::fs::read_to_string(&keyfile_path) {
+        let trimmed = existing.trim();
+        if !trimmed.is_empty() {
+            return Ok(trimmed.to_string());
+        }
+    }
+
+    let mut key_bytes = [0u8; 32];
+    AeadOsRng.fill_bytes(&mut key_bytes);
+    let new_key = STANDARD.encode(key_bytes);
+
+    // Try storing in `secret-tool` over stdin so the secret never appears in argv.
+    let label = format!("Phantom Fragment ({})", name);
+    if let Ok(mut child) = Command::new("secret-tool")
+        .args([
+            "store",
+            "--label",
+            &label,
+            "service",
+            "phantom-fragment",
+            "registry",
+            name,
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        let wrote = child
+            .stdin
+            .take()
+            .is_some_and(|mut stdin| stdin.write_all(new_key.as_bytes()).is_ok());
+        if wrote && child.wait().is_ok_and(|s| s.success()) {
+            return Ok(new_key);
+        }
+    }
+
+    log::warn!(
+        "No desktop Secret Service (secret-tool) available; storing registry master key in 0600 file {}",
+        keyfile_path.display()
+    );
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts
+        .open(&keyfile_path)
+        .with_context(|| format!("Failed to create master keyfile {}", keyfile_path.display()))?;
+    file.write_all(new_key.as_bytes())?;
+    Ok(new_key)
 }

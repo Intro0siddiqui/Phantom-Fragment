@@ -19,10 +19,11 @@ memory-rs = { path = "../../../memory/discipline/memory-rs" }
 nix = { version = "0.31", features = ["process", "fs"] }
 libc = "0.2"
 log = "0.4"
-wasm-rs = { path = "../../wasm-rs" }
+wasm-rs = { path = "../../wasm-rs", optional = true }
 
 [features]
 default = ["numa"]
 numa = []
+wasm = ["dep:wasm-rs"]
 
 [dev-dependencies]

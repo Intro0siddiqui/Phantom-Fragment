@@ -437,6 +437,7 @@ impl AdaptiveEngine {
         }
     }
 
+    #[cfg(feature = "wasm")]
     fn spawn_wasm(
         &self,
         command: &str,
@@ -487,6 +488,18 @@ impl AdaptiveEngine {
                 e
             ))),
         }
+    }
+
+    #[cfg(not(feature = "wasm"))]
+    fn spawn_wasm(
+        &self,
+        _command: &str,
+        _hardware: Option<&HardwareProfile>,
+        _security_policy: Option<&SecurityPolicy>,
+    ) -> Result<SpawnOutcome, PhantomError> {
+        Err(PhantomError::Internal(
+            "WASM execution mode requires building with --features wasm".to_string(),
+        ))
     }
 
     fn exec_command(&self, command: &str) {
