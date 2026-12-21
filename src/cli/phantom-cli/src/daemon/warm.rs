@@ -854,12 +854,8 @@ impl MotherSetup {
 /// launcher. `close_range(2)` is one syscall; the loop is a fallback for
 /// kernels older than 5.9.
 fn close_inherited_fds(keep: RawFd) {
-    let first = (keep + 1).max(3) as libc::c_uint;
-
-    // SAFETY: close_range takes two inclusive bounds and flags; closing every
-    // fd in the range is exactly the intent here.
-    let ret = unsafe { libc::syscall(libc::SYS_close_range, first, libc::c_uint::MAX, 0) };
-    if ret == 0 {
+    let first = (keep + 1).max(3) as u32;
+    if kernel_rs::close_range_from(first).is_ok() {
         return;
     }
 
@@ -869,10 +865,7 @@ fn close_inherited_fds(keep: RawFd) {
     };
 
     for fd in (keep + 1)..max {
-        // SAFETY: closing an fd that may not be open is harmless (EBADF).
-        unsafe {
-            libc::close(fd);
-        }
+        let _ = nix::unistd::close(fd);
     }
 }
 
@@ -886,7 +879,7 @@ fn sandbox_mother(config: &DaemonConfig, setup: &MotherSetup) -> ! {
     if let Err(e) = prepare_namespaces(setup) {
         log::error!("warm mother: namespace setup failed: {:#}", e);
         // Fail closed: never serve a request without the sandbox.
-        unsafe { libc::_exit(127) };
+        kernel_rs::exit_raw(127);
     }
 
     // `CLONE_NEWPID` only applies to children, so the process that mounts
@@ -900,17 +893,14 @@ fn sandbox_mother(config: &DaemonConfig, setup: &MotherSetup) -> ! {
             // Do not use PR_SET_PDEATHSIG from multithreaded caller.
             if let Err(e) = enter_root(config, setup) {
                 log::error!("warm mother: entering the rootfs failed: {:#}", e);
-                unsafe { libc::_exit(127) };
+                kernel_rs::exit_raw(127);
             }
             mother_loop(MOTHER_SOCKET_FD)
         }
         Ok(ForkResult::Parent { child }) => {
             // The supervisor is not the server: it must not keep the protocol
             // channel open, or the daemon would never see EOF.
-            // SAFETY: this process owns its copy of the descriptor.
-            unsafe {
-                libc::close(MOTHER_SOCKET_FD);
-            }
+            let _ = nix::unistd::close(MOTHER_SOCKET_FD);
             let code = loop {
                 match nix::sys::wait::waitpid(child, None) {
                     Ok(nix::sys::wait::WaitStatus::Exited(_, code)) => break code,
@@ -920,12 +910,11 @@ fn sandbox_mother(config: &DaemonConfig, setup: &MotherSetup) -> ! {
                     Err(_) => break 127,
                 }
             };
-            // SAFETY: exiting with the child's status; nothing to unwind.
-            unsafe { libc::_exit(code) };
+            kernel_rs::exit_raw(code);
         }
         Err(e) => {
             log::error!("warm mother: fork failed: {}", e);
-            unsafe { libc::_exit(127) };
+            kernel_rs::exit_raw(127);
         }
     }
 }
@@ -1030,15 +1019,14 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
     // overlay's merged directory, so anything the mother or its children write
     // lands in the per-mother upper instead of the shared image. This has to
     // happen before chroot(2), because after it the image path is unreachable.
-    if let Some(layer) = &setup.layer {
-        // SAFETY: inside the new user+mount namespaces, holding CAP_SYS_ADMIN.
-        if let Err(step) = unsafe { layer.mount_child() } {
-            anyhow::bail!(
-                "warm mother: {} failed: {}",
-                step,
-                std::io::Error::last_os_error()
-            );
-        }
+    if let Some(layer) = &setup.layer
+        && let Err(step) = layer.mount_child()
+    {
+        anyhow::bail!(
+            "warm mother: {} failed: {}",
+            step,
+            std::io::Error::last_os_error()
+        );
     }
 
     let root = match &setup.layer {
@@ -1056,29 +1044,19 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
     // A read-only profile got the image bind-mounted read-only. Sealing must
     // happen before the root switch, while the merged path still resolves on
     // the host side.
-    if let Some(layer) = &setup.layer {
-        // SAFETY: remounts the bind mount created by `mount_child`.
-        if let Err(step) = unsafe { layer.seal_read_only() } {
-            anyhow::bail!(
-                "warm mother: {} failed: {}",
-                step,
-                std::io::Error::last_os_error()
-            );
-        }
-    }
-
-    // Enter the image. Everything from here on runs inside the rootfs.
-    // SAFETY: chroot(2) with a valid C string prepared in the parent.
-    if unsafe { libc::chroot(root.as_ptr()) } != 0 {
+    if let Some(layer) = &setup.layer
+        && let Err(step) = layer.seal_read_only()
+    {
         anyhow::bail!(
-            "chroot({}) failed: {}",
-            config.rootfs_path.display(),
+            "warm mother: {} failed: {}",
+            step,
             std::io::Error::last_os_error()
         );
     }
 
-    if let Err(e) = nix::unistd::chdir(c"/") {
-        anyhow::bail!("chdir(/) failed: {}", e);
+    // Enter the image. Everything from here on runs inside the rootfs.
+    if let Err(step) = kernel_rs::chroot_chdir(root) {
+        anyhow::bail!("{}({}) failed", step, config.rootfs_path.display());
     }
 
     // procfs: a cold fragment mounts it, so a warm one must too. Without it
@@ -1169,7 +1147,7 @@ fn mother_loop(mother_fd: RawFd) -> ! {
             let mut fds: Vec<RawFd> = Vec::new();
             let msg = match read_message_with_fds(&stream, &mut fds) {
                 Ok(msg) => msg,
-                Err(_) => unsafe { libc::_exit(127) },
+                Err(_) => kernel_rs::exit_raw(127),
             };
             (msg, fds)
         };
@@ -1212,7 +1190,7 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                 )),
             };
             if write_exec_response_with_id(&mut stream, &response, None).is_err() {
-                unsafe { libc::_exit(127) };
+                kernel_rs::exit_raw(127);
             }
             close_fds(&fds);
             continue;
@@ -1235,7 +1213,7 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                     error: Some(e.to_string()),
                 };
                 if write_exec_response_with_id(&mut stream, &response, parsed_req_id).is_err() {
-                    unsafe { libc::_exit(127) };
+                    kernel_rs::exit_raw(127);
                 }
                 close_fds(&fds);
                 continue;
@@ -1257,8 +1235,7 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                     let _ = kill(child, signal);
                 }
                 if request.session.is_some() {
-                    let pidfd =
-                        unsafe { libc::syscall(libc::SYS_pidfd_open, child.as_raw(), 0) as RawFd };
+                    let pidfd = kernel_rs::pidfd_open(child.as_raw(), 0).ok();
                     let started = ExecResponse {
                         exit_code: 0,
                         pid: child.as_raw() as u32,
@@ -1266,13 +1243,14 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                     };
                     let started_payload = encode_exec_response_with_id(&started, req_id);
                     let started_msg = Message::new(MessageType::ExecResponse, started_payload);
-                    let fds_to_send = if pidfd >= 0 { vec![pidfd] } else { vec![] };
+                    let fds_to_send = pidfd
+                        .as_ref()
+                        .map(|fd| vec![fd.as_raw_fd()])
+                        .unwrap_or_default();
                     let write_res = write_message_with_fds(&stream, &started_msg, &fds_to_send);
-                    if pidfd >= 0 {
-                        unsafe { libc::close(pidfd) };
-                    }
+                    drop(pidfd);
                     if write_res.is_err() {
-                        unsafe { libc::_exit(127) };
+                        kernel_rs::exit_raw(127);
                     }
                 }
                 let exit_code = wait_for_child_interruptible(
@@ -1289,7 +1267,7 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                 };
                 let w_res = write_exec_response_with_id(&mut stream, &response, req_id);
                 if w_res.is_err() {
-                    unsafe { libc::_exit(127) };
+                    kernel_rs::exit_raw(127);
                 }
             }
             Err(e) => {
@@ -1303,7 +1281,7 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                     error: Some(format!("mother fork failed: {}", e)),
                 };
                 if write_exec_response_with_id(&mut stream, &response, req_id).is_err() {
-                    unsafe { libc::_exit(127) };
+                    kernel_rs::exit_raw(127);
                 }
             }
         }
@@ -1333,7 +1311,7 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
         // setsid makes it a session leader; TIOCSCTTY then claims the slave.
         if libc::isatty(libc::STDIN_FILENO) == 1 {
             libc::setsid();
-            libc::ioctl(libc::STDIN_FILENO, libc::TIOCSCTTY, 0);
+            let _ = kernel_rs::tty_set_ctty(libc::STDIN_FILENO);
         }
 
         // The profile name is a daemon-only carrier; it must not leak into the
@@ -1343,18 +1321,17 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
 
     if let Some(ref cwd) = request.cwd {
         let Ok(c_cwd) = CString::new(cwd.as_str()) else {
-            unsafe { libc::_exit(127) };
+            kernel_rs::exit_raw(127);
         };
-        // SAFETY: chdir(2) with a valid C string.
-        if unsafe { libc::chdir(c_cwd.as_ptr()) } != 0 {
-            unsafe { libc::_exit(127) };
+        if nix::unistd::chdir(c_cwd.as_c_str()).is_err() {
+            kernel_rs::exit_raw(127);
         }
     }
 
     for (key, val) in &request.env {
         let (Ok(c_key), Ok(c_val)) = (CString::new(key.as_str()), CString::new(val.as_str()))
         else {
-            unsafe { libc::_exit(127) };
+            kernel_rs::exit_raw(127);
         };
         // SAFETY: setenv(3) with valid NUL-terminated strings; overwrite = 1.
         unsafe {
@@ -1364,7 +1341,7 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
 
     let c_cmd = match CString::new(request.command.as_str()) {
         Ok(cmd) => cmd,
-        Err(_) => unsafe { libc::_exit(127) },
+        Err(_) => kernel_rs::exit_raw(127),
     };
 
     let mut c_args: Vec<CString> = Vec::with_capacity(request.args.len() + 1);
@@ -1372,13 +1349,12 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
     for arg in &request.args {
         match CString::new(arg.as_str()) {
             Ok(c_arg) => c_args.push(c_arg),
-            Err(_) => unsafe { libc::_exit(127) },
+            Err(_) => kernel_rs::exit_raw(127),
         }
     }
 
-    // SAFETY: execvp(3) with a valid argv; it only returns on failure.
     let _ = execvp(&c_cmd, &c_args);
-    unsafe { libc::_exit(127) }
+    kernel_rs::exit_raw(127)
 }
 
 /// Wait for the child while staying responsive to a `Signal` frame.
@@ -1400,11 +1376,7 @@ fn wait_for_child_interruptible(
     // readable exactly when the child exits, so poll can block until either the
     // child is gone or the client sends a signal frame. Kernels before 5.3 have
     // no pidfd_open; there the old cadence remains as a fallback.
-    // SAFETY: pidfd_open(2) takes (pid, flags); if >= 0 it returns a new owned fd.
-    let pidfd = unsafe {
-        let raw = libc::syscall(libc::SYS_pidfd_open, child.as_raw(), 0) as RawFd;
-        (raw >= 0).then(|| OwnedFd::from_raw_fd(raw))
-    };
+    let pidfd = kernel_rs::pidfd_open(child.as_raw(), 0).ok();
     wait_for_child_with_pidfd(
         child,
         stream,
@@ -3245,15 +3217,7 @@ fn run_attached_client_relay(
                         if msg.payload.len() >= 4 {
                             let rows = u16::from_le_bytes([msg.payload[0], msg.payload[1]]);
                             let cols = u16::from_le_bytes([msg.payload[2], msg.payload[3]]);
-                            let ws = libc::winsize {
-                                ws_row: rows,
-                                ws_col: cols,
-                                ws_xpixel: 0,
-                                ws_ypixel: 0,
-                            };
-                            unsafe {
-                                libc::ioctl(master_fd, libc::TIOCSWINSZ, &ws);
-                            }
+                            let _ = kernel_rs::tty_set_winsize(master_fd, rows, cols);
                             if command_pid_is_host && command_pid > 0 {
                                 let _ = kill(Pid::from_raw(command_pid as i32), Signal::SIGWINCH);
                             }
@@ -3843,21 +3807,19 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i
     let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());
 
     let mut buf = [0u8; 4096];
-    let mut last_ws: libc::winsize = unsafe { std::mem::zeroed() };
+    let mut last_ws: (u16, u16) = (0, 0);
 
-    let check_winsize = |ctrl: &UnixStream, lws: &mut libc::winsize| {
-        if is_tty {
-            let mut ws: libc::winsize = unsafe { std::mem::zeroed() };
-            if unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws) } == 0
-                && (ws.ws_row != lws.ws_row || ws.ws_col != lws.ws_col)
-            {
-                *lws = ws;
-                let mut payload = Vec::with_capacity(4);
-                payload.extend_from_slice(&ws.ws_row.to_le_bytes());
-                payload.extend_from_slice(&ws.ws_col.to_le_bytes());
-                let msg = Message::new(MessageType::Resize, payload);
-                let _ = write_message(&mut (&*ctrl), &msg);
-            }
+    let check_winsize = |ctrl: &UnixStream, lws: &mut (u16, u16)| {
+        if is_tty
+            && let Ok((rows, cols)) = kernel_rs::tty_get_winsize(libc::STDIN_FILENO)
+            && (rows, cols) != *lws
+        {
+            *lws = (rows, cols);
+            let mut payload = Vec::with_capacity(4);
+            payload.extend_from_slice(&rows.to_le_bytes());
+            payload.extend_from_slice(&cols.to_le_bytes());
+            let msg = Message::new(MessageType::Resize, payload);
+            let _ = write_message(&mut (&*ctrl), &msg);
         }
     };
 

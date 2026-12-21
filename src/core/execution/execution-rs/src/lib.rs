@@ -511,14 +511,14 @@ impl AdaptiveEngine {
             Some(p) => CString::new(p).unwrap_or_else(|_| {
                 let _ =
                     nix::unistd::write(std::io::stderr(), b"Invalid command: contains null byte\n");
-                unsafe { libc::_exit(1) };
+                kernel_rs::exit_raw(1);
             }),
             None => {
                 let _ = nix::unistd::write(
                     std::io::stderr(),
                     b"Empty command provided to exec_command\n",
                 );
-                unsafe { libc::_exit(1) };
+                kernel_rs::exit_raw(1);
             }
         };
 
@@ -529,7 +529,7 @@ impl AdaptiveEngine {
                         std::io::stderr(),
                         b"Invalid argument: contains null byte\n",
                     );
-                    unsafe { libc::_exit(1) };
+                    kernel_rs::exit_raw(1);
                 })
             }))
             .collect();
@@ -540,7 +540,7 @@ impl AdaptiveEngine {
                     std::io::stderr(),
                     b"execvp failed (hint: use 'phantom run <image> <command>' to execute commands)\n",
                 );
-                unsafe { libc::_exit(127) };
+                kernel_rs::exit_raw(127);
             }
             Ok(_) => unreachable!("execvp should never return on success"),
         }

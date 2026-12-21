@@ -51,6 +51,7 @@ health-rs = { path = "../../monitoring/health/health-rs" }
 metrics-rs = { path = "../../monitoring/metrics/metrics-rs" }
 security-rs = { path = "../../security/orchestration/security-rs" }
 bpf-lsm-rs = { path = "../../security/bpf-lsm/bpf-lsm-rs", features = ["interactive"] }
+kernel-rs = { path = "../../core/kernel-rs" }
 zygote-rs = { path = "../../core/zygote-rs" }
 memory-rs = { path = "../../memory/discipline/memory-rs" }
 network-rs = { path = "../../core/network-rs" }

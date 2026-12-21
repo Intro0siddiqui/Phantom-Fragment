@@ -8,6 +8,7 @@ mod engine;
 mod fragment_pool;
 mod fragment_registry;
 mod io_utils;
+#[deny(unsafe_code)]
 mod layer;
 mod permission_prompt;
 pub mod session;

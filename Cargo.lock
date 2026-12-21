@@ -1294,6 +1294,7 @@ dependencies = [
  "bpf-lsm-rs",
  "capabilities-rs",
  "cgroups-rs",
+ "kernel-rs",
  "landlock-rs",
  "libc",
  "log",
@@ -2117,6 +2118,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "kernel-rs"
+version = "3.1.0"
+
+[[package]]
 name = "landlock"
 version = "0.4.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2425,7 +2430,7 @@ version = "3.1.0"
 dependencies = [
  "anyhow",
  "futures",
- "libc",
+ "kernel-rs",
  "log",
  "netlink-packet-route",
  "nix 0.31.3",
@@ -2702,6 +2707,7 @@ dependencies = [
  "health-rs",
  "image-puller",
  "image-store-rs",
+ "kernel-rs",
  "landlock-rs",
  "libc",
  "log",

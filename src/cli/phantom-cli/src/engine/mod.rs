@@ -4,6 +4,7 @@
 //! cold executor. `native` is the one-shot sandbox used for image runs.
 
 pub(crate) mod native;
+#[deny(unsafe_code)]
 pub(crate) mod sandbox;
 
 use clap::ValueEnum;

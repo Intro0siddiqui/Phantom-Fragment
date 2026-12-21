@@ -8,6 +8,7 @@ serde = { version = "1.0", features = ["derive"] }
 types-rs = { path = "../../types/types-rs" }
 security-rs = { path = "../../../security/orchestration/security-rs" }
 policy-dsl-rs = { path = "../../../security/policy-dsl-rs" }
+kernel-rs = { path = "../../kernel-rs" }
 zygote-rs = { path = "../../zygote-rs" }
 bpf-lsm-rs = { path = "../../../security/bpf-lsm/bpf-lsm-rs", features = ["interactive"] }
 cgroups-rs = { path = "../../../security/cgroups-rs" }

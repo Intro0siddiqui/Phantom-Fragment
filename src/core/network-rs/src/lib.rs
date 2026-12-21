@@ -1,3 +1,4 @@
+#![deny(unsafe_code)]
 //! Network Management
 //!
 //! Handles network namespace isolation and configuration.
@@ -36,47 +37,15 @@ impl NetworkNamespace {
         }
     }
 
-    /// Bring up the loopback interface using raw libc ioctl syscalls.
+    /// Bring up the loopback interface using the zero-libc Zig kernel primitive.
     ///
     /// Async-signal-safe: allocates nothing, spawns no threads, and creates no
     /// Tokio runtime, making it safe to call inside a post-fork child process.
     fn bring_up_loopback() -> Result<()> {
         #[cfg(target_os = "linux")]
         {
-            const SIOCGIFFLAGS: libc::c_ulong = 0x8913;
-            const SIOCSIFFLAGS: libc::c_ulong = 0x8914;
-
-            // SAFETY: `ifr` is zero-initialized and `"lo"` fits in IFNAMSIZ (16).
-            unsafe {
-                let fd = libc::socket(libc::AF_INET, libc::SOCK_DGRAM | libc::SOCK_CLOEXEC, 0);
-                if fd < 0 {
-                    return Err(anyhow!(
-                        "socket(AF_INET) failed: errno {}",
-                        std::io::Error::last_os_error().raw_os_error().unwrap_or(0)
-                    ));
-                }
-
-                let mut ifr: libc::ifreq = std::mem::zeroed();
-                ifr.ifr_name[0] = b'l' as libc::c_char;
-                ifr.ifr_name[1] = b'o' as libc::c_char;
-
-                if libc::ioctl(fd, SIOCGIFFLAGS as _, &mut ifr) < 0 {
-                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                    libc::close(fd);
-                    return Err(anyhow!("ioctl(SIOCGIFFLAGS, lo) failed: errno {}", err));
-                }
-
-                ifr.ifr_ifru.ifru_flags |= libc::IFF_UP as libc::c_short;
-
-                if libc::ioctl(fd, SIOCSIFFLAGS as _, &ifr) < 0 {
-                    let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
-                    libc::close(fd);
-                    return Err(anyhow!("ioctl(SIOCSIFFLAGS, lo) failed: errno {}", err));
-                }
-
-                libc::close(fd);
-            }
-            Ok(())
+            kernel_rs::bring_up_loopback()
+                .map_err(|errno| anyhow!("bring_up_loopback(lo) failed: errno {}", errno))
         }
         #[cfg(not(target_os = "linux"))]
         {

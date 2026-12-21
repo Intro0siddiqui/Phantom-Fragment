@@ -6,7 +6,7 @@ edition.workspace = true
 [dependencies]
 anyhow = { workspace = true }
 log = { workspace = true }
-libc = "0.2"
+kernel-rs = { path = "../kernel-rs" }
 nix = { version = "0.31", features = ["sched", "mount"] }
 futures = "0.3"
 rtnetlink = "0.23"

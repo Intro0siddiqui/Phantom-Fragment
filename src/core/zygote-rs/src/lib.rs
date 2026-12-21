@@ -2,8 +2,20 @@
 //!
 //! Provides a pool of pre-forked processes that can receive commands
 //! via socketpair IPC for fast process execution.
+//!
+//! All parent-side pool state, liveness checks, and wire I/O live in safe
+//! Rust. Only the async-signal-safe post-fork child loop runs in Zig
+//! (`phantom_zygote_spawn_child`).
 
-use std::os::unix::io::RawFd;
+use std::io::{Read, Write};
+use std::os::unix::io::{AsRawFd, RawFd};
+use std::os::unix::net::UnixStream;
+use std::sync::Mutex;
+
+use nix::errno::Errno;
+use nix::sys::signal::{Signal, kill};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
+use nix::unistd::Pid;
 use types_rs::PhantomError;
 
 const ZYGOTE_POOL_MAX: usize = 32;
@@ -17,15 +29,7 @@ const MAX_ITEMS: usize = 255;
 const MIN_COMMAND_SIZE: usize = 17;
 
 unsafe extern "C" {
-    fn phantom_zygote_pool_create(size: usize) -> i32;
-    fn phantom_zygote_pool_destroy() -> i32;
-    fn phantom_zygote_pool_refill() -> i32;
-    fn phantom_zygote_pool_get() -> i32;
-    fn phantom_zygote_pool_put(pid: i32) -> i32;
-    fn phantom_zygote_pool_status() -> i32;
-    fn phantom_zygote_pool_size() -> i32;
-    fn phantom_zygote_get_socket(pid: i32) -> i32;
-    fn phantom_zygote_send_command(pid: i32, cmd_ptr: *const u8, cmd_len: usize) -> i32;
+    fn phantom_zygote_spawn_child(child_sock_fd: libc::c_int) -> libc::c_int;
 }
 
 /// Command to send to a zygote child process
@@ -292,14 +296,97 @@ pub fn decode_exit_status(status: i32) -> i32 {
     }
 }
 
-static ACTIVE_POOL_GEN: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+struct ZygoteSlot {
+    pid: i32,
+    stream: UnixStream,
+    in_use: bool,
+}
+
+fn spawn_slot() -> Result<ZygoteSlot, PhantomError> {
+    let (parent_stream, child_stream) = UnixStream::pair()
+        .map_err(|e| PhantomError::Internal(format!("Failed to create zygote socketpair: {e}")))?;
+
+    // SAFETY: `child_stream` is a valid open Unix stream fd owned by us until
+    // dropped on the next line. `phantom_zygote_spawn_child` clones a child
+    // that enters the async-signal-safe Zig command loop and returns its PID.
+    let pid = unsafe { phantom_zygote_spawn_child(child_stream.as_raw_fd()) };
+    drop(child_stream);
+
+    if pid <= 0 {
+        return Err(PhantomError::Internal(
+            "Failed to spawn zygote child process".into(),
+        ));
+    }
+
+    Ok(ZygoteSlot {
+        pid,
+        stream: parent_stream,
+        in_use: false,
+    })
+}
+
+fn retire_slot(slot: ZygoteSlot) {
+    let pid = Pid::from_raw(slot.pid);
+    drop(slot.stream);
+    let _ = kill(pid, Signal::SIGKILL);
+    while let Err(Errno::EINTR) = waitpid(pid, None) {}
+}
+
+/// Check whether `slots[idx]`'s zygote is still alive, reaping and clearing it
+/// if it has exited or disappeared.
+fn slot_alive(slots: &mut [Option<ZygoteSlot>], idx: usize) -> bool {
+    let Some(pid_raw) = slots[idx].as_ref().map(|s| s.pid) else {
+        return false;
+    };
+    let pid = Pid::from_raw(pid_raw);
+    loop {
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => return true,
+            Ok(_) => {
+                // Already exited and reaped here; drop closes the socket.
+                slots[idx] = None;
+                return false;
+            }
+            Err(Errno::EINTR) => continue,
+            Err(_) => {
+                // ECHILD: reaped elsewhere or not our child; retire slot.
+                if let Some(slot) = slots[idx].take() {
+                    retire_slot(slot);
+                }
+                return false;
+            }
+        }
+    }
+}
+
+fn read_u32_le(stream: &mut UnixStream) -> std::io::Result<u32> {
+    let mut buf = [0u8; 4];
+    stream.read_exact(&mut buf)?;
+    Ok(u32::from_le_bytes(buf))
+}
+
+fn read_u16_le(stream: &mut UnixStream) -> std::io::Result<u16> {
+    let mut buf = [0u8; 2];
+    stream.read_exact(&mut buf)?;
+    Ok(u16::from_le_bytes(buf))
+}
+
+fn drain_exact(stream: &mut UnixStream, mut len: usize) -> std::io::Result<()> {
+    let mut buf = [0u8; 256];
+    while len > 0 {
+        let chunk = len.min(buf.len());
+        stream.read_exact(&mut buf[..chunk])?;
+        len -= chunk;
+    }
+    Ok(())
+}
 
 /// Zygote pool for pre-warmed processes.
 pub struct ZygotePool {
-    /// Track zygote PIDs that are currently in use
+    /// Fixed-capacity table of zygote slots owned directly by this pool.
+    slots: Mutex<Vec<Option<ZygoteSlot>>>,
+    /// Track zygote PIDs that are currently in use.
     zygote_pids: Vec<i32>,
-    /// Monotonic generation identifying ownership of the process-global pool
-    generation: u64,
 }
 
 impl ZygotePool {
@@ -309,30 +396,44 @@ impl ZygotePool {
             return Err(PhantomError::Internal("Pool size must be > 0".into()));
         }
 
-        // SAFETY: the FFI entry point only touches the process-global pool and
-        // returns a negative value on failure.
-        let created = unsafe { phantom_zygote_pool_create(actual_size) };
-        if created <= 0 {
-            return Err(PhantomError::Internal(
-                "Failed to create zygote pool".into(),
-            ));
+        let mut slots = Vec::with_capacity(actual_size);
+        for _ in 0..actual_size {
+            match spawn_slot() {
+                Ok(slot) => slots.push(Some(slot)),
+                Err(e) => {
+                    for slot in slots.into_iter().flatten() {
+                        retire_slot(slot);
+                    }
+                    return Err(e);
+                }
+            }
         }
 
-        let generation = ACTIVE_POOL_GEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
         Ok(Self {
+            slots: Mutex::new(slots),
             zygote_pids: Vec::with_capacity(actual_size),
-            generation,
         })
     }
 
     pub fn available(&self) -> i32 {
-        // SAFETY: pure status query over the process-global pool.
-        unsafe { phantom_zygote_pool_status() }
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        let mut available = 0i32;
+        for i in 0..slots.len() {
+            if !slot_alive(&mut slots, i) {
+                continue;
+            }
+            if let Some(slot) = &slots[i]
+                && !slot.in_use
+            {
+                available += 1;
+            }
+        }
+        available
     }
 
     pub fn pool_size(&self) -> i32 {
-        // SAFETY: pure status query over the process-global pool.
-        unsafe { phantom_zygote_pool_size() }
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots.len() as i32
     }
 
     /// Number of zygote PIDs currently tracked as in use by this handle.
@@ -343,20 +444,41 @@ impl ZygotePool {
     /// Spawn a zygote from the pool and return its PID.
     /// The zygote is marked as in-use and must be released after use.
     pub fn spawn(&mut self) -> Result<i32, PhantomError> {
-        // SAFETY: the FFI entry point marks a free slot in use and returns its
-        // PID, or -1 when the pool is exhausted.
-        let pid = unsafe { phantom_zygote_pool_get() };
-        if pid <= 0 {
-            return Err(PhantomError::Internal("No zygotes available".into()));
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+
+        // Prefer an existing free, live slot; reap dead zygotes as we go.
+        for i in 0..slots.len() {
+            if !slot_alive(&mut slots, i) {
+                continue;
+            }
+            if let Some(slot) = &mut slots[i]
+                && !slot.in_use
+            {
+                slot.in_use = true;
+                let pid = slot.pid;
+                if self.zygote_pids.contains(&pid) {
+                    slot.in_use = false;
+                    return Err(PhantomError::Internal(format!(
+                        "Zygote PID {} handed out twice",
+                        pid
+                    )));
+                }
+                self.zygote_pids.push(pid);
+                return Ok(pid);
+            }
         }
-        if self.zygote_pids.contains(&pid) {
-            return Err(PhantomError::Internal(format!(
-                "Zygote PID {} handed out twice",
-                pid
-            )));
+
+        // No free slot: spawn a replacement into any empty slot.
+        if let Some(empty_idx) = slots.iter().position(Option::is_none) {
+            let mut slot = spawn_slot()?;
+            slot.in_use = true;
+            let pid = slot.pid;
+            slots[empty_idx] = Some(slot);
+            self.zygote_pids.push(pid);
+            return Ok(pid);
         }
-        self.zygote_pids.push(pid);
-        Ok(pid)
+
+        Err(PhantomError::Internal("No zygotes available".into()))
     }
 
     /// Send a command to a zygote and return the raw wait status of the
@@ -373,20 +495,48 @@ impl ZygotePool {
         command: &ZygoteCommand,
     ) -> Result<i32, PhantomError> {
         let serialized = command.serialize()?;
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
 
-        // SAFETY: `serialized` is a valid buffer for the duration of the call
-        // and the FFI validates its length prefix.
-        let result = unsafe {
-            phantom_zygote_send_command(zygote_pid, serialized.as_ptr(), serialized.len())
-        };
+        let idx = slots
+            .iter()
+            .position(|s| s.as_ref().is_some_and(|slot| slot.pid == zygote_pid))
+            .ok_or_else(|| PhantomError::Internal("Failed to send command to zygote".into()))?;
 
-        if result < 0 {
+        let stream = &mut slots[idx].as_mut().unwrap().stream;
+
+        if stream.write_all(&serialized).is_err() {
+            if let Some(slot) = slots[idx].take() {
+                retire_slot(slot);
+            }
             return Err(PhantomError::Internal(
                 "Failed to send command to zygote".into(),
             ));
         }
 
-        Ok(result)
+        let Ok(resp) = read_u32_le(stream) else {
+            if let Some(slot) = slots[idx].take() {
+                retire_slot(slot);
+            }
+            return Err(PhantomError::Internal(
+                "Failed to send command to zygote".into(),
+            ));
+        };
+
+        if resp == 0xFFFF_FFFF {
+            // Command failed but the zygote may still be alive. Drain the full
+            // error body to keep the stream aligned for the next command.
+            let drained = read_u16_le(stream)
+                .and_then(|err_len| drain_exact(stream, err_len as usize))
+                .is_ok();
+            if !drained && let Some(slot) = slots[idx].take() {
+                retire_slot(slot);
+            }
+            return Err(PhantomError::Internal(
+                "Failed to send command to zygote".into(),
+            ));
+        }
+
+        Ok(resp as i32)
     }
 
     /// Execute a command via the zygote pool and return the raw wait status.
@@ -407,8 +557,7 @@ impl ZygotePool {
     }
 
     /// Convert a [`nix::sys::wait::WaitStatus`] back to a raw Linux wait status word.
-    fn wait_status_to_raw(status: nix::sys::wait::WaitStatus) -> i32 {
-        use nix::sys::wait::WaitStatus;
+    fn wait_status_to_raw(status: WaitStatus) -> i32 {
         match status {
             WaitStatus::Exited(_, code) => code << 8,
             WaitStatus::Signaled(_, sig, core_dumped) => {
@@ -428,10 +577,6 @@ impl ZygotePool {
     /// process. Processes executed by a zygote are children of the zygote;
     /// their status is returned by [`ZygotePool::send_command`] instead.
     pub fn wait(&mut self, pid: i32) -> Result<i32, PhantomError> {
-        use nix::errno::Errno;
-        use nix::sys::wait::{WaitStatus, waitpid};
-        use nix::unistd::Pid;
-
         loop {
             match waitpid(Pid::from_raw(pid), None) {
                 Ok(WaitStatus::StillAlive) => continue,
@@ -453,10 +598,6 @@ impl ZygotePool {
     /// it has exited, and an error if it is not a waitable child (for example
     /// a zygote-executed grandchild).
     pub fn wait_no_hang(&mut self, pid: i32) -> Result<Option<i32>, PhantomError> {
-        use nix::errno::Errno;
-        use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
-        use nix::unistd::Pid;
-
         loop {
             match waitpid(Pid::from_raw(pid), Some(WaitPidFlag::WNOHANG)) {
                 Ok(WaitStatus::StillAlive) => return Ok(None),
@@ -479,55 +620,69 @@ impl ZygotePool {
     /// (unknown PID, or a double release).
     pub fn release(&mut self, zygote_pid: i32) -> bool {
         self.zygote_pids.retain(|&p| p != zygote_pid);
-        // SAFETY: the FFI entry point validates the PID against the pool.
-        unsafe { phantom_zygote_pool_put(zygote_pid) == 0 }
+        if zygote_pid <= 0 {
+            return false;
+        }
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots.iter_mut().flatten() {
+            if slot.pid == zygote_pid {
+                if !slot.in_use {
+                    return false;
+                }
+                slot.in_use = false;
+                return true;
+            }
+        }
+        false
     }
 
     /// Restore the pool to its configured size. Returns how many zygotes were
     /// spawned. Dead slots are reaped first.
     pub fn refill(&mut self) -> Result<i32, PhantomError> {
-        // SAFETY: the FFI entry point refills the process-global pool.
-        let spawned = unsafe { phantom_zygote_pool_refill() };
-        if spawned < 0 {
-            return Err(PhantomError::Internal("Failed to refill pool".into()));
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+
+        for i in 0..slots.len() {
+            if slots[i].is_some() {
+                slot_alive(&mut slots, i);
+            }
         }
+
+        let mut spawned = 0i32;
+        for slot in slots.iter_mut() {
+            if slot.is_none() {
+                match spawn_slot() {
+                    Ok(new_slot) => {
+                        *slot = Some(new_slot);
+                        spawned += 1;
+                    }
+                    Err(_) => break,
+                }
+            }
+        }
+
         Ok(spawned)
     }
 
     pub fn get_socket(&self, pid: i32) -> Option<RawFd> {
-        // SAFETY: the FFI entry point only reads pool bookkeeping.
-        let fd = unsafe { phantom_zygote_get_socket(pid) };
-        if fd >= 0 { Some(fd) } else { None }
+        let slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .flatten()
+            .find(|slot| slot.pid == pid)
+            .map(|slot| slot.stream.as_raw_fd())
     }
 }
 
 impl Drop for ZygotePool {
     fn drop(&mut self) {
-        // Only destroy the process-global pool if this handle is still the active owner.
-        if ACTIVE_POOL_GEN.load(std::sync::atomic::Ordering::SeqCst) == self.generation {
-            // SAFETY: destroying the process-global pool is idempotent.
-            unsafe {
-                phantom_zygote_pool_destroy();
+        let mut slots = self.slots.lock().unwrap_or_else(|e| e.into_inner());
+        for slot in slots.iter_mut() {
+            if let Some(s) = slot.take() {
+                retire_slot(s);
             }
         }
         self.zygote_pids.clear();
     }
-}
-
-pub fn send_command_raw(pid: i32, command: &ZygoteCommand) -> Result<(), PhantomError> {
-    let serialized = command.serialize()?;
-    // SAFETY: `serialized` is valid for the duration of the call.
-    let result = unsafe { phantom_zygote_send_command(pid, serialized.as_ptr(), serialized.len()) };
-    if result < 0 {
-        return Err(PhantomError::Internal("Failed to send command".into()));
-    }
-    Ok(())
-}
-
-pub fn get_socket_fd(pid: i32) -> Option<RawFd> {
-    // SAFETY: the FFI entry point only reads pool bookkeeping.
-    let fd = unsafe { phantom_zygote_get_socket(pid) };
-    if fd >= 0 { Some(fd) } else { None }
 }
 
 #[cfg(test)]
@@ -732,14 +887,9 @@ mod tests {
     }
 
     #[test]
-    fn ffi_rejects_invalid_command_buffers() {
-        // SAFETY: null pointer / undersized buffer must be rejected before any
-        // dereference by the FFI layer.
-        let rc = unsafe { phantom_zygote_send_command(1, std::ptr::null(), 0) };
-        assert_eq!(rc, -1);
-
-        let short = [0u8; MIN_COMMAND_SIZE - 1];
-        let rc = unsafe { phantom_zygote_send_command(1, short.as_ptr(), short.len()) };
+    fn ffi_rejects_invalid_socket_fd() {
+        // SAFETY: negative fd must be rejected before cloning.
+        let rc = unsafe { phantom_zygote_spawn_child(-1) };
         assert_eq!(rc, -1);
     }
 
@@ -748,27 +898,9 @@ mod tests {
         assert!(ZygotePool::new(0).is_err());
     }
 
-    // ------------------------------------------------------------------
-    // Fork-based lifecycle tests. The Zig pool is a process-global
-    // singleton, so these must not run concurrently with each other.
-    // ------------------------------------------------------------------
-
-    use std::sync::{Mutex, MutexGuard};
-
-    static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
-
-    fn pool_test_guard() -> MutexGuard<'static, ()> {
-        POOL_TEST_LOCK
-            .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
-    }
-
     #[test]
     fn pool_recreate_does_not_deadlock() {
-        let _guard = pool_test_guard();
         let first = ZygotePool::new(1).expect("first pool");
-        // Re-creating while the global pool is live used to spin forever on
-        // the non-reentrant pool mutex.
         let second = ZygotePool::new(1).expect("second pool");
         assert_eq!(second.pool_size(), 1);
         drop(second);
@@ -777,7 +909,6 @@ mod tests {
 
     #[test]
     fn pool_spawn_release_and_double_release() {
-        let _guard = pool_test_guard();
         let mut pool = ZygotePool::new(2).expect("pool");
 
         let a = pool.spawn().expect("first spawn");
@@ -799,7 +930,6 @@ mod tests {
 
     #[test]
     fn pool_execute_returns_grandchild_status() {
-        let _guard = pool_test_guard();
         let mut pool = ZygotePool::new(2).expect("pool");
 
         let status = pool
@@ -826,7 +956,6 @@ mod tests {
 
     #[test]
     fn pool_exec_failure_does_not_leak_slot() {
-        let _guard = pool_test_guard();
         let mut pool = ZygotePool::new(1).expect("pool");
 
         let status = pool
@@ -841,7 +970,6 @@ mod tests {
 
     #[test]
     fn pool_refill_restores_capacity_without_overshooting() {
-        let _guard = pool_test_guard();
         let mut pool = ZygotePool::new(3).expect("pool");
 
         let pids: Vec<i32> = (0..3).map(|_| pool.spawn().expect("spawn")).collect();
@@ -858,15 +986,11 @@ mod tests {
 
     #[test]
     fn pool_refill_replaces_dead_zygote() {
-        let _guard = pool_test_guard();
         let mut pool = ZygotePool::new(2).expect("pool");
 
         let dead = pool.spawn().expect("spawn");
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(dead),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-        let _ = nix::sys::wait::waitpid(nix::unistd::Pid::from_raw(dead), None);
+        let _ = kill(Pid::from_raw(dead), Signal::SIGKILL);
+        let _ = waitpid(Pid::from_raw(dead), None);
         pool.release(dead);
 
         let spawned = pool.refill().expect("refill");

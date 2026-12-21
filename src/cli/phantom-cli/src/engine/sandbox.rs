@@ -8,12 +8,6 @@
 use anyhow::Result;
 use std::path::Path;
 
-/// `prctl(2)` options that `libc` does not export for linux-gnu.
-const PR_CAPBSET_DROP: libc::c_int = 24;
-
-/// `_LINUX_CAPABILITY_VERSION_3`: two 32-bit words per capability set.
-const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
-
 /// Landlock access flags understood by `landlock-rs`'s rule encoding
 /// (`0x2` = write, `0x4` = execute; read is always implied).
 const LL_ACCESS_READ: u64 = 0x1;
@@ -119,55 +113,7 @@ pub(crate) fn apply_child_landlock(file_write: bool) -> std::result::Result<(), 
 pub(crate) fn drop_child_capabilities(
     last_cap: libc::c_int,
 ) -> std::result::Result<(), &'static str> {
-    /// `struct __user_cap_header_struct`
-    #[repr(C)]
-    struct CapHeader {
-        version: u32,
-        pid: i32,
-    }
-
-    /// `struct __user_cap_data_struct`
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct CapData {
-        effective: u32,
-        permitted: u32,
-        inheritable: u32,
-    }
-
-    // A capability dropped from the bounding set cannot be regained across
-    // execve. EINVAL (unknown to this kernel) and EPERM (already absent) are
-    // both expected and harmless. `last_cap` was read in the parent: after the
-    // chroot the image may not expose `/proc/sys/kernel/cap_last_cap`.
-    for cap in 0..=last_cap {
-        // SAFETY: prctl with PR_CAPBSET_DROP takes the capability number as arg2.
-        unsafe { libc::prctl(PR_CAPBSET_DROP, cap, 0, 0, 0) };
-    }
-
-    // Clear the calling thread's sets. The child is single-threaded here, so a
-    // per-thread capset covers the whole process.
-    let header = CapHeader {
-        version: LINUX_CAPABILITY_VERSION_3,
-        pid: 0,
-    };
-    let data = [CapData {
-        effective: 0,
-        permitted: 0,
-        inheritable: 0,
-    }; 2];
-    // SAFETY: capset takes a header and an array of two data words, matching
-    // _LINUX_CAPABILITY_VERSION_3. No allocation or logging here because this
-    // runs post-fork where either can deadlock.
-    if unsafe { libc::syscall(libc::SYS_capset, &header as *const CapHeader, data.as_ptr()) } != 0 {
-        return Err("capset failed");
-    }
-
-    // no_new_privs is what makes the drop stick across execve.
-    if nix::sys::prctl::set_no_new_privs().is_err() {
-        return Err("prctl(PR_SET_NO_NEW_PRIVS) failed");
-    }
-
-    Ok(())
+    kernel_rs::drop_caps(last_cap)
 }
 
 /// Write a single value to a procfs control file.

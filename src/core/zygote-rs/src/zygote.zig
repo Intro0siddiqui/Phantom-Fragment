@@ -1,62 +1,18 @@
-//! Zygote Pool - Complete Implementation with IPC
+//! Zygote Child Runtime
 //!
-//! Uses socketpair for command passing between parent and child.
-//! Children wait for commands before exec'ing.
+//! Minimal post-fork child loop behind a single C ABI entry point
+//! (`phantom_zygote_spawn_child`). All pool state, socketpair creation,
+//! liveness checks, and parent-side wire I/O live in safe Rust (`lib.rs`).
+//!
+//! This file is deliberately zero-libc and zero-allocation inside the command
+//! loop so that cloning from a multi-threaded Rust parent is async-signal-safe.
 
 const std = @import("std");
 const linux = std.os.linux;
 
-/// Futex-backed mutex compatible with the C ABI entry points.
-/// Avoids burning 100% CPU when held across blocking IPC or wait4().
-const Mutex = struct {
-    // 0 = unlocked, 1 = locked (no waiters), 2 = locked (possible waiters)
-    state: u32 = 0,
-
-    const SYS_futex: usize = 202;
-    const FUTEX_WAIT_PRIVATE: usize = 0 | 128;
-    const FUTEX_WAKE_PRIVATE: usize = 1 | 128;
-
-    fn lock(self: *Mutex) void {
-        if (@cmpxchgStrong(u32, &self.state, 0, 1, .acquire, .monotonic) == null) {
-            return;
-        }
-        while (true) {
-            const prev = @atomicRmw(u32, &self.state, .Xchg, 2, .acquire);
-            if (prev == 0) return;
-            _ = linux.syscall6(
-                @fromBackingInt(@intCast(SYS_futex)),
-                @intFromPtr(&self.state),
-                FUTEX_WAIT_PRIVATE,
-                2,
-                0,
-                0,
-                0,
-            );
-        }
-    }
-
-    fn unlock(self: *Mutex) void {
-        if (@atomicRmw(u32, &self.state, .Xchg, 0, .release) == 2) {
-            _ = linux.syscall6(
-                @fromBackingInt(@intCast(SYS_futex)),
-                @intFromPtr(&self.state),
-                FUTEX_WAKE_PRIVATE,
-                1,
-                0,
-                0,
-                0,
-            );
-        }
-    }
-};
-
 const SIGCHLD: usize = 17;
-
 const F_DUPFD_CLOEXEC: usize = 1030;
 const EINTR: isize = 4;
-const WNOHANG: i32 = 1;
-
-const ZYGOTE_POOL_MAX: usize = 32;
 
 /// Largest command the wire protocol accepts (must match `MAX_COMMAND_SIZE`
 /// in `lib.rs`). The 4-byte length prefix is included in this total.
@@ -81,42 +37,9 @@ const MS_REC: usize = 16384;
 const MS_PRIVATE: usize = 1 << 18;
 const MNT_DETACH: i32 = 2;
 
-const ZygoteEntry = struct {
-    pid: i32,
-    socket_fd: i32,
-    in_use: bool,
-};
-
-const EMPTY_ENTRY = ZygoteEntry{
-    .pid = -1,
-    .socket_fd = -1,
-    .in_use = false,
-};
-
-var g_pool: [ZYGOTE_POOL_MAX]ZygoteEntry = undefined;
-/// Number of slots currently occupied in `g_pool`.
-var g_pool_size: usize = 0;
-/// Configured pool size; slots beyond this are never used.
-var g_pool_capacity: usize = 0;
-var g_initialized: bool = false;
-var g_pool_mutex: Mutex = .{};
-
 fn is_sys_err(ret: usize) bool {
     const signed: isize = @bitCast(ret);
     return signed < 0 and signed >= -4095;
-}
-
-fn getpid_syscall() i32 {
-    return @intCast(linux.syscall0(.getpid));
-}
-
-fn kill_syscall(pid: i32, sig: i32) i32 {
-    const ret = linux.syscall2(
-        .kill,
-        @as(usize, @bitCast(@as(isize, pid))),
-        @as(usize, @intCast(sig)),
-    );
-    return if (is_sys_err(ret)) -1 else 0;
 }
 
 fn close_syscall(fd: i32) void {
@@ -160,17 +83,6 @@ fn read_exact(fd: i32, buf: [*]u8, len: usize) bool {
     return true;
 }
 
-fn socketpair_syscall(domain: i32, sock_type: i32, protocol: i32, sv: *[2]i32) i32 {
-    const ret = linux.syscall4(
-        .socketpair,
-        @as(usize, @intCast(domain)),
-        @as(usize, @intCast(sock_type)),
-        @as(usize, @intCast(protocol)),
-        @intFromPtr(sv),
-    );
-    return if (is_sys_err(ret)) -1 else 0;
-}
-
 fn chdir_syscall(path: [*:0]const u8) i32 {
     const ret = linux.syscall1(.chdir, @intFromPtr(path));
     return if (is_sys_err(ret)) -1 else 0;
@@ -181,8 +93,7 @@ fn unshare_syscall(flags: u32) i32 {
     return if (is_sys_err(ret)) -1 else 0;
 }
 
-/// wait4 with EINTR retries. Returns the pid on success, 0 with WNOHANG when
-/// the child is still running, or a negative errno.
+/// wait4 with EINTR retries. Returns the pid on success or a negative errno.
 fn wait4_retry(pid: i32, status: *i32, options: i32) isize {
     while (true) {
         const ret = linux.syscall4(
@@ -239,8 +150,10 @@ fn umount2_syscall(target: [*:0]const u8, flags: i32) i32 {
     return if (is_sys_err(ret)) -1 else 0;
 }
 
-fn fork_syscall() i32 {
-    return do_clone();
+fn do_clone() i32 {
+    const ret = linux.syscall5(.clone, SIGCHLD, 0, 0, 0, 0);
+    if (is_sys_err(ret)) return -1;
+    return @intCast(ret);
 }
 
 /// Move `fd` to a descriptor above stdio so it is never confused with
@@ -303,22 +216,10 @@ fn close_all_fds_except_stdio(except_fd: i32) void {
     close_syscall(fd_dir);
 }
 
-fn do_clone() i32 {
-    const ret = linux.syscall5(.clone, SIGCHLD, 0, 0, 0, 0);
-    if (is_sys_err(ret)) return -1;
-    return @intCast(ret);
-}
-
 fn read_u32(fd: i32) ?u32 {
     var buf: [4]u8 = undefined;
     if (!read_exact(fd, &buf, 4)) return null;
     return std.mem.readInt(u32, &buf, .little);
-}
-
-fn read_u16(fd: i32) ?u16 {
-    var buf: [2]u8 = undefined;
-    if (!read_exact(fd, &buf, 2)) return null;
-    return std.mem.readInt(u16, &buf, .little);
 }
 
 fn write_u32(fd: i32, val: u32) bool {
@@ -338,18 +239,6 @@ fn write_error(fd: i32, err_msg: []const u8) void {
     _ = write_u32(fd, 0xFFFFFFFF);
     _ = write_u16(fd, @intCast(msg.len));
     _ = write_all(fd, msg);
-}
-
-/// Drain `len` bytes from the socket so the next response stays aligned.
-fn drain_bytes(fd: i32, len: usize) bool {
-    var remaining = len;
-    var buf: [256]u8 = undefined;
-    while (remaining > 0) {
-        const chunk = @min(remaining, buf.len);
-        if (!read_exact(fd, &buf, chunk)) return false;
-        remaining -= chunk;
-    }
-    return true;
 }
 
 /// Bounds-checked reader over one complete command message.
@@ -411,10 +300,10 @@ fn set_sigpipe(handler: ?linux.Sigaction.handler_fn) void {
     _ = linux.sigaction(.PIPE, &act, null);
 }
 
-/// Roadmap Phase 3 (see roadmap/HYBRID_MODEL.md): release the resident command
-/// scratch pages before blocking on the next command. The mapping is anonymous
-/// private memory and all bookkeeping lives outside it, so MADV_DONTNEED is
-/// safe: the kernel re-zeroes pages on next touch and no state is lost.
+/// Release the resident command scratch pages before blocking on the next
+/// command. The mapping is anonymous private memory and all bookkeeping lives
+/// outside it, so MADV_DONTNEED is safe: the kernel re-zeroes pages on next
+/// touch and no state is lost.
 fn trim_idle_memory(buf: []u8) void {
     _ = linux.madvise(buf.ptr, buf.len, linux.MADV.DONTNEED);
 }
@@ -439,7 +328,7 @@ fn setup_rootfs(rootfs: [*:0]const u8) ?[]const u8 {
 /// Fork a grandchild, exec the command in it, wait for it, and report the raw
 /// wait status to the parent over the socket.
 fn fork_exec(socket_fd: i32, path: [*:0]const u8, argv: [*]?[*:0]u8, envp: [*]?[*:0]u8) void {
-    const pid = fork_syscall();
+    const pid = do_clone();
     if (pid == 0) {
         // Grandchildren must get default SIGPIPE behaviour: only the zygote
         // itself wants EPIPE instead of death when the pool goes away.
@@ -702,372 +591,19 @@ fn child_loop(socket_fd: i32) noreturn {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Pool bookkeeping (all `*_locked` helpers require g_pool_mutex to be held)
-// ---------------------------------------------------------------------------
-
-fn find_free_slot() ?usize {
-    var i: usize = 0;
-    while (i < g_pool_capacity) : (i += 1) {
-        if (g_pool[i].pid <= 0) return i;
-    }
-    return null;
-}
-
-fn retire_entry_locked(idx: usize) void {
-    if (g_pool[idx].socket_fd >= 0) {
-        close_syscall(g_pool[idx].socket_fd);
-        g_pool[idx].socket_fd = -1;
-    }
-    const pid = g_pool[idx].pid;
-    if (pid > 0) {
-        _ = kill_syscall(pid, @backingInt(linux.SIG.KILL));
-        var status: i32 = 0;
-        _ = wait4_retry(pid, &status, 0);
-    }
-    g_pool[idx].pid = -1;
-    g_pool[idx].in_use = false;
-}
-
-/// Check whether a slot's zygote is still alive. Dead zygotes are reaped and
-/// retired so their PIDs cannot be confused with reused PIDs.
-fn entry_alive_locked(idx: usize) bool {
-    const pid = g_pool[idx].pid;
-    if (pid <= 0) return false;
-
-    var status: i32 = 0;
-    const ret = wait4_retry(pid, &status, WNOHANG);
-    if (ret == pid) {
-        // Exited and reaped here.
-        if (g_pool[idx].socket_fd >= 0) {
-            close_syscall(g_pool[idx].socket_fd);
-            g_pool[idx].socket_fd = -1;
-        }
-        g_pool[idx].pid = -1;
-        g_pool[idx].in_use = false;
-        return false;
-    }
-    if (ret == 0) return true;
-
-    // -ECHILD: reaped elsewhere or not our child; the slot is unusable.
-    retire_entry_locked(idx);
-    return false;
-}
-
-fn spawn_zygote_locked() bool {
-    const slot = find_free_slot() orelse return false;
-
-    var sv: [2]i32 = undefined;
-    if (socketpair_syscall(1, 1, 0, &sv) < 0) {
-        return false;
-    }
-    sv[0] = dup_high(sv[0]);
-    sv[1] = dup_high(sv[1]);
-    if (sv[0] < 0 or sv[1] < 0) {
-        close_syscall(sv[0]);
-        close_syscall(sv[1]);
-        return false;
-    }
-
+/// Clone a new zygote child that owns `child_sock_fd`, closes all other
+/// non-stdio descriptors, and enters the zero-alloc command loop.
+///
+/// Returns the child's PID to the parent, or -1 on error.
+export fn phantom_zygote_spawn_child(child_sock_fd: c_int) c_int {
+    if (child_sock_fd < 0) return -1;
     const pid = do_clone();
-    if (pid < 0) {
-        close_syscall(sv[0]);
-        close_syscall(sv[1]);
-        return false;
-    } else if (pid == 0) {
-        close_syscall(sv[0]);
-        close_all_fds_except_stdio(sv[1]);
-        child_loop(sv[1]);
+    if (pid < 0) return -1;
+    if (pid == 0) {
+        const sock = dup_high(child_sock_fd);
+        if (sock < 0) linux.exit(1);
+        close_all_fds_except_stdio(sock);
+        child_loop(sock);
     }
-
-    close_syscall(sv[1]);
-    g_pool[slot] = ZygoteEntry{
-        .pid = pid,
-        .socket_fd = sv[0],
-        .in_use = false,
-    };
-    if (slot >= g_pool_size) {
-        g_pool_size = slot + 1;
-    }
-    return true;
-}
-
-/// Destroy every pool entry. Must be called with the mutex held. Safe to call
-/// when the pool was only partially constructed (g_initialized is false).
-fn destroy_locked() void {
-    var i: usize = 0;
-    while (i < g_pool_size) : (i += 1) {
-        if (g_pool[i].socket_fd >= 0) {
-            close_syscall(g_pool[i].socket_fd);
-            g_pool[i].socket_fd = -1;
-        }
-        const pid = g_pool[i].pid;
-        if (pid > 0) {
-            _ = kill_syscall(pid, @backingInt(linux.SIG.KILL));
-            var status: i32 = 0;
-            _ = wait4_retry(pid, &status, 0);
-        }
-        g_pool[i] = EMPTY_ENTRY;
-    }
-    g_pool_size = 0;
-    g_pool_capacity = 0;
-    g_initialized = false;
-}
-
-export fn phantom_zygote_pool_create(size: usize) c_int {
-    g_pool_mutex.lock();
-    defer g_pool_mutex.unlock();
-
-    // Re-creating the pool must not deadlock on our own mutex.
-    destroy_locked();
-    for (&g_pool) |*entry| entry.* = EMPTY_ENTRY;
-
-    const actual_size = @min(size, ZYGOTE_POOL_MAX);
-    if (actual_size == 0) {
-        return -1;
-    }
-
-    g_pool_capacity = actual_size;
-
-    var i: usize = 0;
-    while (i < actual_size) : (i += 1) {
-        if (!spawn_zygote_locked()) {
-            destroy_locked();
-            return -1;
-        }
-    }
-
-    g_initialized = true;
-    return @intCast(g_pool_size);
-}
-
-export fn phantom_zygote_pool_get() c_int {
-    g_pool_mutex.lock();
-    defer g_pool_mutex.unlock();
-
-    if (!g_initialized or g_pool_size == 0) {
-        return -1;
-    }
-
-    // Prefer an existing free, live slot; reap dead zygotes as we go.
-    var i: usize = 0;
-    while (i < g_pool_size) : (i += 1) {
-        if (g_pool[i].pid <= 0) continue;
-        if (!entry_alive_locked(i)) continue;
-        if (!g_pool[i].in_use and g_pool[i].socket_fd >= 0) {
-            g_pool[i].in_use = true;
-            return g_pool[i].pid;
-        }
-    }
-
-    // No free slot: spawn a replacement only if a slot is actually available.
-    if (find_free_slot() != null and spawn_zygote_locked()) {
-        i = 0;
-        while (i < g_pool_size) : (i += 1) {
-            if (!g_pool[i].in_use and g_pool[i].pid > 0 and g_pool[i].socket_fd >= 0) {
-                g_pool[i].in_use = true;
-                return g_pool[i].pid;
-            }
-        }
-    }
-
-    return -1;
-}
-
-export fn phantom_zygote_get_socket(pid: c_int) c_int {
-    g_pool_mutex.lock();
-    defer g_pool_mutex.unlock();
-
-    if (!g_initialized) {
-        return -1;
-    }
-
-    var i: usize = 0;
-    while (i < g_pool_size) : (i += 1) {
-        if (g_pool[i].pid == pid and g_pool[i].socket_fd >= 0) {
-            return g_pool[i].socket_fd;
-        }
-    }
-
-    return -1;
-}
-
-export fn phantom_zygote_send_command(
-    pid: c_int,
-    cmd_ptr: ?[*]const u8,
-    cmd_len: usize,
-) c_int {
-    const ptr = cmd_ptr orelse return -1;
-    if (cmd_len < MIN_COMMAND_SIZE or cmd_len > MAX_COMMAND_SIZE) {
-        return -1;
-    }
-
-    g_pool_mutex.lock();
-    defer g_pool_mutex.unlock();
-
-    if (!g_initialized) {
-        return -1;
-    }
-
-    var entry_idx: ?usize = null;
-    var i: usize = 0;
-    while (i < g_pool_size) : (i += 1) {
-        if (g_pool[i].pid == pid) {
-            entry_idx = i;
-            break;
-        }
-    }
-
-    const idx = entry_idx orelse return -1;
-    if (g_pool[idx].socket_fd < 0) {
-        return -1;
-    }
-
-    // The buffer is self-describing; reject a mismatched prefix before
-    // writing anything so the child's parser stays in sync.
-    const declared_len = std.mem.readInt(u32, ptr[0..4], .little);
-    if (declared_len != cmd_len) {
-        return -1;
-    }
-
-    const socket_fd = g_pool[idx].socket_fd;
-    if (!write_all(socket_fd, ptr[0..cmd_len])) {
-        retire_entry_locked(idx);
-        return -1;
-    }
-
-    const resp = read_u32(socket_fd) orelse {
-        // Connection lost - zygote died unexpectedly.
-        retire_entry_locked(idx);
-        return -1;
-    };
-
-    if (resp == 0xFFFFFFFF) {
-        // Command failed but the zygote may still be alive. Drain the full
-        // error body to keep the stream aligned for the next command.
-        const err_len = read_u16(socket_fd) orelse {
-            retire_entry_locked(idx);
-            return -1;
-        };
-        if (!drain_bytes(socket_fd, err_len)) {
-            retire_entry_locked(idx);
-            return -1;
-        }
-        return -1;
-    }
-
-    // Raw wait status of the executed grandchild.
-    return @intCast(resp);
-}
-
-export fn phantom_zygote_pool_put(pid: c_int) c_int {
-    if (pid <= 0) {
-        return -1;
-    }
-
-    g_pool_mutex.lock();
-    defer g_pool_mutex.unlock();
-
-    if (!g_initialized) {
-        return -1;
-    }
-
-    var i: usize = 0;
-    while (i < g_pool_size) : (i += 1) {
-        if (g_pool[i].pid == pid) {
-            if (!g_pool[i].in_use) {
-                // Double release: report it instead of silently accepting.
-                return -1;
-            }
-            g_pool[i].in_use = false;
-            return 0;
-        }
-    }
-
-    return -1;
-}
-
-export fn phantom_zygote_pool_destroy() c_int {
-    g_pool_mutex.lock();
-    defer g_pool_mutex.unlock();
-
-    destroy_locked();
-    return 0;
-}
-
-export fn phantom_zygote_init() c_int {
-    return phantom_zygote_pool_create(4);
-}
-
-export fn phantom_zygote_fork() c_int {
-    g_pool_mutex.lock();
-    const initialized = g_initialized;
-    g_pool_mutex.unlock();
-
-    if (!initialized) {
-        const result = phantom_zygote_init();
-        if (result < 0) {
-            return -1;
-        }
-    }
-
-    return phantom_zygote_pool_get();
-}
-
-export fn phantom_zygote_pool_status() c_int {
-    g_pool_mutex.lock();
-    defer g_pool_mutex.unlock();
-
-    if (!g_initialized) {
-        return -1;
-    }
-
-    var available: i32 = 0;
-    var i: usize = 0;
-    while (i < g_pool_size) : (i += 1) {
-        if (g_pool[i].pid <= 0) continue;
-        if (!entry_alive_locked(i)) continue;
-        if (!g_pool[i].in_use and g_pool[i].socket_fd >= 0) {
-            available += 1;
-        }
-    }
-
-    return available;
-}
-
-export fn phantom_zygote_pool_size() c_int {
-    g_pool_mutex.lock();
-    defer g_pool_mutex.unlock();
-
-    if (!g_initialized) {
-        return -1;
-    }
-    return @intCast(g_pool_size);
-}
-
-export fn phantom_zygote_pool_refill() c_int {
-    g_pool_mutex.lock();
-    defer g_pool_mutex.unlock();
-
-    if (!g_initialized) {
-        return -1;
-    }
-
-    // Reap dead zygotes first so their slots can be reused.
-    var i: usize = 0;
-    while (i < g_pool_size) : (i += 1) {
-        if (g_pool[i].pid > 0) {
-            _ = entry_alive_locked(i);
-        }
-    }
-
-    var spawned: i32 = 0;
-    while (find_free_slot() != null) {
-        if (!spawn_zygote_locked()) {
-            break;
-        }
-        spawned += 1;
-    }
-
-    return spawned;
+    return pid;
 }

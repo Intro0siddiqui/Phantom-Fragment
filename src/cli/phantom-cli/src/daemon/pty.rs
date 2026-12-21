@@ -61,9 +61,9 @@ impl PtySession {
         }
 
         let mut ws = ZERO_WS;
-        // SAFETY: stdin is a valid fd; a failure leaves the zeros in place.
-        unsafe {
-            libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws);
+        if let Ok((rows, cols)) = kernel_rs::tty_get_winsize(libc::STDIN_FILENO) {
+            ws.ws_row = rows;
+            ws.ws_col = cols;
         }
 
         let (master, slave) = openpty_owned(&ws)?;
@@ -239,19 +239,15 @@ impl PtySession {
         let Some(master) = self.master.as_ref().map(AsRawFd::as_raw_fd) else {
             return;
         };
-        let mut ws = ZERO_WS;
-        // SAFETY: stdin is a valid fd.
-        if unsafe { libc::ioctl(libc::STDIN_FILENO, libc::TIOCGWINSZ, &mut ws) } != 0 {
+        let Ok((rows, cols)) = kernel_rs::tty_get_winsize(libc::STDIN_FILENO) else {
+            return;
+        };
+        if rows == self.last_ws.ws_row && cols == self.last_ws.ws_col {
             return;
         }
-        if ws.ws_row == self.last_ws.ws_row && ws.ws_col == self.last_ws.ws_col {
-            return;
-        }
-        // SAFETY: `ws` was filled by the kernel for this terminal.
-        unsafe {
-            libc::ioctl(master, libc::TIOCSWINSZ, &ws);
-        }
-        self.last_ws = ws;
+        let _ = kernel_rs::tty_set_winsize(master, rows, cols);
+        self.last_ws.ws_row = rows;
+        self.last_ws.ws_col = cols;
     }
 
     /// Read whatever is still buffered in the pty after the command exited.

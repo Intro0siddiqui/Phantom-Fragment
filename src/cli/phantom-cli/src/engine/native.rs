@@ -62,9 +62,6 @@ const DEV_BINDS: [&CStr; 6] = [
 /// Exit code used by the sandbox child when it cannot set up the sandbox.
 const SETUP_FAILED: i32 = 125;
 
-/// `prctl(2)` option that is not exported for linux-gnu by `libc`.
-const PR_SET_PDEATHSIG: libc::c_int = 1;
-
 /// The writable layer a cold run is given.
 pub(crate) struct LayerRuntime {
     pub(crate) paths: LayerPaths,
@@ -383,16 +380,14 @@ fn write_raw(fd: RawFd, bytes: &[u8]) {
 fn report(fd: RawFd, kind: u8, step: &str) -> ! {
     write_raw(fd, &[kind]);
     write_raw(fd, step.as_bytes());
-    // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
-    unsafe { libc::_exit(SETUP_FAILED) };
+    kernel_rs::exit_raw(SETUP_FAILED);
 }
 
 /// Report a fatal (non-fallback) failure and exit.
 fn fatal(fd: RawFd, msg: &str) -> ! {
     write_raw(fd, b"F");
     write_raw(fd, msg.as_bytes());
-    // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
-    unsafe { libc::_exit(SETUP_FAILED) };
+    kernel_rs::exit_raw(SETUP_FAILED);
 }
 
 /// Values both fork children need, bundled to keep the fork entry points from
@@ -418,12 +413,9 @@ fn run_sandbox(
 ) -> ! {
     // Die if the CLI exits unexpectedly. Checking getppid() immediately after
     // prctl closes the race where the CLI exits before PR_SET_PDEATHSIG is set.
-    // SAFETY: prctl(2) and getppid(2) are async-signal-safe.
-    unsafe {
-        libc::prctl(PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-        if libc::getppid() != cli_pid {
-            libc::_exit(SETUP_FAILED);
-        }
+    let _ = nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL);
+    if nix::unistd::getppid().as_raw() != cli_pid {
+        kernel_rs::exit_raw(SETUP_FAILED);
     }
 
     use nix::sched::{CloneFlags, unshare};
@@ -480,12 +472,10 @@ fn run_sandbox(
     };
 
     // The reaper owns the report pipe from here on.
-    // SAFETY: closing our copy of the report pipe.
-    unsafe { libc::close(report_fd) };
+    let _ = nix::unistd::close(report_fd);
 
     let code = wait_for_parent(reaper);
-    // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
-    unsafe { libc::_exit(code) }
+    kernel_rs::exit_raw(code)
 }
 
 /// Body of the PID-1 reaper: mount the image root, switch into it, fork.
@@ -505,11 +495,10 @@ fn run_reaper(
     // The layer comes first: everything below writes into the fragment's own
     // upper, not into the shared image. A failure is fatal on purpose; falling
     // back would run the command against the image itself.
-    if let Some(layer) = &child_layer {
-        // SAFETY: inside the user+mount namespaces, with CAP_SYS_ADMIN.
-        if let Err(step) = unsafe { layer.mount_child() } {
-            report(report_fd, b'F', step);
-        }
+    if let Some(layer) = &child_layer
+        && let Err(step) = layer.mount_child()
+    {
+        report(report_fd, b'F', step);
     }
 
     let read_only =
@@ -629,64 +618,57 @@ fn run_reaper(
         report(report_fd, b'U', "bind /dev/pts");
     }
 
-    // SAFETY: unlink(2), symlink(2) and mount(2) with valid C strings.
-    unsafe {
-        libc::unlink(setup.ptmx.as_ptr());
-        libc::symlink(c"pts/ptmx".as_ptr(), setup.ptmx.as_ptr());
-        let _ = libc::mount(
-            c"tmpfs".as_ptr(),
-            setup.devshm_dir.as_ptr(),
-            c"tmpfs".as_ptr(),
-            libc::MS_NOSUID | libc::MS_NODEV,
-            c"mode=1777".as_ptr().cast(),
-        );
-    }
+    let _ = nix::unistd::unlink(setup.ptmx.as_c_str());
+    let _ = nix::unistd::symlinkat(c"pts/ptmx", nix::fcntl::AT_FDCWD, setup.ptmx.as_c_str());
+    let _ = mount(
+        Some(c"tmpfs"),
+        setup.devshm_dir.as_c_str(),
+        Some(c"tmpfs"),
+        MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+        Some(c"mode=1777"),
+    );
 
     if let Some((source, target)) = &setup.resolv {
-        // SAFETY: mkdir(2), open(2), access(2), and mount(2) with valid C strings; EEXIST is normal.
-        // Skip creation on read-only roots so we never mutate the shared lower image.
-        unsafe {
-            if !read_only {
-                libc::mkdir(setup.etc_dir.as_ptr(), 0o755);
-                let created = libc::open(target.as_ptr(), libc::O_CREAT | libc::O_WRONLY, 0o644);
-                if created < 0 {
-                    report(report_fd, b'U', "create /etc/resolv.conf");
-                }
-                libc::close(created);
-            }
-            if (!read_only || libc::access(target.as_ptr(), libc::F_OK) == 0)
-                && libc::mount(
-                    source.as_ptr(),
-                    target.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_BIND,
-                    std::ptr::null(),
-                ) != 0
+        if !read_only {
+            let _ = nix::unistd::mkdir(setup.etc_dir.as_c_str(), Mode::from_bits_truncate(0o755));
+            if open(
+                target.as_c_str(),
+                OFlag::O_CREAT | OFlag::O_WRONLY,
+                Mode::from_bits_truncate(0o644),
+            )
+            .is_err()
             {
-                report(report_fd, b'U', "bind /etc/resolv.conf");
+                report(report_fd, b'U', "create /etc/resolv.conf");
             }
+        }
+        let target_exists = !read_only
+            || nix::unistd::access(target.as_c_str(), nix::unistd::AccessFlags::F_OK).is_ok();
+        if target_exists
+            && mount(
+                Some(source.as_c_str()),
+                target.as_c_str(),
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .is_err()
+        {
+            report(report_fd, b'U', "bind /etc/resolv.conf");
         }
     }
 
     // A read-only profile gets the image bind-mounted read-only. Sealing happens
     // last: creating the mount points and the resolv.conf target above needs a
     // writable bind. Submounts (tmpfs, proc, dev) are unaffected.
-    if let Some(layer) = &child_layer {
-        // SAFETY: remounts the bind mount created earlier.
-        if let Err(step) = unsafe { layer.seal_read_only() } {
-            report(report_fd, b'F', step);
-        }
+    if let Some(layer) = &child_layer
+        && let Err(step) = layer.seal_read_only()
+    {
+        report(report_fd, b'F', step);
     }
 
     // Enter the image. Everything below, including the command, runs inside it.
-    // SAFETY: chroot(2) and chdir(2) with valid C strings.
-    unsafe {
-        if libc::chroot(setup.rootfs.as_ptr()) != 0 {
-            report(report_fd, b'U', "chroot");
-        }
-        if libc::chdir(c"/".as_ptr()) != 0 {
-            report(report_fd, b'U', "chdir /");
-        }
+    if let Err(step) = kernel_rs::chroot_chdir(setup.rootfs.as_c_str()) {
+        report(report_fd, b'U', step);
     }
 
     let child = match unsafe { libc::fork() } {
@@ -706,12 +688,10 @@ fn run_reaper(
 
     // The command child inherited the write end and keeps it until exec; ours
     // must be closed now or the CLI would block reading the pipe.
-    // SAFETY: closing our copy of the report pipe.
-    unsafe { libc::close(report_fd) };
+    let _ = nix::unistd::close(report_fd);
 
     let code = wait_for_parent(child);
-    // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
-    unsafe { libc::_exit(code) }
+    kernel_rs::exit_raw(code)
 }
 
 /// Write a decimal errno value into a stack buffer without heap allocation.
@@ -750,8 +730,7 @@ fn run_command(
     if let Err(step) = apply_child_landlock(policy.file_write) {
         write_raw(report_fd, b"Flandlock: ");
         write_raw(report_fd, step.as_bytes());
-        // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
-        unsafe { libc::_exit(SETUP_FAILED) };
+        kernel_rs::exit_raw(SETUP_FAILED);
     }
     if let Err(step) = drop_child_capabilities(last_cap) {
         fatal(report_fd, step);
@@ -760,8 +739,7 @@ fn run_command(
     if seccomp_rs::apply_profile(policy.seccomp).is_err() {
         write_raw(report_fd, b"Fseccomp failed for profile: ");
         write_raw(report_fd, policy.seccomp.as_bytes());
-        // SAFETY: _exit(2) does not run atexit handlers or flush shared buffers.
-        unsafe { libc::_exit(SETUP_FAILED) };
+        kernel_rs::exit_raw(SETUP_FAILED);
     }
 
     // SAFETY: execve(2) with argv/envp built before the fork; it only returns on

@@ -24,8 +24,12 @@
 //! builds every string before the fork so the child performs only syscalls.
 
 use anyhow::{Context, Result};
+use nix::fcntl::{OFlag, open};
+use nix::mount::{MsFlags, mount};
+use nix::sys::stat::Mode;
 use std::ffi::{CStr, CString};
 use std::fs;
+use std::os::unix::io::AsRawFd;
 use std::path::{Path, PathBuf};
 
 /// Default cap for a tmpfs upper, in MiB.
@@ -256,72 +260,55 @@ impl ChildLayer {
     /// Returns a static step name on failure; the caller decides whether the
     /// failure is fallback-worthy (it is not: a fallback would run without
     /// per-fragment storage).
-    ///
-    /// # Safety
-    /// Calls `mount(2)` and `mkdir(2)`; the caller must hold `CAP_SYS_ADMIN` in
-    /// the user namespace that owns the mount namespace.
-    pub unsafe fn mount_child(&self) -> Result<(), &'static str> {
+    pub fn mount_child(&self) -> Result<(), &'static str> {
         if let Some(root) = &self.tmpfs_root {
-            // SAFETY: caller holds CAP_SYS_ADMIN in the mount namespace; paths are pre-built NUL-terminated CStrings.
-            if unsafe {
-                libc::mount(
-                    c"tmpfs".as_ptr(),
-                    root.as_ptr(),
-                    c"tmpfs".as_ptr(),
-                    libc::MS_NOSUID | libc::MS_NODEV,
-                    self.tmpfs_opts.as_ptr().cast(),
-                )
-            } != 0
+            if mount(
+                Some(c"tmpfs"),
+                root.as_c_str(),
+                Some(c"tmpfs"),
+                MsFlags::MS_NOSUID | MsFlags::MS_NODEV,
+                Some(self.tmpfs_opts.as_c_str()),
+            )
+            .is_err()
             {
                 return Err("mount layer tmpfs");
             }
             for dir in [&self.upper, &self.work, &self.merged] {
-                // SAFETY: pre-built NUL-terminated CString path inside the freshly mounted tmpfs.
-                unsafe {
-                    libc::mkdir(dir.as_ptr(), 0o755);
-                }
+                let _ = nix::unistd::mkdir(dir.as_c_str(), Mode::from_bits_truncate(0o755));
             }
         }
 
         if self.read_only {
-            // SAFETY: bind-mounting pre-built lower onto merged inside the child's mount namespace.
-            if unsafe {
-                libc::mount(
-                    self.lower.as_ptr(),
-                    self.merged.as_ptr(),
-                    std::ptr::null(),
-                    libc::MS_BIND,
-                    std::ptr::null(),
-                )
-            } != 0
+            if mount(
+                Some(self.lower.as_c_str()),
+                self.merged.as_c_str(),
+                None::<&str>,
+                MsFlags::MS_BIND,
+                None::<&str>,
+            )
+            .is_err()
             {
                 return Err("bind layer lower");
             }
-            // SAFETY: bind mount was just created above.
-            return unsafe { self.seal_read_only() };
+            return self.seal_read_only();
         }
 
-        // SAFETY: mounting overlayfs with pre-built NUL-terminated option strings.
-        let mounted = unsafe {
-            libc::mount(
-                c"overlay".as_ptr(),
-                self.merged.as_ptr(),
-                c"overlay".as_ptr(),
-                0,
-                self.overlay_opts.as_ptr().cast(),
+        let mounted = mount(
+            Some(c"overlay"),
+            self.merged.as_c_str(),
+            Some(c"overlay"),
+            MsFlags::empty(),
+            Some(self.overlay_opts.as_c_str()),
+        );
+        if mounted.is_err()
+            && mount(
+                Some(c"overlay"),
+                self.merged.as_c_str(),
+                Some(c"overlay"),
+                MsFlags::empty(),
+                Some(self.overlay_opts_plain.as_c_str()),
             )
-        };
-        // SAFETY: fallback overlayfs mount without userxattr/volatile options.
-        if mounted != 0
-            && unsafe {
-                libc::mount(
-                    c"overlay".as_ptr(),
-                    self.merged.as_ptr(),
-                    c"overlay".as_ptr(),
-                    0,
-                    self.overlay_opts_plain.as_ptr().cast(),
-                )
-            } != 0
+            .is_err()
         {
             return Err("mount layer overlay");
         }
@@ -340,62 +327,32 @@ impl ChildLayer {
     /// the per-mount attribute instead and is permitted for the owner of the
     /// mount namespace. The classic remount stays as a fallback for kernels
     /// before 5.12.
-    ///
-    /// # Safety
-    /// Calls `open(2)`, `mount_setattr(2)`/`mount(2)` and `close(2)` on the
-    /// bind mount created by [`Self::mount_child`].
-    pub unsafe fn seal_read_only(&self) -> Result<(), &'static str> {
+    pub fn seal_read_only(&self) -> Result<(), &'static str> {
         if !self.read_only {
             return Ok(());
         }
 
-        // SAFETY: open(2) with a path built before the fork. O_PATH is enough
-        // for mount_setattr and does not grant read/write access.
-        let merged_fd = unsafe {
-            libc::open(
-                self.merged.as_ptr(),
-                libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC,
-            )
-        };
-        if merged_fd < 0 {
-            return Err("open layer mount point");
-        }
-        let attr = libc::mount_attr {
-            attr_set: libc::MOUNT_ATTR_RDONLY,
-            attr_clr: 0,
-            propagation: 0,
-            userns_fd: 0,
-        };
-        // SAFETY: mount_setattr(2) with AT_EMPTY_PATH on the opened mount
-        // point and a correctly sized attribute struct.
-        let rc = unsafe {
-            libc::syscall(
-                libc::SYS_mount_setattr,
-                merged_fd,
-                c"".as_ptr(),
-                libc::AT_EMPTY_PATH,
-                &attr as *const libc::mount_attr,
-                std::mem::size_of::<libc::mount_attr>(),
-            )
-        };
-        // SAFETY: closes the descriptor opened above.
-        unsafe {
-            libc::close(merged_fd);
-        }
-        if rc == 0 {
+        let merged_fd = open(
+            self.merged.as_c_str(),
+            OFlag::O_PATH | OFlag::O_DIRECTORY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .map_err(|_| "open layer mount point")?;
+
+        let rc = kernel_rs::mount_setattr_rdonly(merged_fd.as_raw_fd());
+        drop(merged_fd);
+        if rc.is_ok() {
             return Ok(());
         }
 
-        // SAFETY: remount of the bind mount created by `mount_child`.
-        if unsafe {
-            libc::mount(
-                std::ptr::null(),
-                self.merged.as_ptr(),
-                std::ptr::null(),
-                libc::MS_BIND | libc::MS_REMOUNT | libc::MS_RDONLY,
-                std::ptr::null(),
-            )
-        } != 0
+        if mount(
+            None::<&str>,
+            self.merged.as_c_str(),
+            None::<&str>,
+            MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+            None::<&str>,
+        )
+        .is_err()
         {
             return Err("remount layer read-only");
         }
