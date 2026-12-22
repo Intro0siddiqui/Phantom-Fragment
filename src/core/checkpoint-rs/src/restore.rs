@@ -110,42 +110,49 @@ fn find_trampoline_addr(
     bail!("could not find non-colliding trampoline address for {size} bytes");
 }
 
-/// Relocates an open FD above `min_fd` (with `O_CLOEXEC`) so it does not
-/// collide with target process FD numbers `0..min_fd`.
-fn move_fd_high(fd: i32, min_fd: i32) -> Result<i32> {
+/// Relocates an open `OwnedFd` above `min_fd` (with `O_CLOEXEC`) so it does not
+/// collide with target process FD numbers `0..min_fd`, returning the new raw FD
+/// (intentionally leaked to outlive this function until `restorer.bin` closes it).
+fn move_fd_high(fd: std::os::fd::OwnedFd, min_fd: i32) -> Result<i32> {
     use nix::fcntl::{FcntlArg, fcntl};
-    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
-    let new_fd = fcntl(borrowed, FcntlArg::F_DUPFD_CLOEXEC(min_fd))
-        .with_context(|| format!("fcntl(F_DUPFD_CLOEXEC, {fd} -> >={min_fd}) failed"))?;
-    let _ = nix::unistd::close(fd);
+    use std::os::fd::{AsFd, AsRawFd};
+    let raw = fd.as_raw_fd();
+    let new_fd = fcntl(fd.as_fd(), FcntlArg::F_DUPFD_CLOEXEC(min_fd))
+        .with_context(|| format!("fcntl(F_DUPFD_CLOEXEC, {raw} -> >={min_fd}) failed"))?;
+    drop(fd);
     Ok(new_fd)
 }
 
-fn dup_to_exact_fd(src_fd: i32, target_fd: i32, cloexec: bool) -> Result<()> {
+fn dup_to_exact_fd(src: std::os::fd::OwnedFd, target_fd: i32, cloexec: bool) -> Result<()> {
     use nix::fcntl::{FcntlArg, FdFlag, fcntl};
-    if src_fd != target_fd {
+    use std::os::fd::{AsRawFd, IntoRawFd};
+    let src_raw = src.as_raw_fd();
+    if src_raw == target_fd {
+        let _ = src.into_raw_fd();
+    } else {
+        // Safety: dup2 atomically closes any existing target_fd and binds it to src.
         let mut target_owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(target_fd) };
-        let src_borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(src_fd) };
-        let res = nix::unistd::dup2(src_borrowed, &mut target_owned);
-        let _ = std::os::fd::IntoRawFd::into_raw_fd(target_owned);
-        let _ = nix::unistd::close(src_fd);
-        res.with_context(|| format!("dup2({src_fd}, {target_fd}) failed"))?;
+        let res = nix::unistd::dup2(&src, &mut target_owned);
+        let _ = target_owned.into_raw_fd();
+        drop(src);
+        res.with_context(|| format!("dup2({src_raw}, {target_fd}) failed"))?;
     }
     if cloexec {
+        // Safety: target_fd is now open and valid.
         let target_borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(target_fd) };
         let _ = fcntl(target_borrowed, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
     }
     Ok(())
 }
 
-fn write_all_fd(fd: i32, data: &[u8]) -> Result<()> {
-    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+fn write_all_fd(fd: std::os::fd::BorrowedFd<'_>, data: &[u8]) -> Result<()> {
+    use std::os::fd::AsRawFd;
     let mut off = 0usize;
     while off < data.len() {
-        match nix::unistd::write(borrowed, &data[off..]) {
+        match nix::unistd::write(fd, &data[off..]) {
             Ok(n) => off += n,
             Err(nix::errno::Errno::EINTR) => continue,
-            Err(err) => bail!("write to fd {fd} failed: {err}"),
+            Err(err) => bail!("write to fd {} failed: {err}", fd.as_raw_fd()),
         }
     }
     Ok(())
@@ -326,17 +333,19 @@ fn restore_in_child(
     // 1. Restore working directory.
     let _ = nix::unistd::chdir(cwd_cstr.as_c_str());
 
+    use nix::fcntl::{OFlag, open};
+    use nix::sys::memfd::{MFdFlags, memfd_create};
+    use nix::sys::stat::Mode;
+    use nix::unistd::{Whence, lseek, unlink};
+    use std::os::fd::{AsFd, AsRawFd};
+
     // Optional stdio/PTY rebinding for session restore.
     if let Some((in_fd, out_fd, err_fd)) = opts.stdio_fds {
-        unsafe {
-            if in_fd != 0 {
-                libc::dup2(in_fd, 0);
-            }
-            if out_fd != 1 {
-                libc::dup2(out_fd, 1);
-            }
-            if err_fd != 2 {
-                libc::dup2(err_fd, 2);
+        for (src, dst) in [(in_fd, 0), (out_fd, 1), (err_fd, 2)] {
+            if src != dst {
+                unsafe {
+                    libc::dup2(src, dst);
+                }
             }
         }
     }
@@ -351,26 +360,21 @@ fn restore_in_child(
     let high_fd_base = (max_target_fd + 32).max(128);
 
     // 2. Open pages.img (or materialize resolved delta pages in an anonymous memfd) at a high FD.
-    let raw_pages_fd = if let Some(flat_pages) = resolved_pages {
-        let cname = CString::new("pf_resolved_pages").unwrap();
-        let mfd = unsafe { libc::memfd_create(cname.as_ptr(), libc::MFD_CLOEXEC) };
-        if mfd < 0 {
-            bail!(
-                "memfd_create for resolved pages failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        write_all_fd(mfd, flat_pages)?;
-        unsafe { libc::lseek(mfd, 0, libc::SEEK_SET) };
+    let pages_owned = if let Some(flat_pages) = resolved_pages {
+        let mfd = memfd_create("pf_resolved_pages", MFdFlags::MFD_CLOEXEC)
+            .context("memfd_create for resolved pages failed")?;
+        write_all_fd(mfd.as_fd(), flat_pages)?;
+        let _ = lseek(mfd.as_fd(), 0, Whence::SeekSet);
         mfd
     } else {
-        let fd = unsafe { libc::open(pages_cstr.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-        if fd < 0 {
-            bail!("open pages.img failed: {}", std::io::Error::last_os_error());
-        }
-        fd
+        open(
+            pages_cstr.as_c_str(),
+            OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+            Mode::empty(),
+        )
+        .context("open pages.img failed")?
     };
-    let pages_fd = move_fd_high(raw_pages_fd, high_fd_base)?;
+    let pages_fd = move_fd_high(pages_owned, high_fd_base)?;
 
     // 3. Open backing files for file-backed VMAs at high FDs.
     let mut vmas = snap.vmas.clone();
@@ -379,16 +383,13 @@ fn restore_in_child(
         if (vma.flags & VMA_FLAG_FILE) != 0
             && let Some(Some(path_str)) = snap.vma_paths.get(idx)
         {
-            let cpath = CString::new(path_str.as_bytes())
-                .with_context(|| format!("VMA path CString: {path_str}"))?;
-            let raw_fd = unsafe { libc::open(cpath.as_ptr(), libc::O_RDONLY | libc::O_CLOEXEC) };
-            if raw_fd < 0 {
-                bail!(
-                    "open backing VMA file {path_str} failed: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            let high_fd = move_fd_high(raw_fd, high_fd_base)?;
+            let owned = open(
+                Path::new(path_str),
+                OFlag::O_RDONLY | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .with_context(|| format!("open backing VMA file {path_str} failed"))?;
+            let high_fd = move_fd_high(owned, high_fd_base)?;
             vma.file_fd = high_fd;
             close_fds.push(high_fd);
         }
@@ -417,15 +418,16 @@ fn restore_in_child(
     }
     for (_inode, (r_fd_opt, w_fd_opt, blob_opt)) in pipe_groups {
         if let (Some(target_r), Some(target_w)) = (r_fd_opt, w_fd_opt) {
-            let (pr, pw) =
-                nix::unistd::pipe2(nix::fcntl::OFlag::empty()).context("pipe2 failed")?;
+            let (pr, pw) = nix::unistd::pipe2(OFlag::empty()).context("pipe2 failed")?;
             // Move both ends above target range before dup2 so they don't clobber each other.
-            let hi_r = move_fd_high(std::os::fd::IntoRawFd::into_raw_fd(pr), high_fd_base)?;
-            let hi_w = move_fd_high(std::os::fd::IntoRawFd::into_raw_fd(pw), high_fd_base)?;
+            let hi_r =
+                unsafe { std::os::fd::OwnedFd::from_raw_fd(move_fd_high(pr, high_fd_base)?) };
+            let hi_w =
+                unsafe { std::os::fd::OwnedFd::from_raw_fd(move_fd_high(pw, high_fd_base)?) };
             if let Some(fname) = blob_opt
                 && let Some(data) = fd_blobs.get(fname)
             {
-                write_all_fd(hi_w, data)?;
+                write_all_fd(hi_w.as_fd(), data)?;
             }
             let r_cloexec = snap
                 .fds
@@ -474,25 +476,31 @@ fn restore_in_child(
     }
     for (_pair_id, (fd0_opt, fd1_opt, sock_type, blob0_opt, blob1_opt)) in unix_groups {
         if let (Some(target0), Some(target1)) = (fd0_opt, fd1_opt) {
-            let mut sv = [0i32; 2];
-            if unsafe { libc::socketpair(libc::AF_UNIX, sock_type, 0, sv.as_mut_ptr()) } != 0 {
-                bail!(
-                    "socketpair(AF_UNIX) failed: {}",
-                    std::io::Error::last_os_error()
-                );
-            }
-            let hi0 = move_fd_high(sv[0], high_fd_base)?;
-            let hi1 = move_fd_high(sv[1], high_fd_base)?;
+            let nix_stype = match sock_type {
+                libc::SOCK_STREAM => nix::sys::socket::SockType::Stream,
+                libc::SOCK_DGRAM => nix::sys::socket::SockType::Datagram,
+                libc::SOCK_SEQPACKET => nix::sys::socket::SockType::SeqPacket,
+                other => bail!("unsupported AF_UNIX socketpair type {other}"),
+            };
+            let (s0, s1) = nix::sys::socket::socketpair(
+                nix::sys::socket::AddressFamily::Unix,
+                nix_stype,
+                None,
+                nix::sys::socket::SockFlag::empty(),
+            )
+            .context("socketpair(AF_UNIX) failed")?;
+            let hi0 = unsafe { std::os::fd::OwnedFd::from_raw_fd(move_fd_high(s0, high_fd_base)?) };
+            let hi1 = unsafe { std::os::fd::OwnedFd::from_raw_fd(move_fd_high(s1, high_fd_base)?) };
             // Bytes queued for reading on end0 must be written into end1 (and vice versa).
             if let Some(fname) = blob0_opt
                 && let Some(data) = fd_blobs.get(fname)
             {
-                crate::net::inject_unix_queue(hi1, sock_type, data)?;
+                crate::net::inject_unix_queue(hi1.as_raw_fd(), sock_type, data)?;
             }
             if let Some(fname) = blob1_opt
                 && let Some(data) = fd_blobs.get(fname)
             {
-                crate::net::inject_unix_queue(hi0, sock_type, data)?;
+                crate::net::inject_unix_queue(hi0.as_raw_fd(), sock_type, data)?;
             }
             let c0 = snap
                 .fds
@@ -520,66 +528,49 @@ fn restore_in_child(
             match special {
                 SavedFdPayload::Pipe { .. } => continue, // already restored above
                 SavedFdPayload::Memfd { name, filename } => {
-                    let cname = CString::new(name.as_bytes())
-                        .unwrap_or_else(|_| CString::new("restored").unwrap());
-                    let raw_fd = unsafe { libc::memfd_create(cname.as_ptr(), 0) };
-                    if raw_fd < 0 {
-                        bail!("memfd_create failed: {}", std::io::Error::last_os_error());
-                    }
+                    let mfd = memfd_create(name.as_str(), MFdFlags::empty())
+                        .or_else(|_| memfd_create("restored", MFdFlags::empty()))
+                        .context("memfd_create failed")?;
                     if let Some(data) = fd_blobs.get(filename) {
-                        write_all_fd(raw_fd, data)?;
+                        write_all_fd(mfd.as_fd(), data)?;
                     }
-                    unsafe {
-                        libc::lseek(raw_fd, fd_info.pos as libc::off_t, libc::SEEK_SET);
-                    }
-                    dup_to_exact_fd(raw_fd, fd_info.fd, cloexec)?;
+                    let _ = lseek(mfd.as_fd(), fd_info.pos as libc::off_t, Whence::SeekSet);
+                    dup_to_exact_fd(mfd, fd_info.fd, cloexec)?;
                 }
                 SavedFdPayload::DeletedFile { filename } => {
                     let tmp_path =
                         format!("/tmp/.pf_cr_deleted_{}_{}", std::process::id(), fd_info.fd);
-                    let cpath = CString::new(tmp_path.as_bytes()).unwrap();
-                    let raw_fd = unsafe {
-                        libc::open(
-                            cpath.as_ptr(),
-                            libc::O_RDWR | libc::O_CREAT | libc::O_TRUNC,
-                            0o600,
-                        )
-                    };
-                    if raw_fd < 0 {
-                        bail!(
-                            "create temp for deleted fd failed: {}",
-                            std::io::Error::last_os_error()
-                        );
-                    }
-                    unsafe {
-                        libc::unlink(cpath.as_ptr());
-                    }
+                    let owned = open(
+                        Path::new(&tmp_path),
+                        OFlag::O_RDWR | OFlag::O_CREAT | OFlag::O_TRUNC,
+                        Mode::from_bits_truncate(0o600),
+                    )
+                    .context("create temp for deleted fd failed")?;
+                    let _ = unlink(Path::new(&tmp_path));
                     if let Some(data) = fd_blobs.get(filename) {
-                        write_all_fd(raw_fd, data)?;
+                        write_all_fd(owned.as_fd(), data)?;
                     }
-                    unsafe {
-                        libc::lseek(raw_fd, fd_info.pos as libc::off_t, libc::SEEK_SET);
-                    }
-                    dup_to_exact_fd(raw_fd, fd_info.fd, cloexec)?;
+                    let _ = lseek(owned.as_fd(), fd_info.pos as libc::off_t, Whence::SeekSet);
+                    dup_to_exact_fd(owned, fd_info.fd, cloexec)?;
                 }
                 SavedFdPayload::EventFd { counter, flags } => {
-                    let mut efd_flags = 0i32;
+                    let mut efd_flags = nix::sys::eventfd::EfdFlags::empty();
                     if (*flags & libc::O_NONBLOCK as u32) != 0 {
-                        efd_flags |= libc::EFD_NONBLOCK;
+                        efd_flags |= nix::sys::eventfd::EfdFlags::EFD_NONBLOCK;
                     }
                     if (*flags & libc::O_CLOEXEC as u32) != 0 {
-                        efd_flags |= libc::EFD_CLOEXEC;
+                        efd_flags |= nix::sys::eventfd::EfdFlags::EFD_CLOEXEC;
                     }
-                    let raw_fd = unsafe { libc::eventfd(*counter as u32, efd_flags) };
-                    if raw_fd < 0 {
-                        bail!("eventfd failed: {}", std::io::Error::last_os_error());
-                    }
-                    // If counter exceeded u32::MAX, write the remainder.
+                    let efd = nix::sys::eventfd::EventFd::from_value_and_flags(
+                        *counter as u32,
+                        efd_flags,
+                    )
+                    .context("eventfd failed")?;
                     if *counter > u32::MAX as u64 {
                         let rem = (*counter - u32::MAX as u64).to_ne_bytes();
-                        let _ = write_all_fd(raw_fd, &rem);
+                        let _ = write_all_fd(efd.as_fd(), &rem);
                     }
-                    dup_to_exact_fd(raw_fd, fd_info.fd, cloexec)?;
+                    dup_to_exact_fd(efd.into(), fd_info.fd, cloexec)?;
                 }
                 SavedFdPayload::TimerFd {
                     clock_id,
@@ -589,51 +580,42 @@ fn restore_in_child(
                     value_sec,
                     value_nsec,
                 } => {
-                    let mut tfd_flags = 0i32;
+                    let mut tfd_flags = nix::sys::timerfd::TimerFlags::empty();
                     if (*flags & libc::O_NONBLOCK as u32) != 0 {
-                        tfd_flags |= libc::TFD_NONBLOCK;
+                        tfd_flags |= nix::sys::timerfd::TimerFlags::TFD_NONBLOCK;
                     }
                     if (*flags & libc::O_CLOEXEC as u32) != 0 {
-                        tfd_flags |= libc::TFD_CLOEXEC;
+                        tfd_flags |= nix::sys::timerfd::TimerFlags::TFD_CLOEXEC;
                     }
-                    let raw_fd = unsafe { libc::timerfd_create(*clock_id, tfd_flags) };
-                    if raw_fd < 0 {
-                        bail!("timerfd_create failed: {}", std::io::Error::last_os_error());
-                    }
-                    let spec = libc::itimerspec {
-                        it_interval: libc::timespec {
-                            tv_sec: *interval_sec,
-                            tv_nsec: *interval_nsec,
-                        },
-                        it_value: libc::timespec {
-                            tv_sec: *value_sec,
-                            tv_nsec: *value_nsec,
-                        },
+                    let clk = match *clock_id {
+                        libc::CLOCK_REALTIME => nix::sys::timerfd::ClockId::CLOCK_REALTIME,
+                        libc::CLOCK_BOOTTIME => nix::sys::timerfd::ClockId::CLOCK_BOOTTIME,
+                        _ => nix::sys::timerfd::ClockId::CLOCK_MONOTONIC,
                     };
+                    let tfd = nix::sys::timerfd::TimerFd::new(clk, tfd_flags)
+                        .context("timerfd_create failed")?;
                     if *value_sec != 0
                         || *value_nsec != 0
                         || *interval_sec != 0
                         || *interval_nsec != 0
                     {
-                        let rc = unsafe {
-                            libc::timerfd_settime(raw_fd, 0, &spec, std::ptr::null_mut())
+                        let val = nix::sys::time::TimeSpec::new(*value_sec, *value_nsec);
+                        let intv = nix::sys::time::TimeSpec::new(*interval_sec, *interval_nsec);
+                        let exp = if *interval_sec != 0 || *interval_nsec != 0 {
+                            nix::sys::timerfd::Expiration::IntervalDelayed(val, intv)
+                        } else {
+                            nix::sys::timerfd::Expiration::OneShot(val)
                         };
-                        if rc < 0 {
-                            unsafe { libc::close(raw_fd) };
-                            bail!(
-                                "timerfd_settime failed: {}",
-                                std::io::Error::last_os_error()
-                            );
-                        }
+                        tfd.set(exp, nix::sys::timerfd::TimerSetTimeFlags::empty())
+                            .context("timerfd_settime failed")?;
                     }
-                    dup_to_exact_fd(raw_fd, fd_info.fd, cloexec)?;
+                    dup_to_exact_fd(tfd.into(), fd_info.fd, cloexec)?;
                 }
                 SavedFdPayload::Epoll { .. } => {
-                    let raw_fd = unsafe { libc::epoll_create1(0) };
-                    if raw_fd < 0 {
-                        bail!("epoll_create1 failed: {}", std::io::Error::last_os_error());
-                    }
-                    dup_to_exact_fd(raw_fd, fd_info.fd, cloexec)?;
+                    let ep =
+                        nix::sys::epoll::Epoll::new(nix::sys::epoll::EpollCreateFlags::empty())
+                            .context("epoll_create1 failed")?;
+                    dup_to_exact_fd(ep.0, fd_info.fd, cloexec)?;
                 }
                 SavedFdPayload::UnixSocketPair { .. } => continue, // already restored above
                 SavedFdPayload::ListeningSocket {
@@ -698,21 +680,20 @@ fn restore_in_child(
         if !fd_info.target.starts_with('/') || fd_info.target.ends_with(" (deleted)") {
             continue;
         }
-        let Ok(cpath) = CString::new(fd_info.target.as_bytes()) else {
+        let accmode = (fd_info.flags as i32) & libc::O_ACCMODE;
+        let open_flags =
+            OFlag::from_bits_truncate(accmode | ((fd_info.flags as i32) & libc::O_APPEND));
+        let Ok(owned) = open(
+            Path::new(&fd_info.target),
+            open_flags,
+            Mode::from_bits_truncate(0o666),
+        ) else {
             continue;
         };
-        let accmode = (fd_info.flags as i32) & libc::O_ACCMODE;
-        let open_flags = accmode | ((fd_info.flags as i32) & libc::O_APPEND);
-        let raw_fd = unsafe { libc::open(cpath.as_ptr(), open_flags, 0o666) };
-        if raw_fd < 0 {
-            continue;
-        }
-        dup_to_exact_fd(raw_fd, fd_info.fd, cloexec)?;
         if fd_info.pos > 0 {
-            unsafe {
-                libc::lseek(fd_info.fd, fd_info.pos as libc::off_t, libc::SEEK_SET);
-            }
+            let _ = lseek(owned.as_fd(), fd_info.pos as libc::off_t, Whence::SeekSet);
         }
+        dup_to_exact_fd(owned, fd_info.fd, cloexec)?;
     }
 
     // 4c. Populate epoll interest lists now that all target FDs are at their original numbers.

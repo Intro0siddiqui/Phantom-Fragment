@@ -8,6 +8,6 @@ description = "Rootless, zero-CRIU process checkpoint/restore with freestanding 
 [dependencies]
 anyhow.workspace = true
 libc.workspace = true
-nix = { workspace = true, features = ["fs", "process", "signal", "uio", "event", "poll", "mman", "user", "sched"] }
+nix = { workspace = true, features = ["fs", "process", "signal", "uio", "event", "poll", "mman", "user", "sched", "socket", "net", "term", "time"] }
 serde.workspace = true
 serde_json.workspace = true
