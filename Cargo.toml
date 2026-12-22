@@ -11,6 +11,7 @@ members = [
     "src/core/wasm-rs",
 
     "src/core/kernel-rs",
+    "src/core/checkpoint-rs",
     "src/core/zygote-rs",
     "src/core/task-analyzer-rs",
     "src/core/network-rs",

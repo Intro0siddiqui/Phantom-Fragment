@@ -49,6 +49,11 @@ impl PhantomPaths {
         self.base.join("sessions")
     }
 
+    /// Rootless Rung 2 session checkpoint bundles.
+    pub fn checkpoints(&self) -> PathBuf {
+        self.base.join("checkpoints")
+    }
+
     /// Per-fragment writable layers (upper/work/merged).
     pub fn layers(&self) -> PathBuf {
         self.base.join("layers")

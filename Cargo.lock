@@ -612,6 +612,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "checkpoint-rs"
+version = "3.1.0"
+dependencies = [
+ "anyhow",
+ "libc",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "chrono"
 version = "0.4.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2697,6 +2707,7 @@ dependencies = [
  "bpf-lsm-rs",
  "cc",
  "cgroups-rs",
+ "checkpoint-rs",
  "clap",
  "colored",
  "ctrlc",

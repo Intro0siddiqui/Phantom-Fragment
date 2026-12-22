@@ -50,6 +50,19 @@ pub enum SessionCommands {
         /// Name of the session to unpause
         name: String,
     },
+    /// Checkpoint a session's process state and writable layer to disk (rootless, zero-CRIU)
+    Checkpoint {
+        /// Name of the session to checkpoint
+        name: String,
+        /// Keep the original session running after writing the checkpoint bundle
+        #[arg(long)]
+        leave_running: bool,
+    },
+    /// Restore a checkpointed session from disk
+    Restore {
+        /// Name of the checkpointed session to restore
+        name: String,
+    },
 }
 
 pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
@@ -67,6 +80,11 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
         SessionCommands::Kill { name } => kill(&name),
         SessionCommands::Pause { name } => pause(&name),
         SessionCommands::Unpause { name } => unpause(&name),
+        SessionCommands::Checkpoint {
+            name,
+            leave_running,
+        } => checkpoint(&name, leave_running),
+        SessionCommands::Restore { name } => restore(&name),
     }
 }
 
@@ -190,6 +208,7 @@ pub fn list() -> Result<()> {
             SessionState::Running => "running",
             SessionState::Detached => "detached",
             SessionState::Frozen => "frozen",
+            SessionState::Checkpointed => "checkpointed",
             SessionState::Dead => "dead",
         };
         println!(
@@ -210,6 +229,14 @@ pub fn attach(name: &str) -> Result<()> {
             anyhow::bail!("session not found");
         }
     };
+
+    if meta.state == SessionState::Checkpointed {
+        anyhow::bail!(
+            "Session '{}' is checkpointed on disk; run `phantom session restore {}` first",
+            name,
+            name
+        );
+    }
 
     if meta.state == SessionState::Dead {
         let code = meta.exit_code.unwrap_or(0);
@@ -272,10 +299,12 @@ pub fn kill(name: &str) -> Result<()> {
 
     // The daemon also removes this layer when the command exits; `kill` can run
     // after the daemon is gone, so the client does it too. Idempotent.
-    crate::layer::remove(&crate::layer::session_layer_dir(
-        &crate::config::PhantomPaths::new().layers(),
-        name,
-    ));
+    let paths = crate::config::PhantomPaths::new();
+    crate::layer::remove(&crate::layer::session_layer_dir(&paths.layers(), name));
+    let ckpt_dir = paths.checkpoints().join(name);
+    if ckpt_dir.exists() {
+        let _ = std::fs::remove_dir_all(&ckpt_dir);
+    }
 
     Ok(())
 }
@@ -327,5 +356,152 @@ pub fn unpause(name: &str) -> Result<()> {
 
     crate::daemon::unfreeze_session(&meta.socket, name)?;
     println!("Session '{}' unpaused", name);
+    Ok(())
+}
+
+fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
+    if !src.exists() {
+        return Ok(());
+    }
+    std::fs::create_dir_all(dst).with_context(|| format!("create directory {}", dst.display()))?;
+    for entry in
+        std::fs::read_dir(src).with_context(|| format!("read directory {}", src.display()))?
+    {
+        let entry = entry?;
+        let ty = entry.file_type()?;
+        let dst_path = dst.join(entry.file_name());
+        if ty.is_dir() {
+            copy_dir_recursive(&entry.path(), &dst_path)?;
+        } else if ty.is_symlink() {
+            let target = std::fs::read_link(entry.path())?;
+            let _ = std::fs::remove_file(&dst_path);
+            std::os::unix::fs::symlink(target, &dst_path)?;
+        } else if ty.is_file() {
+            std::fs::copy(entry.path(), &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+pub fn checkpoint(name: &str, leave_running: bool) -> Result<()> {
+    SessionStore::validate_name(name)?;
+
+    let store = SessionStore::new();
+    let meta = match store.load(name)? {
+        Some(m) => m,
+        None => anyhow::bail!("Session '{}' not found", name),
+    };
+
+    if meta.state == SessionState::Checkpointed {
+        anyhow::bail!("Session '{}' is already checkpointed", name);
+    }
+    if !session_is_alive(&meta) {
+        anyhow::bail!("Session '{}' is dead", name);
+    }
+    if meta.state == SessionState::Running {
+        anyhow::bail!("cannot checkpoint attached session: detach first");
+    }
+
+    // If the session is cgroup-frozen, thaw briefly so PTRACE_SEIZE + the
+    // 312-byte Zig parasite can execute read-only inspection syscalls.
+    if meta.state == SessionState::Frozen {
+        crate::daemon::unfreeze_session(&meta.socket, name)
+            .context("unfreeze session prior to checkpoint")?;
+    }
+
+    let paths = crate::config::PhantomPaths::new();
+    let ckpt_dir = paths.checkpoints().join(name);
+    if ckpt_dir.exists() {
+        let _ = std::fs::remove_dir_all(&ckpt_dir);
+    }
+    std::fs::create_dir_all(&ckpt_dir)
+        .with_context(|| format!("create checkpoint dir {}", ckpt_dir.display()))?;
+
+    // Snapshot the session's isolated overlay upper layer into `<ckpt_dir>/upper`.
+    let session_layer = crate::layer::session_layer_dir(&paths.layers(), name);
+    let upper_src = session_layer.join("upper");
+    if upper_src.exists() {
+        copy_dir_recursive(&upper_src, &ckpt_dir.join("upper"))
+            .context("snapshot session overlay upper layer")?;
+    }
+
+    let manifest =
+        checkpoint_rs::dump::checkpoint_pid(meta.command_pid as i32, &ckpt_dir, leave_running)
+            .with_context(|| format!("checkpoint session '{}' (pid {})", name, meta.command_pid))?;
+
+    if !leave_running {
+        let pool_path = pool_dir(&meta.image);
+        if let Ok(mut pool) = FragmentPool::load_from_path(&pool_path) {
+            let _ = pool.release_session_pid(meta.daemon_pid, name);
+        }
+    }
+    store
+        .update(name, |m| {
+            m.checkpoint_dir = Some(ckpt_dir.clone());
+            if !leave_running {
+                m.state = SessionState::Checkpointed;
+                m.command_pid = 0;
+            }
+        })
+        .context("save checkpointed session metadata")?;
+
+    println!(
+        "Session '{}' checkpointed to {} ({} VMAs, {:.1} KiB pages, {} FDs{})",
+        name,
+        ckpt_dir.display(),
+        manifest.vma_count,
+        manifest.pages_len as f64 / 1024.0,
+        manifest.fd_count,
+        if leave_running { ", left running" } else { "" },
+    );
+    Ok(())
+}
+
+pub fn restore(name: &str) -> Result<()> {
+    SessionStore::validate_name(name)?;
+
+    let paths = crate::config::PhantomPaths::new();
+    let store = SessionStore::new();
+    let meta_opt = store.load(name)?;
+
+    let ckpt_dir = meta_opt
+        .as_ref()
+        .and_then(|m| m.checkpoint_dir.clone())
+        .unwrap_or_else(|| paths.checkpoints().join(name));
+
+    if !ckpt_dir.join(checkpoint_rs::bundle::MANIFEST_FILE).exists() {
+        anyhow::bail!(
+            "No checkpoint bundle found for session '{}' at {}",
+            name,
+            ckpt_dir.display()
+        );
+    }
+
+    // Restore the session's overlay upper layer if a snapshot was saved.
+    let saved_upper = ckpt_dir.join("upper");
+    if saved_upper.exists() {
+        let session_layer = crate::layer::session_layer_dir(&paths.layers(), name);
+        let upper_dst = session_layer.join("upper");
+        copy_dir_recursive(&saved_upper, &upper_dst)
+            .context("restore session overlay upper layer")?;
+    }
+
+    let restored_pid = checkpoint_rs::restore::restore_bundle(&ckpt_dir)
+        .with_context(|| format!("restore session '{}' from {}", name, ckpt_dir.display()))?;
+
+    if meta_opt.is_some() {
+        let _ = store.update(name, |m| {
+            m.state = SessionState::Detached;
+            m.command_pid = restored_pid as u32;
+            m.daemon_pid = 0;
+        });
+    }
+
+    println!(
+        "Session '{}' restored from {} (pid {})",
+        name,
+        ckpt_dir.display(),
+        restored_pid
+    );
     Ok(())
 }

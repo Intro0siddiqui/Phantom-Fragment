@@ -1,0 +1,12 @@
+[package]
+name = "checkpoint-rs"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+description = "Rootless, zero-CRIU process checkpoint/restore with freestanding Zig PIC parasite and restorer blobs"
+
+[dependencies]
+anyhow.workspace = true
+libc.workspace = true
+serde.workspace = true
+serde_json.workspace = true

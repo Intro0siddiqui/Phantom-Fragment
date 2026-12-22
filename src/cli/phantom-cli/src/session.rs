@@ -41,6 +41,8 @@ pub enum SessionState {
     Detached,
     /// Command process tree is frozen via cgroup v2 freeze.
     Frozen,
+    /// Process state has been checkpointed to disk (Rung 2).
+    Checkpointed,
     /// Command has exited; awaiting cleanup or one-time exit status retrieval.
     Dead,
 }
@@ -51,6 +53,7 @@ impl std::fmt::Display for SessionState {
             SessionState::Running => write!(f, "running"),
             SessionState::Detached => write!(f, "detached"),
             SessionState::Frozen => write!(f, "frozen"),
+            SessionState::Checkpointed => write!(f, "checkpointed"),
             SessionState::Dead => write!(f, "dead"),
         }
     }
@@ -85,6 +88,9 @@ pub struct SessionMeta {
     /// Optional seconds of idle detachment before freezing via cgroups.
     #[serde(default)]
     pub freeze_after: Option<u64>,
+    /// Path to on-disk checkpoint bundle when checkpointed (Rung 2).
+    #[serde(default)]
+    pub checkpoint_dir: Option<PathBuf>,
 }
 
 /// File lock wrapper for atomic per-session operations.
@@ -152,7 +158,7 @@ pub fn lock_file(dir: &Path, name: &str) -> PathBuf {
 /// NOTE: This function performs socket I/O (`ping_daemon`). Never call this
 /// while holding a session or pool advisory lock.
 pub fn session_is_alive(meta: &SessionMeta) -> bool {
-    if meta.state == SessionState::Dead {
+    if matches!(meta.state, SessionState::Dead | SessionState::Checkpointed) {
         return false;
     }
 
@@ -378,7 +384,9 @@ impl SessionStore {
                 _ => continue,
             };
 
-            if session_is_alive(&meta) {
+            let is_checkpointed = meta.state == SessionState::Checkpointed
+                && meta.checkpoint_dir.as_ref().is_some_and(|d| d.exists());
+            if is_checkpointed || session_is_alive(&meta) {
                 live.push(meta);
             } else {
                 // Dead record: reap file and lock
@@ -418,6 +426,7 @@ mod tests {
             last_attached: 1000,
             exit_code: None,
             freeze_after: None,
+            checkpoint_dir: None,
         }
     }
 

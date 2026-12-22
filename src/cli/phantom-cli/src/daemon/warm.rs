@@ -2704,6 +2704,7 @@ fn handle_session_exec(
         last_attached: now,
         exit_code: None,
         freeze_after: request.freeze_after,
+        checkpoint_dir: None,
     };
     let ring_buffer = Arc::new(Mutex::new(RingBuffer::new(RING_BUFFER_CAPACITY)));
     let (client_relay_daemon, client_relay_client) = if !request.detach {
