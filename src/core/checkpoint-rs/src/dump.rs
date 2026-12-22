@@ -7,7 +7,7 @@ use crate::abi::{
 };
 use crate::bundle::{
     CheckpointManifest, ProcessSnapshot, SavedFdPayload, ThreadSnapshot, current_kernel_release,
-    save_bundle_with_fd_blobs,
+    load_bundle_resolved, save_bundle_with_fd_blobs,
 };
 use crate::fd_steal::PidFd;
 use crate::procfs::{
@@ -48,6 +48,11 @@ fn capture_special_fds(
     let mut pipe_inodes: BTreeMap<u64, Vec<&FdInfo>> = BTreeMap::new();
     for info in fds {
         if info.fd <= 2 {
+            if let Ok(stolen) = pidfd.getfd(info.fd, 0)
+                && let Some(tty) = crate::net::capture_tty_state(stolen.as_raw_fd())
+            {
+                special_fds.insert(info.fd, SavedFdPayload::Tty(tty));
+            }
             continue;
         }
         if let Some(rest) = info.target.strip_prefix("pipe:[")
@@ -197,6 +202,15 @@ fn capture_special_fds(
         }
     }
 
+    crate::net::capture_socket_fds(
+        pid,
+        &pidfd,
+        fds,
+        leave_running,
+        &mut special_fds,
+        &mut fd_blobs,
+    );
+
     (special_fds, fd_blobs)
 }
 
@@ -231,8 +245,73 @@ pub fn checkpoint_pid(
     bundle_dir: &Path,
     leave_running: bool,
 ) -> Result<CheckpointManifest> {
+    checkpoint_pid_incremental(pid, bundle_dir, None, leave_running)
+}
+
+/// Checkpoints a (single- or multi-threaded) process `pid` into `bundle_dir`.
+///
+/// When `parent_bundle_dir` is `Some`, performs an incremental delta checkpoint:
+/// only 4 KiB pages that differ from the resolved parent bundle at the same
+/// virtual address are written to `pages.img`, and `manifest.parent_bundle` links
+/// back to the parent.
+pub fn checkpoint_pid_incremental(
+    pid: i32,
+    bundle_dir: &Path,
+    parent_bundle_dir: Option<&Path>,
+    leave_running: bool,
+) -> Result<CheckpointManifest> {
+    // Load resolved parent pages upfront (before seizing) so freeze time stays minimal.
+    let parent_loaded = match parent_bundle_dir {
+        Some(pdir) => Some((
+            fs::canonicalize(pdir)
+                .unwrap_or_else(|_| pdir.to_path_buf())
+                .to_string_lossy()
+                .into_owned(),
+            load_bundle_resolved(pdir)
+                .with_context(|| format!("load parent bundle {}", pdir.display()))?,
+        )),
+        None => None,
+    };
+    let mut parent_pages: BTreeMap<u64, &[u8]> = BTreeMap::new();
+    if let Some((_, ref loaded)) = parent_loaded {
+        for run in &loaded.snapshot.page_runs {
+            let mut off = 0usize;
+            while (off as u64) < run.len {
+                let start = run.img_offset as usize + off;
+                if start + PAGE_SIZE <= loaded.pages.len() {
+                    parent_pages.insert(
+                        run.dest_addr + off as u64,
+                        &loaded.pages[start..start + PAGE_SIZE],
+                    );
+                }
+                off += PAGE_SIZE;
+            }
+        }
+    }
+
     let mut seized =
         SeizedProcess::seize(pid).with_context(|| format!("seize target pid {pid}"))?;
+
+    // Simultaneously seize all worker threads so memory cannot mutate mid-dump.
+    let mut worker_guards: Vec<(i32, SeizedProcess)> = Vec::new();
+    let mut seized_tids = std::collections::BTreeSet::new();
+    seized_tids.insert(pid);
+    loop {
+        let mut added = false;
+        if let Ok(tids) = list_threads(pid) {
+            for tid in tids {
+                if seized_tids.insert(tid)
+                    && let Ok(t_seized) = SeizedProcess::seize(tid)
+                {
+                    worker_guards.push((tid, t_seized));
+                    added = true;
+                }
+            }
+        }
+        if !added {
+            break;
+        }
+    }
 
     // 1. Capture registers, xstate, signal mask, FDs, CWD, and VMA map.
     let regs = seized.get_regs().context("get_regs")?;
@@ -342,6 +421,9 @@ pub fn checkpoint_pid(
 
                     let skip = if seized.read_mem(addr, &mut page_buf).is_err()
                         || ((flags & VMA_FLAG_ANON) != 0 && page_buf.iter().all(|&b| b == 0))
+                        || parent_pages
+                            .get(&addr)
+                            .is_some_and(|prev| *prev == page_buf.as_slice())
                     {
                         true
                     } else if let Some(ref bf) = backing_file {
@@ -391,7 +473,9 @@ pub fn checkpoint_pid(
                 }
             }
 
-            if first_img_offset != u64::MAX {
+            let parent_has_vma_pages =
+                !parent_pages.is_empty() && parent_pages.range(m.start..m.end).next().is_some();
+            if first_img_offset != u64::MAX || parent_has_vma_pages {
                 flags |= VMA_FLAG_HAS_PAGES;
             }
         }
@@ -422,25 +506,36 @@ pub fn checkpoint_pid(
         fs_base: parasite_output.fs_base,
         clear_child_tid: 0,
     }];
-    if let Ok(tids) = list_threads(pid) {
-        for tid in tids {
-            if tid == pid {
-                continue;
-            }
-            if let Ok(t_seized) = SeizedProcess::seize(tid) {
-                if let (Ok(t_regs), Ok(t_xstate)) = (t_seized.get_regs(), t_seized.get_xstate()) {
-                    let t_sigmask = parse_status_sigblk(tid).unwrap_or(0);
-                    threads.push(ThreadSnapshot {
-                        tid,
-                        regs: t_regs.into(),
-                        xstate: t_xstate,
-                        sigmask: t_sigmask,
-                        fs_base: t_regs.fs_base,
-                        clear_child_tid: 0,
-                    });
+    for (tid, t_seized) in &worker_guards {
+        if let (Ok(t_regs), Ok(t_xstate)) = (t_seized.get_regs(), t_seized.get_xstate()) {
+            let t_sigmask = parse_status_sigblk(*tid).unwrap_or(0);
+            // Locate glibc `struct pthread.tid` (clear_child_tid) inside the worker's
+            // TLS block [fs_base + 0x200 .. fs_base + 0x400] so `set_tid_address` in
+            // restorer.zig wakes `pthread_join` when the restored worker exits.
+            let mut clear_child_tid = 0u64;
+            if t_regs.fs_base != 0 {
+                let mut tls_win = [0u8; 0x200];
+                if seized
+                    .read_mem(t_regs.fs_base + 0x200, &mut tls_win)
+                    .is_ok()
+                {
+                    let needle = tid.to_le_bytes();
+                    for off in (0..tls_win.len()).step_by(4) {
+                        if tls_win[off..off + 4] == needle {
+                            clear_child_tid = t_regs.fs_base + 0x200 + off as u64;
+                            break;
+                        }
+                    }
                 }
-                let _ = t_seized.detach();
             }
+            threads.push(ThreadSnapshot {
+                tid: *tid,
+                regs: t_regs.into(),
+                xstate: t_xstate,
+                sigmask: t_sigmask,
+                fs_base: t_regs.fs_base,
+                clear_child_tid,
+            });
         }
     }
 
@@ -469,16 +564,34 @@ pub fn checkpoint_pid(
         vma_count: snapshot.vmas.len(),
         page_run_count: snapshot.page_runs.len(),
         fd_count: snapshot.fds.len(),
+        parent_bundle: parent_loaded.as_ref().map(|(p, _)| p.clone()),
     };
 
     save_bundle_with_fd_blobs(bundle_dir, &manifest, &snapshot, &pages, &fd_blobs)
         .context("save checkpoint bundle")?;
 
     if leave_running {
+        for (_, w) in worker_guards {
+            let _ = w.detach();
+        }
         seized.detach().context("detach tracee")?;
     } else {
-        seized.mark_dead();
+        // Send process-wide SIGKILL while all threads are ptrace-stopped so zero
+        // user-space instructions execute after snapshot, then detach/reap worker
+        // TIDs so the thread-group leader can be reaped by its parent immediately.
         let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
+        for (tid, mut w) in worker_guards {
+            w.mark_dead();
+            unsafe {
+                let _ = libc::ptrace(libc::PTRACE_DETACH, tid, 0usize, libc::SIGKILL);
+                let mut st = 0i32;
+                let _ = libc::waitpid(tid, &mut st, libc::__WALL);
+            }
+        }
+        seized.mark_dead();
+        unsafe {
+            let _ = libc::ptrace(libc::PTRACE_DETACH, pid, 0usize, libc::SIGKILL);
+        }
     }
 
     Ok(manifest)

@@ -2,7 +2,7 @@
 
 use crate::abi::{ParasiteOutput, RestorerPageRun, RestorerRegs, RestorerVma};
 use crate::procfs::FdInfo;
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::fs;
@@ -33,6 +33,9 @@ pub struct CheckpointManifest {
     pub vma_count: usize,
     pub page_run_count: usize,
     pub fd_count: usize,
+    /// Optional path to parent checkpoint bundle when this bundle is an incremental delta.
+    #[serde(default)]
+    pub parent_bundle: Option<String>,
 }
 
 /// Captured payload for a special file descriptor (`memfd`, unlinked `(deleted)` file,
@@ -62,6 +65,52 @@ pub enum SavedFdPayload {
     },
     /// `epoll` instance interest list parsed from `/proc/<pid>/fdinfo/<fd>`.
     Epoll { entries: Vec<EpollEntry> },
+    /// One end of a self-paired `AF_UNIX` `socketpair`.
+    UnixSocketPair {
+        pair_id: u64,
+        sock_type: i32,
+        end_index: u8,
+        recv_blob: Option<String>,
+    },
+    /// Bound listening socket (`AF_INET` / `AF_INET6`).
+    ListeningSocket {
+        domain: i32,
+        sock_type: i32,
+        protocol: i32,
+        addr: String,
+        port: u16,
+        backlog: i32,
+        reuse_addr: bool,
+    },
+    /// Established TCP socket restored via `TCP_REPAIR` (requires `CAP_NET_ADMIN` / netns).
+    TcpRepairSocket {
+        domain: i32,
+        local_addr: String,
+        local_port: u16,
+        remote_addr: String,
+        remote_port: u16,
+        recv_seq: u32,
+        send_seq: u32,
+        recv_blob: Option<String>,
+        send_blob: Option<String>,
+    },
+    /// Saved TTY `termios` + `winsize` settings.
+    Tty(TtyState),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TtyState {
+    pub c_iflag: u32,
+    pub c_oflag: u32,
+    pub c_cflag: u32,
+    pub c_lflag: u32,
+    pub c_cc: Vec<u8>,
+    pub c_ispeed: u32,
+    pub c_ospeed: u32,
+    pub ws_row: u16,
+    pub ws_col: u16,
+    pub ws_xpixel: u16,
+    pub ws_ypixel: u16,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -191,6 +240,120 @@ pub fn load_bundle(dir: &Path) -> Result<LoadedBundle> {
     })
 }
 
+/// Loads a checkpoint bundle and, if `parent_bundle` is set, walks the ancestor
+/// chain (oldest -> newest) so delta `pages.img` entries override parent pages
+/// at the same virtual address while untouched pages are inherited.
+pub fn load_bundle_resolved(dir: &Path) -> Result<LoadedBundle> {
+    let mut chain: Vec<(std::path::PathBuf, LoadedBundle)> = Vec::new();
+    let mut cur = dir.to_path_buf();
+    let mut visited = std::collections::BTreeSet::new();
+
+    loop {
+        let canon = fs::canonicalize(&cur).unwrap_or_else(|_| cur.clone());
+        if !visited.insert(canon) {
+            bail!(
+                "cycle detected in checkpoint parent_bundle chain at {}",
+                cur.display()
+            );
+        }
+        let b = load_bundle(&cur)?;
+        let parent = b.manifest.parent_bundle.clone();
+        chain.push((cur, b));
+        match parent {
+            Some(p) => {
+                let p_path = Path::new(&p);
+                cur = if p_path.is_absolute() {
+                    p_path.to_path_buf()
+                } else {
+                    chain.last().unwrap().0.join(p_path)
+                };
+            }
+            None => break,
+        }
+    }
+
+    if chain.len() == 1 {
+        return Ok(chain.remove(0).1);
+    }
+
+    let (_leaf_dir, leaf) = chain.remove(0);
+    chain.reverse(); // oldest -> newest ancestor
+
+    const PAGE_SIZE: usize = 4096;
+    let mut page_map: BTreeMap<u64, &[u8]> = BTreeMap::new();
+    for (_d, anc) in &chain {
+        for run in &anc.snapshot.page_runs {
+            let mut off = 0usize;
+            while (off as u64) < run.len {
+                let start = run.img_offset as usize + off;
+                if start + PAGE_SIZE <= anc.pages.len() {
+                    page_map.insert(
+                        run.dest_addr + off as u64,
+                        &anc.pages[start..start + PAGE_SIZE],
+                    );
+                }
+                off += PAGE_SIZE;
+            }
+        }
+    }
+    for run in &leaf.snapshot.page_runs {
+        let mut off = 0usize;
+        while (off as u64) < run.len {
+            let start = run.img_offset as usize + off;
+            if start + PAGE_SIZE <= leaf.pages.len() {
+                page_map.insert(
+                    run.dest_addr + off as u64,
+                    &leaf.pages[start..start + PAGE_SIZE],
+                );
+            }
+            off += PAGE_SIZE;
+        }
+    }
+
+    let mut resolved_pages = Vec::with_capacity(page_map.len() * PAGE_SIZE);
+    let mut resolved_runs = Vec::new();
+    let mut cur_start: Option<u64> = None;
+    let mut cur_img_off = 0u64;
+    let mut cur_len = 0u64;
+    for (addr, data) in page_map {
+        let img_off = resolved_pages.len() as u64;
+        resolved_pages.extend_from_slice(data);
+        if let Some(s) = cur_start {
+            if addr == s + cur_len {
+                cur_len += PAGE_SIZE as u64;
+                continue;
+            }
+            resolved_runs.push(RestorerPageRun {
+                dest_addr: s,
+                len: cur_len,
+                img_offset: cur_img_off,
+            });
+        }
+        cur_start = Some(addr);
+        cur_img_off = img_off;
+        cur_len = PAGE_SIZE as u64;
+    }
+    if let Some(s) = cur_start {
+        resolved_runs.push(RestorerPageRun {
+            dest_addr: s,
+            len: cur_len,
+            img_offset: cur_img_off,
+        });
+    }
+
+    let mut snapshot = leaf.snapshot;
+    snapshot.page_runs = resolved_runs;
+    let mut manifest = leaf.manifest;
+    manifest.pages_len = resolved_pages.len() as u64;
+    manifest.page_run_count = snapshot.page_runs.len();
+
+    Ok(LoadedBundle {
+        manifest,
+        snapshot,
+        pages: resolved_pages,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -260,6 +423,7 @@ mod tests {
             vma_count: snapshot.vmas.len(),
             page_run_count: snapshot.page_runs.len(),
             fd_count: snapshot.fds.len(),
+            parent_bundle: None,
         };
 
         save_bundle(&dir, &manifest, &snapshot, &pages).unwrap();

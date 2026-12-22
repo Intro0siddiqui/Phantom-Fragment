@@ -253,6 +253,26 @@ pub struct RestorerArgs {
     pub close_fds_count: u32,
     pub close_fds_ptr: u64,
     pub sigframe_scratch: u64,
+    pub worker_count: u32,
+    pub _mt_pad: u32,
+    pub workers_ptr: u64,
+    pub barrier_ptr: u64,
+}
+
+/// Per-worker thread descriptor passed to `restorer.bin` for multi-thread fan-out.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct RestorerThread {
+    pub regs: RestorerRegs,
+    pub sigmask: u64,
+    pub fs_base: u64,
+    pub gs_base: u64,
+    pub xstate_ptr: u64,
+    pub xstate_len: u32,
+    pub _pad: u32,
+    pub sigframe_scratch: u64,
+    pub worker_stack_top: u64,
+    pub clear_child_tid: u64,
 }
 
 impl Default for RestorerArgs {
@@ -282,6 +302,10 @@ impl Default for RestorerArgs {
             close_fds_count: 0,
             close_fds_ptr: 0,
             sigframe_scratch: 0,
+            worker_count: 0,
+            _mt_pad: 0,
+            workers_ptr: 0,
+            barrier_ptr: 0,
         }
     }
 }
@@ -354,7 +378,19 @@ const _: () =
     assert!(offset_of!(RestorerRegs, gs_base) == offset_of!(libc::user_regs_struct, gs_base));
 const _: () = assert!(offset_of!(RestorerRegs, gs) == offset_of!(libc::user_regs_struct, gs));
 
-const _: () = assert!(size_of::<RestorerArgs>() == 2520);
+const _: () = assert!(size_of::<RestorerThread>() == 280);
+const _: () = assert!(offset_of!(RestorerThread, regs) == 0);
+const _: () = assert!(offset_of!(RestorerThread, sigmask) == 216);
+const _: () = assert!(offset_of!(RestorerThread, fs_base) == 224);
+const _: () = assert!(offset_of!(RestorerThread, gs_base) == 232);
+const _: () = assert!(offset_of!(RestorerThread, xstate_ptr) == 240);
+const _: () = assert!(offset_of!(RestorerThread, xstate_len) == 248);
+const _: () = assert!(offset_of!(RestorerThread, _pad) == 252);
+const _: () = assert!(offset_of!(RestorerThread, sigframe_scratch) == 256);
+const _: () = assert!(offset_of!(RestorerThread, worker_stack_top) == 264);
+const _: () = assert!(offset_of!(RestorerThread, clear_child_tid) == 272);
+
+const _: () = assert!(size_of::<RestorerArgs>() == 2544);
 const _: () = assert!(offset_of!(RestorerArgs, magic) == 0);
 const _: () = assert!(offset_of!(RestorerArgs, pages_fd) == 8);
 const _: () = assert!(offset_of!(RestorerArgs, unmap_count) == 12);
@@ -379,6 +415,10 @@ const _: () = assert!(offset_of!(RestorerArgs, xstate_len) == 2496);
 const _: () = assert!(offset_of!(RestorerArgs, close_fds_count) == 2500);
 const _: () = assert!(offset_of!(RestorerArgs, close_fds_ptr) == 2504);
 const _: () = assert!(offset_of!(RestorerArgs, sigframe_scratch) == 2512);
+const _: () = assert!(offset_of!(RestorerArgs, worker_count) == 2520);
+const _: () = assert!(offset_of!(RestorerArgs, _mt_pad) == 2524);
+const _: () = assert!(offset_of!(RestorerArgs, workers_ptr) == 2528);
+const _: () = assert!(offset_of!(RestorerArgs, barrier_ptr) == 2536);
 
 #[cfg(test)]
 mod tests {
@@ -400,7 +440,8 @@ mod tests {
         assert_eq!(size_of::<RestorerVma>(), 48);
         assert_eq!(size_of::<RestorerPageRun>(), 24);
         assert_eq!(size_of::<RestorerRegs>(), 216);
-        assert_eq!(size_of::<RestorerArgs>(), 2520);
+        assert_eq!(size_of::<RestorerThread>(), 280);
+        assert_eq!(size_of::<RestorerArgs>(), 2544);
 
         let args = RestorerArgs::default();
         assert_eq!(args.magic, RESTORER_MAGIC);

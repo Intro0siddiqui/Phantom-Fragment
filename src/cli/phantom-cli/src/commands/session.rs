@@ -57,6 +57,9 @@ pub enum SessionCommands {
         /// Keep the original session running after writing the checkpoint bundle
         #[arg(long)]
         leave_running: bool,
+        /// Parent checkpoint bundle directory for an incremental delta checkpoint
+        #[arg(long)]
+        parent: Option<std::path::PathBuf>,
     },
     /// Restore a checkpointed session from disk
     Restore {
@@ -65,6 +68,9 @@ pub enum SessionCommands {
         /// Unshare a fresh rootless user+PID namespace before restoring
         #[arg(long)]
         user_pid_ns: bool,
+        /// Preserve an exact target PID (> 1) inside a fresh rootless user+PID namespace
+        #[arg(long)]
+        preserve_pid: Option<i32>,
     },
 }
 
@@ -86,8 +92,13 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
         SessionCommands::Checkpoint {
             name,
             leave_running,
-        } => checkpoint(&name, leave_running),
-        SessionCommands::Restore { name, user_pid_ns } => restore(&name, user_pid_ns),
+            parent,
+        } => checkpoint(&name, leave_running, parent.as_deref()),
+        SessionCommands::Restore {
+            name,
+            user_pid_ns,
+            preserve_pid,
+        } => restore(&name, user_pid_ns, preserve_pid),
     }
 }
 
@@ -386,7 +397,7 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()
     Ok(())
 }
 
-pub fn checkpoint(name: &str, leave_running: bool) -> Result<()> {
+pub fn checkpoint(name: &str, leave_running: bool, parent: Option<&std::path::Path>) -> Result<()> {
     SessionStore::validate_name(name)?;
 
     let store = SessionStore::new();
@@ -428,9 +439,13 @@ pub fn checkpoint(name: &str, leave_running: bool) -> Result<()> {
             .context("snapshot session overlay upper layer")?;
     }
 
-    let manifest =
-        checkpoint_rs::dump::checkpoint_pid(meta.command_pid as i32, &ckpt_dir, leave_running)
-            .with_context(|| format!("checkpoint session '{}' (pid {})", name, meta.command_pid))?;
+    let manifest = checkpoint_rs::dump::checkpoint_pid_incremental(
+        meta.command_pid as i32,
+        &ckpt_dir,
+        parent,
+        leave_running,
+    )
+    .with_context(|| format!("checkpoint session '{}' (pid {})", name, meta.command_pid))?;
 
     if !leave_running {
         let pool_path = pool_dir(&meta.image);
@@ -460,7 +475,7 @@ pub fn checkpoint(name: &str, leave_running: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn restore(name: &str, use_user_pid_ns: bool) -> Result<()> {
+pub fn restore(name: &str, use_user_pid_ns: bool, preserve_pid: Option<i32>) -> Result<()> {
     SessionStore::validate_name(name)?;
 
     let paths = crate::config::PhantomPaths::new();
@@ -490,7 +505,8 @@ pub fn restore(name: &str, use_user_pid_ns: bool) -> Result<()> {
     }
 
     let opts = checkpoint_rs::restore::RestoreOptions {
-        use_user_pid_ns,
+        use_user_pid_ns: use_user_pid_ns || preserve_pid.is_some(),
+        preserve_pid,
         ..Default::default()
     };
     let restored_pid = checkpoint_rs::restore::restore_bundle_with_options(&ckpt_dir, &opts)

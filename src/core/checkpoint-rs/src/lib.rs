@@ -2,6 +2,7 @@ pub mod abi;
 pub mod bundle;
 pub mod dump;
 pub mod fd_steal;
+pub mod net;
 pub mod ns;
 pub mod procfs;
 pub mod ptrace;
@@ -542,5 +543,653 @@ int main(int argc, char **argv) {
         );
 
         let _ = fs::remove_dir_all(&bundle_dir);
+    }
+
+    #[test]
+    fn live_end_to_end_multithread_checkpoint_and_restore() {
+        let tmp = std::env::temp_dir().join(format!("pf_cr_mt_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src_path = tmp.join("mt.c");
+        let bin_path = tmp.join("mt");
+        let ready_path = tmp.join("ready");
+        let out_path = tmp.join("out.txt");
+        let bundle_dir = tmp.join("bundle");
+
+        let c_src = r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <pthread.h>
+#include <signal.h>
+#include <stdatomic.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <time.h>
+#include <unistd.h>
+
+static _Atomic uint64_t g_worker_ticks = 0;
+static _Atomic int g_worker_ready = 0;
+static _Atomic int g_stop = 0;
+
+static void on_usr1(int sig) {
+    (void)sig;
+    atomic_store(&g_stop, 1);
+}
+
+static void *worker_fn(void *arg) {
+    (void)arg;
+    struct timespec ts = {0, 5000000};
+    atomic_store(&g_worker_ready, 1);
+    while (!atomic_load(&g_stop)) {
+        atomic_fetch_add(&g_worker_ticks, 1);
+        nanosleep(&ts, NULL);
+    }
+    return (void *)(uintptr_t)0xCAFE;
+}
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    const char *ready_path = argv[1];
+    const char *out_path = argv[2];
+
+    struct sigaction sa;
+    sa.sa_handler = on_usr1;
+    sigemptyset(&sa.sa_mask);
+    sa.sa_flags = SA_RESTART;
+    if (sigaction(SIGUSR1, &sa, NULL) != 0) return 3;
+
+    pthread_t th;
+    if (pthread_create(&th, NULL, worker_fn, NULL) != 0) return 4;
+
+    struct timespec ts = {0, 5000000};
+    while (!atomic_load(&g_worker_ready) || atomic_load(&g_worker_ticks) < 3) {
+        nanosleep(&ts, NULL);
+    }
+
+    int rfd = open(ready_path, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (rfd < 0) return 5;
+    (void)write(rfd, "ok\n", 3);
+    close(rfd);
+
+    uint64_t main_ticks = 0;
+    while (!atomic_load(&g_stop)) {
+        main_ticks++;
+        nanosleep(&ts, NULL);
+    }
+
+    void *ret = NULL;
+    if (pthread_join(th, &ret) != 0) return 6;
+
+    FILE *f = fopen(out_path, "w");
+    if (!f) return 7;
+    fprintf(f, "worker=%llu main=%llu ret=%#lx\n",
+            (unsigned long long)atomic_load(&g_worker_ticks),
+            (unsigned long long)main_ticks,
+            (unsigned long)(uintptr_t)ret);
+    fclose(f);
+    return 0;
+}
+"#;
+        fs::write(&src_path, c_src).unwrap();
+        let status = Command::new("gcc")
+            .args([
+                "-O1",
+                "-pthread",
+                src_path.to_str().unwrap(),
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke gcc -pthread");
+        assert!(status.success(), "gcc failed to compile mt.c");
+
+        let mut child = Command::new(&bin_path)
+            .args([ready_path.to_str().unwrap(), out_path.to_str().unwrap()])
+            .spawn()
+            .expect("spawn mt target");
+        let orig_pid = child.id() as i32;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_path.exists() {
+            assert!(Instant::now() < deadline, "mt target never signaled ready");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        std::thread::sleep(Duration::from_millis(25));
+
+        let manifest =
+            dump::checkpoint_pid(orig_pid, &bundle_dir, false).expect("checkpoint_pid mt");
+        assert!(manifest.vma_count > 0);
+        let _ = child.wait();
+
+        let loaded = bundle::load_bundle(&bundle_dir).expect("load mt bundle");
+        assert!(
+            loaded.snapshot.threads.len() >= 2,
+            "expected >= 2 threads captured, got {}",
+            loaded.snapshot.threads.len()
+        );
+
+        let restored_pid = restore::restore_bundle(&bundle_dir).expect("restore mt bundle");
+        // Let both restored threads run for ~60ms so worker increments post-restore.
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(unsafe { libc::kill(restored_pid, libc::SIGUSR1) }, 0);
+
+        let mut st = 0i32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let r = unsafe { libc::waitpid(restored_pid, &mut st, libc::WNOHANG) };
+            if r == restored_pid {
+                break;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "restored mt pid {restored_pid} timed out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+            "restored mt process failed: st={st:#x} (exit={:?}, sig={:?})",
+            libc::WIFEXITED(st).then(|| libc::WEXITSTATUS(st)),
+            libc::WIFSIGNALED(st).then(|| libc::WTERMSIG(st)),
+        );
+
+        let out = fs::read_to_string(&out_path).expect("read mt out.txt");
+        assert!(
+            out.contains("ret=0xcafe"),
+            "worker thread did not join with expected value: {out:?}"
+        );
+        let worker_ticks: u64 = out
+            .split_whitespace()
+            .find_map(|tok| tok.strip_prefix("worker="))
+            .and_then(|v| v.parse().ok())
+            .unwrap_or(0);
+        assert!(
+            worker_ticks >= 5,
+            "worker thread ticks too low after restore: {out:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_end_to_end_incremental_delta_checkpoint_and_restore() {
+        let tmp = std::env::temp_dir().join(format!("pf_cr_delta_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src_path = tmp.join("delta.c");
+        let bin_path = tmp.join("delta");
+        let ready1_path = tmp.join("ready1");
+        let ready2_path = tmp.join("ready2");
+        let out_path = tmp.join("out.txt");
+        let base_bundle = tmp.join("base");
+        let delta_bundle = tmp.join("delta_bundle");
+
+        let c_src = r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_phase = 0;
+
+static void on_usr1(int sig) { (void)sig; g_phase = 1; }
+static void on_usr2(int sig) { (void)sig; g_phase = 2; }
+
+int main(int argc, char **argv) {
+    if (argc < 4) return 2;
+    const char *r1 = argv[1];
+    const char *r2 = argv[2];
+    const char *out = argv[3];
+
+    struct sigaction sa1 = {0}, sa2 = {0};
+    sa1.sa_handler = on_usr1; sigemptyset(&sa1.sa_mask); sa1.sa_flags = SA_RESTART;
+    sa2.sa_handler = on_usr2; sigemptyset(&sa2.sa_mask); sa2.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa1, NULL);
+    sigaction(SIGUSR2, &sa2, NULL);
+
+    // Allocate 64 pages (256 KiB) of distinct non-zero data.
+    size_t sz = 64 * 4096;
+    uint8_t *buf = mmap(NULL, sz, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (buf == MAP_FAILED) return 3;
+    for (size_t i = 0; i < sz; i++) {
+        buf[i] = (uint8_t)((i * 31 + 7) & 0xff);
+    }
+
+    int fd = open(r1, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd >= 0) { (void)write(fd, "1\n", 2); close(fd); }
+
+    struct timespec ts = {0, 10000000};
+    while (g_phase < 1) nanosleep(&ts, NULL);
+
+    // Mutate only page 0 after base checkpoint.
+    memset(buf, 0xAB, 4096);
+
+    fd = open(r2, O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (fd >= 0) { (void)write(fd, "2\n", 2); close(fd); }
+
+    while (g_phase < 2) nanosleep(&ts, NULL);
+
+    // Verify mutated page 0 and untouched page 63.
+    int p0_ok = (buf[0] == 0xAB && buf[4095] == 0xAB);
+    size_t idx63 = 63 * 4096 + 123;
+    int p63_ok = (buf[idx63] == (uint8_t)((idx63 * 31 + 7) & 0xff));
+
+    FILE *f = fopen(out, "w");
+    if (!f) return 4;
+    fprintf(f, "p0_ok=%d p63_ok=%d\n", p0_ok, p63_ok);
+    fclose(f);
+    return 0;
+}
+"#;
+        fs::write(&src_path, c_src).unwrap();
+        let status = Command::new("gcc")
+            .args([
+                "-O1",
+                src_path.to_str().unwrap(),
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke gcc");
+        assert!(status.success());
+
+        let mut child = Command::new(&bin_path)
+            .args([
+                ready1_path.to_str().unwrap(),
+                ready2_path.to_str().unwrap(),
+                out_path.to_str().unwrap(),
+            ])
+            .spawn()
+            .expect("spawn delta target");
+        let orig_pid = child.id() as i32;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready1_path.exists() {
+            assert!(Instant::now() < deadline, "ready1 timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 1. Base checkpoint with --leave-running.
+        let base_manifest =
+            dump::checkpoint_pid(orig_pid, &base_bundle, true).expect("base checkpoint");
+        assert!(base_manifest.pages_len >= 64 * 4096);
+
+        // Signal target to mutate 1 page and signal ready2.
+        assert_eq!(unsafe { libc::kill(orig_pid, libc::SIGUSR1) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready2_path.exists() {
+            assert!(Instant::now() < deadline, "ready2 timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 2. Incremental delta checkpoint (and kill original).
+        let delta_manifest =
+            dump::checkpoint_pid_incremental(orig_pid, &delta_bundle, Some(&base_bundle), false)
+                .expect("incremental delta checkpoint");
+        let _ = child.wait();
+
+        assert!(
+            delta_manifest.parent_bundle.is_some(),
+            "delta manifest missing parent_bundle link"
+        );
+        assert!(
+            delta_manifest.pages_len < base_manifest.pages_len,
+            "expected delta ({}) < base ({})",
+            delta_manifest.pages_len,
+            base_manifest.pages_len
+        );
+
+        // 3. Restore directly from the delta bundle and verify both mutated & inherited pages.
+        let restored_pid = restore::restore_bundle(&delta_bundle).expect("restore delta");
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(unsafe { libc::kill(restored_pid, libc::SIGUSR2) }, 0);
+
+        let mut st = 0i32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let r = unsafe { libc::waitpid(restored_pid, &mut st, libc::WNOHANG) };
+            if r == restored_pid {
+                break;
+            }
+            assert!(Instant::now() < deadline, "delta restored pid timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+            "st={st:#x}"
+        );
+
+        let got = fs::read_to_string(&out_path).expect("read delta out.txt");
+        assert_eq!(
+            got.trim(),
+            "p0_ok=1 p63_ok=1",
+            "unexpected delta result: {got:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_end_to_end_unix_socketpair_and_listening_tcp() {
+        let tmp = std::env::temp_dir().join(format!("pf_cr_sock_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src_path = tmp.join("sock.c");
+        let bin_path = tmp.join("sock");
+        let ready_path = tmp.join("ready");
+        let out_path = tmp.join("out.txt");
+        let bundle_dir = tmp.join("bundle");
+
+        let c_src = r#"
+#define _GNU_SOURCE
+#include <arpa/inet.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <signal.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_go = 0;
+static void on_usr1(int sig) { (void)sig; g_go = 1; }
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    const char *ready_path = argv[1];
+    const char *out_path = argv[2];
+
+    struct sigaction sa = {0};
+    sa.sa_handler = on_usr1; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa, NULL);
+
+    int sp_stream[2], sp_dgram[2];
+    if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_NONBLOCK, 0, sp_stream) != 0) return 3;
+    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, sp_dgram) != 0) return 4;
+
+    if (write(sp_stream[1], "hello-stream", 12) != 12) return 5;
+    if (send(sp_dgram[1], "dgram-1", 7, 0) != 7) return 6;
+    if (send(sp_dgram[1], "dgram-2", 7, 0) != 7) return 7;
+
+    int lfd = socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK, 0);
+    if (lfd < 0) return 8;
+    int one = 1;
+    setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof(one));
+    struct sockaddr_in addr = {0};
+    addr.sin_family = AF_INET;
+    addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    addr.sin_port = 0;
+    if (bind(lfd, (struct sockaddr *)&addr, sizeof(addr)) != 0) return 9;
+    if (listen(lfd, 8) != 0) return 10;
+    socklen_t alen = sizeof(addr);
+    if (getsockname(lfd, (struct sockaddr *)&addr, &alen) != 0) return 11;
+    uint16_t port = ntohs(addr.sin_port);
+
+    FILE *rf = fopen(ready_path, "w");
+    if (!rf) return 12;
+    fprintf(rf, "%u\n", (unsigned)port);
+    fclose(rf);
+
+    struct timespec ts = {0, 10000000};
+    while (!g_go) nanosleep(&ts, NULL);
+
+    char sbuf[32] = {0}, d1[32] = {0}, d2[32] = {0};
+    ssize_t sn = read(sp_stream[0], sbuf, sizeof(sbuf) - 1);
+    ssize_t dn1 = recv(sp_dgram[0], d1, sizeof(d1) - 1, 0);
+    ssize_t dn2 = recv(sp_dgram[0], d2, sizeof(d2) - 1, 0);
+
+    // Accept the connection made by the test harness to the restored listening socket.
+    int cfd = -1;
+    for (int i = 0; i < 100 && cfd < 0; i++) {
+        cfd = accept(lfd, NULL, NULL);
+        if (cfd < 0) nanosleep(&ts, NULL);
+    }
+    char tbuf[32] = {0};
+    ssize_t tn = -1;
+    if (cfd >= 0) {
+        for (int i = 0; i < 50 && tn <= 0; i++) {
+            tn = read(cfd, tbuf, sizeof(tbuf) - 1);
+            if (tn <= 0) nanosleep(&ts, NULL);
+        }
+        close(cfd);
+    }
+
+    FILE *of = fopen(out_path, "w");
+    if (!of) return 13;
+    fprintf(of, "stream=%zd:%s d1=%zd:%s d2=%zd:%s tcp=%zd:%s\n",
+            sn, sbuf, dn1, d1, dn2, d2, tn, tbuf);
+    fclose(of);
+    return 0;
+}
+"#;
+        fs::write(&src_path, c_src).unwrap();
+        let status = Command::new("gcc")
+            .args([
+                "-O1",
+                src_path.to_str().unwrap(),
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke gcc");
+        assert!(status.success());
+
+        let mut child = Command::new(&bin_path)
+            .args([ready_path.to_str().unwrap(), out_path.to_str().unwrap()])
+            .spawn()
+            .expect("spawn sock target");
+        let orig_pid = child.id() as i32;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        let port: u16 = loop {
+            if let Ok(txt) = fs::read_to_string(&ready_path)
+                && let Ok(p) = txt.trim().parse::<u16>()
+                && p > 0
+            {
+                break p;
+            }
+            assert!(Instant::now() < deadline, "sock ready timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+
+        let manifest = dump::checkpoint_pid(orig_pid, &bundle_dir, false).expect("checkpoint sock");
+        assert!(manifest.fd_count >= 5);
+        let _ = child.wait();
+
+        let restored_pid = restore::restore_bundle(&bundle_dir).expect("restore sock");
+        std::thread::sleep(Duration::from_millis(40));
+
+        // Connect to the restored listening TCP socket on 127.0.0.1:<port> and send payload.
+        let mut tcp = std::net::TcpStream::connect(("127.0.0.1", port))
+            .expect("connect to restored listening TCP socket");
+        use std::io::Write as _;
+        tcp.write_all(b"tcp-ping").expect("write tcp-ping");
+        drop(tcp);
+
+        assert_eq!(unsafe { libc::kill(restored_pid, libc::SIGUSR1) }, 0);
+
+        let mut st = 0i32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let r = unsafe { libc::waitpid(restored_pid, &mut st, libc::WNOHANG) };
+            if r == restored_pid {
+                break;
+            }
+            assert!(Instant::now() < deadline, "restored sock pid timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+            "st={st:#x}"
+        );
+
+        let got = fs::read_to_string(&out_path).expect("read sock out.txt");
+        assert_eq!(
+            got.trim(),
+            "stream=12:hello-stream d1=7:dgram-1 d2=7:dgram-2 tcp=8:tcp-ping",
+            "unexpected socket restore result: {got:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_end_to_end_pid_preservation_and_tty_state() {
+        // 1. Verify PTY termios + winsize roundtrip via net::{capture,apply}_tty_state.
+        fn open_test_pty() -> (i32, i32) {
+            unsafe {
+                let m = libc::posix_openpt(libc::O_RDWR | libc::O_NOCTTY);
+                assert!(m >= 0, "posix_openpt failed");
+                assert_eq!(libc::grantpt(m), 0, "grantpt failed");
+                assert_eq!(libc::unlockpt(m), 0, "unlockpt failed");
+                let name = libc::ptsname(m);
+                assert!(!name.is_null(), "ptsname failed");
+                let s = libc::open(name, libc::O_RDWR | libc::O_NOCTTY);
+                assert!(s >= 0, "open pts slave failed");
+                (m, s)
+            }
+        }
+        let (m1, slave_fd) = open_test_pty();
+        let ws = libc::winsize {
+            ws_row: 42,
+            ws_col: 132,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        assert_eq!(unsafe { libc::ioctl(slave_fd, libc::TIOCSWINSZ, &ws) }, 0);
+        let captured = net::capture_tty_state(slave_fd).expect("capture_tty_state");
+        assert_eq!(captured.ws_row, 42);
+        assert_eq!(captured.ws_col, 132);
+
+        let (m2, slave2_fd) = open_test_pty();
+        net::apply_tty_state(slave2_fd, &captured);
+        let roundtripped = net::capture_tty_state(slave2_fd).expect("capture_tty_state 2");
+        assert_eq!(roundtripped.ws_row, 42);
+        assert_eq!(roundtripped.ws_col, 132);
+        assert_eq!(roundtripped.c_lflag, captured.c_lflag);
+        unsafe {
+            libc::close(slave_fd);
+            libc::close(m1);
+            libc::close(slave2_fd);
+            libc::close(m2);
+        }
+
+        // 2. Verify exact PID preservation inside rootless CLONE_NEWUSER | CLONE_NEWPID.
+        if !ns::unprivileged_userns_available() {
+            return;
+        }
+        let tmp = std::env::temp_dir().join(format!("pf_cr_pidns_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+
+        let src_path = tmp.join("pidcheck.c");
+        let bin_path = tmp.join("pidcheck");
+        let ready_path = tmp.join("ready");
+        let out_path = tmp.join("pid_out.txt");
+        let bundle_dir = tmp.join("bundle");
+
+        let c_src = r#"
+#define _GNU_SOURCE
+#include <fcntl.h>
+#include <signal.h>
+#include <stdio.h>
+#include <time.h>
+#include <unistd.h>
+
+static volatile sig_atomic_t g_go = 0;
+static void on_usr1(int sig) { (void)sig; g_go = 1; }
+
+int main(int argc, char **argv) {
+    if (argc < 3) return 2;
+    struct sigaction sa = {0};
+    sa.sa_handler = on_usr1; sigemptyset(&sa.sa_mask); sa.sa_flags = SA_RESTART;
+    sigaction(SIGUSR1, &sa, NULL);
+
+    int rfd = open(argv[1], O_CREAT | O_WRONLY | O_TRUNC, 0644);
+    if (rfd >= 0) { (void)write(rfd, "ok\n", 3); close(rfd); }
+
+    struct timespec ts = {0, 10000000};
+    for (int i = 0; i < 15 && !g_go; i++) nanosleep(&ts, NULL);
+
+    // Use raw SYS_getpid (39) to avoid any glibc PID cache.
+    long my_pid = syscall(39);
+    FILE *f = fopen(argv[2], "w");
+    if (!f) return 3;
+    fprintf(f, "pid=%ld\n", my_pid);
+    fclose(f);
+    return 0;
+}
+"#;
+        fs::write(&src_path, c_src).unwrap();
+        let status = Command::new("gcc")
+            .args([
+                "-O1",
+                src_path.to_str().unwrap(),
+                "-o",
+                bin_path.to_str().unwrap(),
+            ])
+            .status()
+            .expect("invoke gcc");
+        assert!(status.success());
+
+        let mut child = Command::new(&bin_path)
+            .args([ready_path.to_str().unwrap(), out_path.to_str().unwrap()])
+            .spawn()
+            .expect("spawn pidcheck");
+        let orig_pid = child.id() as i32;
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !ready_path.exists() {
+            assert!(Instant::now() < deadline, "pidcheck ready timeout");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        dump::checkpoint_pid(orig_pid, &bundle_dir, false).expect("checkpoint pidcheck");
+        let _ = child.wait();
+
+        let opts = restore::RestoreOptions {
+            use_user_pid_ns: true,
+            preserve_pid: Some(1234),
+            ..Default::default()
+        };
+        let helper_pid =
+            restore::restore_bundle_with_options(&bundle_dir, &opts).expect("restore preserve_pid");
+
+        let mut st = 0i32;
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let r = unsafe { libc::waitpid(helper_pid, &mut st, libc::WNOHANG) };
+            if r == helper_pid {
+                break;
+            }
+            assert!(Instant::now() < deadline, "pidns restore timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+            "st={st:#x}"
+        );
+
+        let got = fs::read_to_string(&out_path).expect("read pid_out.txt");
+        assert_eq!(
+            got.trim(),
+            "pid=1234",
+            "expected preserved PID 1234, got {got:?}"
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

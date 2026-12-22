@@ -1,6 +1,7 @@
 // Freestanding x86_64 PIC restorer blob for Phantom Fragment (src/core/checkpoint-rs).
+// Phase 2 multi-thread restore architecture.
 // Build: zig build-obj -target x86_64-freestanding -O ReleaseSmall -fPIC -fno-stack-check -fno-stack-protector restorer.zig
-//        ld.lld -T restorer.ld --oformat=elf64-x86-64 -o restorer.elf restorer.o
+//        ld -T restorer.ld --oformat=elf64-x86-64 -o restorer.elf restorer.o
 //        objcopy -O binary restorer.elf restorer.bin
 //
 // Entry point `_start(args: *const RestorerArgs)` is guaranteed at byte offset 0.
@@ -91,6 +92,19 @@ pub const RestorerRegs = extern struct {
     gs: u64,
 };
 
+pub const RestorerThread = extern struct {
+    regs: RestorerRegs,
+    sigmask: u64,
+    fs_base: u64,
+    gs_base: u64,
+    xstate_ptr: u64,
+    xstate_len: u32,
+    _pad: u32,
+    sigframe_scratch: u64,
+    worker_stack_top: u64,
+    clear_child_tid: u64,
+};
+
 pub const RestorerArgs = extern struct {
     magic: u64,
     pages_fd: i32,
@@ -116,6 +130,11 @@ pub const RestorerArgs = extern struct {
     close_fds_count: u32,
     close_fds_ptr: u64,
     sigframe_scratch: u64,
+    // Phase 2 multi-thread additions:
+    worker_count: u32,
+    _mt_pad: u32,
+    workers_ptr: u64,
+    barrier_ptr: u64,
 };
 
 // ---------------------------------------------------------------------------
@@ -180,6 +199,29 @@ comptime {
     if (@offsetOf(RestorerVma, "pages_img_offset") != 40) @compileError("RestorerVma.pages_img_offset offset != 40");
     if (@sizeOf(RestorerPageRun) != 24) @compileError("RestorerPageRun size != 24");
     if (@sizeOf(RestorerRegs) != 216) @compileError("RestorerRegs size != 216");
+
+    // RestorerThread (280 bytes, align 8, zero implicit padding)
+    if (@sizeOf(RestorerThread) != 280) @compileError("RestorerThread size != 280");
+    if (@alignOf(RestorerThread) != 8) @compileError("RestorerThread align != 8");
+    if (@offsetOf(RestorerThread, "regs") != 0) @compileError("RestorerThread.regs offset != 0");
+    if (@offsetOf(RestorerThread, "sigmask") != 216) @compileError("RestorerThread.sigmask offset != 216");
+    if (@offsetOf(RestorerThread, "fs_base") != 224) @compileError("RestorerThread.fs_base offset != 224");
+    if (@offsetOf(RestorerThread, "gs_base") != 232) @compileError("RestorerThread.gs_base offset != 232");
+    if (@offsetOf(RestorerThread, "xstate_ptr") != 240) @compileError("RestorerThread.xstate_ptr offset != 240");
+    if (@offsetOf(RestorerThread, "xstate_len") != 248) @compileError("RestorerThread.xstate_len offset != 248");
+    if (@offsetOf(RestorerThread, "_pad") != 252) @compileError("RestorerThread._pad offset != 252");
+    if (@offsetOf(RestorerThread, "sigframe_scratch") != 256) @compileError("RestorerThread.sigframe_scratch offset != 256");
+    if (@offsetOf(RestorerThread, "worker_stack_top") != 264) @compileError("RestorerThread.worker_stack_top offset != 264");
+    if (@offsetOf(RestorerThread, "clear_child_tid") != 272) @compileError("RestorerThread.clear_child_tid offset != 272");
+
+    // RestorerArgs (2544 bytes, align 8, zero implicit padding)
+    if (@sizeOf(RestorerArgs) != 2544) @compileError("RestorerArgs size != 2544");
+    if (@alignOf(RestorerArgs) != 8) @compileError("RestorerArgs align != 8");
+    if (@offsetOf(RestorerArgs, "sigframe_scratch") != 2512) @compileError("RestorerArgs.sigframe_scratch offset != 2512");
+    if (@offsetOf(RestorerArgs, "worker_count") != 2520) @compileError("RestorerArgs.worker_count offset != 2520");
+    if (@offsetOf(RestorerArgs, "_mt_pad") != 2524) @compileError("RestorerArgs._mt_pad offset != 2524");
+    if (@offsetOf(RestorerArgs, "workers_ptr") != 2528) @compileError("RestorerArgs.workers_ptr offset != 2528");
+    if (@offsetOf(RestorerArgs, "barrier_ptr") != 2536) @compileError("RestorerArgs.barrier_ptr offset != 2536");
 }
 
 // ---------------------------------------------------------------------------
@@ -195,8 +237,11 @@ const SYS_rt_sigreturn: u64 = 15;
 const SYS_pread64: u64 = 17;
 const SYS_mremap: u64 = 25;
 const SYS_setitimer: u64 = 38;
+const SYS_clone: u64 = 56;
 const SYS_sigaltstack: u64 = 131;
 const SYS_arch_prctl: u64 = 158;
+const SYS_futex: u64 = 202;
+const SYS_set_tid_address: u64 = 218;
 const SYS_exit_group: u64 = 231;
 
 const PROT_READ: u64 = 1;
@@ -211,6 +256,19 @@ const MREMAP_MAYMOVE: u64 = 1;
 const MREMAP_FIXED: u64 = 2;
 
 const ARCH_SET_FS: u64 = 0x1002;
+
+const FUTEX_WAIT_PRIVATE: u64 = 128;
+const FUTEX_WAKE_PRIVATE: u64 = 129;
+
+const CLONE_VM: u64 = 0x0000_0100;
+const CLONE_FS: u64 = 0x0000_0200;
+const CLONE_FILES: u64 = 0x0000_0400;
+const CLONE_SIGHAND: u64 = 0x0000_0800;
+const CLONE_THREAD: u64 = 0x0001_0000;
+const CLONE_SYSVSEM: u64 = 0x0004_0000;
+
+const WORKER_CLONE_FLAGS: u64 =
+    CLONE_VM | CLONE_FS | CLONE_FILES | CLONE_SIGHAND | CLONE_THREAD | CLONE_SYSVSEM;
 
 inline fn syscall1(nr: u64, a1: u64) i64 {
     return asm volatile ("syscall"
@@ -322,6 +380,202 @@ inline fn readU64(base: [*]const u8, off: usize) u64 {
 inline fn writeU16(base: [*]u8, off: usize, val: u16) void {
     const p: *align(1) u16 = @ptrCast(base + off);
     p.* = val;
+}
+
+// ---------------------------------------------------------------------------
+// Shared sigframe builder + optional barrier + rt_sigreturn
+// ---------------------------------------------------------------------------
+
+fn barrierWait(counter: *volatile u32, expected: u32) void {
+    const prev = @atomicRmw(u32, counter, .Add, 1, .acq_rel);
+    if (prev + 1 >= expected) {
+        _ = syscall3(SYS_futex, @intFromPtr(counter), FUTEX_WAKE_PRIVATE, expected);
+        return;
+    }
+    while (@atomicLoad(u32, counter, .acquire) < expected) {
+        const cur = @atomicLoad(u32, counter, .acquire);
+        if (cur >= expected) break;
+        _ = syscall4(SYS_futex, @intFromPtr(counter), FUTEX_WAIT_PRIVATE, cur, 0);
+    }
+}
+
+/// Builds `ucontext_t` (+ optional 64-byte-aligned `xstate` + `FP_XSTATE_MAGIC2`)
+/// inside `sigframe_scratch`, optionally synchronizes all threads on `barrier_ptr`,
+/// then pivots `RSP` to `uc` and invokes `SYS_rt_sigreturn` (15).
+///
+/// Shared by both the main thread (`_start`) and every worker (`workerEntry`).
+fn buildSigframeAndReturn(
+    regs: *const RestorerRegs,
+    sigmask: u64,
+    xstate_ptr: u64,
+    xstate_len: u32,
+    sigframe_scratch: u64,
+    barrier_ptr: u64,
+    total_threads: u32,
+) noreturn {
+    // Place uc at scratch + 64 so `frame->pretcode` at (rsp - 8) stays inside
+    // the scratch mapping and uc remains 64-byte aligned.
+    const uc_addr: u64 = (sigframe_scratch + 64) & ~@as(u64, 63);
+    const uc: [*]u8 = @ptrFromInt(uc_addr);
+    zeroBytes(uc, UCONTEXT_SIZE);
+
+    var uc_flags: u64 = 0;
+    if (regs.ss != 0) {
+        uc_flags |= UC_SIGCONTEXT_SS;
+    }
+
+    // Populate sigcontext registers.
+    writeU64(uc, SC_R8_OFF, regs.r8);
+    writeU64(uc, SC_R9_OFF, regs.r9);
+    writeU64(uc, SC_R10_OFF, regs.r10);
+    writeU64(uc, SC_R11_OFF, regs.r11);
+    writeU64(uc, SC_R12_OFF, regs.r12);
+    writeU64(uc, SC_R13_OFF, regs.r13);
+    writeU64(uc, SC_R14_OFF, regs.r14);
+    writeU64(uc, SC_R15_OFF, regs.r15);
+    writeU64(uc, SC_RDI_OFF, regs.rdi);
+    writeU64(uc, SC_RSI_OFF, regs.rsi);
+    writeU64(uc, SC_RBP_OFF, regs.rbp);
+    writeU64(uc, SC_RBX_OFF, regs.rbx);
+    writeU64(uc, SC_RDX_OFF, regs.rdx);
+    writeU64(uc, SC_RAX_OFF, regs.rax);
+    writeU64(uc, SC_RCX_OFF, regs.rcx);
+    writeU64(uc, SC_RSP_OFF, regs.rsp);
+    writeU64(uc, SC_RIP_OFF, regs.rip);
+    writeU64(uc, SC_EFL_OFF, regs.eflags);
+    writeU16(uc, SC_CS_OFF, @truncate(regs.cs));
+    writeU16(uc, SC_GS_OFF, @truncate(regs.gs));
+    writeU16(uc, SC_FS_OFF, @truncate(regs.fs));
+    writeU16(uc, SC_SS_OFF, @truncate(regs.ss));
+
+    // Populate signal mask.
+    writeU64(uc, UC_SIGMASK_OFF, sigmask);
+
+    // Optional FPU / XSAVE state.
+    if (xstate_ptr != 0 and xstate_len > 0) {
+        const fp_addr: u64 = (uc_addr + UCONTEXT_SIZE + 63) & ~@as(u64, 63);
+        const fp: [*]u8 = @ptrFromInt(fp_addr);
+        const src: [*]const u8 = @ptrFromInt(xstate_ptr);
+        const xlen: usize = xstate_len;
+        copyBytes(fp, src, xlen);
+
+        // If the buffer is a raw NT_X86_XSTATE dump (no sw_reserved magic1 yet),
+        // populate _fpx_sw_bytes at offset 464 and FP_XSTATE_MAGIC2 trailer so
+        // the kernel restores full extended state rather than legacy fxsave.
+        if (xlen >= FP_XSTATE_HDR_OFF) {
+            if (readU32(fp, FP_SW_RESERVED_OFF) != FP_XSTATE_MAGIC1) {
+                const xfeatures: u64 = if (xlen >= FP_XSTATE_HDR_OFF + 8)
+                    readU64(fp, FP_XSTATE_HDR_OFF)
+                else
+                    0;
+                writeU32(fp, FP_SW_RESERVED_OFF + 0, FP_XSTATE_MAGIC1);
+                writeU32(fp, FP_SW_RESERVED_OFF + 4, @as(u32, @intCast(xlen + 4)));
+                writeU64(fp, FP_SW_RESERVED_OFF + 8, xfeatures);
+                writeU32(fp, FP_SW_RESERVED_OFF + 16, @as(u32, @intCast(xlen)));
+                writeU32(fp, xlen, FP_XSTATE_MAGIC2);
+            } else {
+                // NT_X86_XSTATE already sets sw_reserved.magic1 and xstate_size,
+                // but does NOT include the 4-byte FP_XSTATE_MAGIC2 trailer at fp[xstate_size].
+                const xs_size: usize = readU32(fp, FP_SW_RESERVED_OFF + 16);
+                const trail_off: usize = if (xs_size >= FP_XSTATE_HDR_OFF and xs_size <= xlen) xs_size else xlen;
+                writeU32(fp, FP_SW_RESERVED_OFF + 4, @as(u32, @intCast(trail_off + 4)));
+                writeU32(fp, trail_off, FP_XSTATE_MAGIC2);
+            }
+            uc_flags |= UC_FP_XSTATE;
+        }
+        writeU64(uc, SC_FPSTATE_OFF, fp_addr);
+    }
+
+    writeU64(uc, UC_FLAGS_OFF, uc_flags);
+
+    // Synchronize all threads before everyone enters rt_sigreturn together.
+    if (barrier_ptr != 0 and total_threads > 1) {
+        const barrier: *volatile u32 = @ptrFromInt(barrier_ptr);
+        barrierWait(barrier, total_threads);
+    }
+
+    // Pivot RSP to ucontext_t and invoke SYS_rt_sigreturn (15).
+    asm volatile (
+        \\mov %[uc], %%rsp
+        \\mov %[nr], %%eax
+        \\syscall
+        \\ud2
+        :
+        : [uc] "r" (uc_addr),
+          [nr] "i" (SYS_rt_sigreturn),
+        : .{ .memory = true });
+    unreachable;
+}
+
+// ---------------------------------------------------------------------------
+// Phase 2 Multi-Thread Worker Entry & Race-Free x86_64 SYS_clone
+// ---------------------------------------------------------------------------
+
+fn workerEntry(
+    w: *const RestorerThread,
+    barrier_ptr: u64,
+    total_threads: u32,
+) callconv(.c) noreturn {
+    if (isSysErr(syscall2(SYS_arch_prctl, ARCH_SET_FS, w.fs_base))) {
+        die(108);
+    }
+
+    if (w.clear_child_tid != 0) {
+        _ = syscall1(SYS_set_tid_address, w.clear_child_tid);
+    }
+
+    buildSigframeAndReturn(
+        &w.regs,
+        w.sigmask,
+        w.xstate_ptr,
+        w.xstate_len,
+        w.sigframe_scratch,
+        barrier_ptr,
+        total_threads,
+    );
+}
+
+/// Spawns one worker thread via raw `SYS_clone` without EVER reading the
+/// parent's stack in the child after `syscall`.
+///
+/// On x86_64 Linux, `syscall` only clobbers `rax`, `rcx`, and `r11`. We pass
+/// the child's entry function and arguments in `r12`, `r13`, `r14`, `r15`
+/// (unused by `SYS_clone`, preserved across `syscall` in both parent and
+/// child), and set `rdx = r10 = r8 = 0`. In the child (`rax == 0`), we
+/// immediately set `rsp` to the 16-byte-aligned `child_stack`, adjust for the
+/// SysV ABI entry alignment (`rsp % 16 == 8`), load `(rdi, rsi, edx)`, and
+/// tail-jump to `workerEntry` (noreturn).
+inline fn spawnWorker(
+    worker_ptr: u64,
+    child_stack: u64,
+    barrier_ptr: u64,
+    total_threads: u32,
+) i64 {
+    const entry_addr: u64 = @intFromPtr(&workerEntry);
+    return asm volatile (
+        \\syscall
+        \\test %%rax, %%rax
+        \\jnz 1f
+        \\mov %%rsi, %%rsp
+        \\and $-16, %%rsp
+        \\sub $8, %%rsp
+        \\mov %%r12, %%rdi
+        \\mov %%r13, %%rsi
+        \\mov %%r14d, %%edx
+        \\jmp *%%r15
+        \\1:
+        : [ret] "={rax}" (-> i64),
+        : [nr] "{rax}" (SYS_clone),
+          [flags] "{rdi}" (WORKER_CLONE_FLAGS),
+          [stack] "{rsi}" (child_stack),
+          [ptid] "{rdx}" (@as(u64, 0)),
+          [ctid] "{r10}" (@as(u64, 0)),
+          [tls] "{r8}" (@as(u64, 0)),
+          [worker] "{r12}" (worker_ptr),
+          [barrier] "{r13}" (barrier_ptr),
+          [total] "{r14}" (@as(u64, total_threads)),
+          [entry] "{r15}" (entry_addr),
+        : .{ .rcx = true, .r11 = true, .cc = true, .memory = true });
 }
 
 // ---------------------------------------------------------------------------
@@ -483,130 +737,37 @@ export fn _start(args: *const RestorerArgs) linksection(".text.entry") callconv(
         }
     }
 
-    // 8. Build ucontext_t (+ optional 64-byte-aligned xstate/fpstate) inside
-    //    args.sigframe_scratch, then pivot RSP to uc and invoke rt_sigreturn (15).
-    //    Place uc at scratch + 64 so `frame->pretcode` at (rsp - 8) stays inside
-    //    the scratch mapping and uc remains 64-byte aligned.
-    const uc_addr: u64 = (args.sigframe_scratch + 64) & ~@as(u64, 63);
-    const uc: [*]u8 = @ptrFromInt(uc_addr);
-    zeroBytes(uc, UCONTEXT_SIZE);
-
-    var uc_flags: u64 = 0;
-    if (args.regs.ss != 0) {
-        uc_flags |= UC_SIGCONTEXT_SS;
-    }
-
-    // Populate sigcontext registers.
-    const r = &args.regs;
-    writeU64(uc, SC_R8_OFF, r.r8);
-    writeU64(uc, SC_R9_OFF, r.r9);
-    writeU64(uc, SC_R10_OFF, r.r10);
-    writeU64(uc, SC_R11_OFF, r.r11);
-    writeU64(uc, SC_R12_OFF, r.r12);
-    writeU64(uc, SC_R13_OFF, r.r13);
-    writeU64(uc, SC_R14_OFF, r.r14);
-    writeU64(uc, SC_R15_OFF, r.r15);
-    writeU64(uc, SC_RDI_OFF, r.rdi);
-    writeU64(uc, SC_RSI_OFF, r.rsi);
-    writeU64(uc, SC_RBP_OFF, r.rbp);
-    writeU64(uc, SC_RBX_OFF, r.rbx);
-    writeU64(uc, SC_RDX_OFF, r.rdx);
-    writeU64(uc, SC_RAX_OFF, r.rax);
-    writeU64(uc, SC_RCX_OFF, r.rcx);
-    writeU64(uc, SC_RSP_OFF, r.rsp);
-    writeU64(uc, SC_RIP_OFF, r.rip);
-    writeU64(uc, SC_EFL_OFF, r.eflags);
-    writeU16(uc, SC_CS_OFF, @truncate(r.cs));
-    writeU16(uc, SC_GS_OFF, @truncate(r.gs));
-    writeU16(uc, SC_FS_OFF, @truncate(r.fs));
-    writeU16(uc, SC_SS_OFF, @truncate(r.ss));
-
-    // Populate signal mask.
-    writeU64(uc, UC_SIGMASK_OFF, args.sigmask);
-
-    // Optional FPU / XSAVE state.
-    if (args.xstate_ptr != 0 and args.xstate_len > 0) {
-        const fp_addr: u64 = (uc_addr + UCONTEXT_SIZE + 63) & ~@as(u64, 63);
-        const fp: [*]u8 = @ptrFromInt(fp_addr);
-        const src: [*]const u8 = @ptrFromInt(args.xstate_ptr);
-        const xlen: usize = args.xstate_len;
-        copyBytes(fp, src, xlen);
-
-        // If the buffer is a raw NT_X86_XSTATE dump (no sw_reserved magic1 yet),
-        // populate _fpx_sw_bytes at offset 464 and FP_XSTATE_MAGIC2 trailer so
-        // the kernel restores full extended state rather than legacy fxsave.
-        if (xlen >= FP_XSTATE_HDR_OFF) {
-            if (readU32(fp, FP_SW_RESERVED_OFF) != FP_XSTATE_MAGIC1) {
-                const xfeatures: u64 = if (xlen >= FP_XSTATE_HDR_OFF + 8)
-                    readU64(fp, FP_XSTATE_HDR_OFF)
-                else
-                    0;
-                writeU32(fp, FP_SW_RESERVED_OFF + 0, FP_XSTATE_MAGIC1);
-                writeU32(fp, FP_SW_RESERVED_OFF + 4, @as(u32, @intCast(xlen + 4)));
-                writeU64(fp, FP_SW_RESERVED_OFF + 8, xfeatures);
-                writeU32(fp, FP_SW_RESERVED_OFF + 16, @as(u32, @intCast(xlen)));
-                writeU32(fp, xlen, FP_XSTATE_MAGIC2);
-            } else {
-                // NT_X86_XSTATE already sets sw_reserved.magic1 and xstate_size,
-                // but does NOT include the 4-byte FP_XSTATE_MAGIC2 trailer at fp[xstate_size].
-                const xs_size: usize = readU32(fp, FP_SW_RESERVED_OFF + 16);
-                const trail_off: usize = if (xs_size >= FP_XSTATE_HDR_OFF and xs_size <= xlen) xs_size else xlen;
-                writeU32(fp, FP_SW_RESERVED_OFF + 4, @as(u32, @intCast(trail_off + 4)));
-                writeU32(fp, trail_off, FP_XSTATE_MAGIC2);
+    // 8. Phase 2: spawn worker threads now that memory, protections, signals,
+    //    timers, and FDs are finalized. Workers immediately switch to their own
+    //    stack, restore TLS/clear_child_tid, build their sigframe, and wait at
+    //    the shared futex barrier before everyone enters rt_sigreturn together.
+    const total_threads: u32 = args.worker_count + 1;
+    if (args.worker_count > 0) {
+        const workers: [*]const RestorerThread = @ptrFromInt(args.workers_ptr);
+        var i: u32 = 0;
+        while (i < args.worker_count) : (i += 1) {
+            const w = &workers[i];
+            const child_tid = spawnWorker(
+                @intFromPtr(w),
+                w.worker_stack_top,
+                args.barrier_ptr,
+                total_threads,
+            );
+            if (isSysErr(child_tid)) {
+                die(107);
             }
-            uc_flags |= UC_FP_XSTATE;
         }
-        writeU64(uc, SC_FPSTATE_OFF, fp_addr);
     }
 
-    writeU64(uc, UC_FLAGS_OFF, uc_flags);
-
-    // Pivot RSP to ucontext_t and invoke SYS_rt_sigreturn (15).
-    asm volatile (
-        \\mov %[uc], %%rsp
-        \\mov %[nr], %%eax
-        \\syscall
-        \\ud2
-        :
-        : [uc] "r" (uc_addr),
-          [nr] "i" (SYS_rt_sigreturn),
-        : .{ .memory = true });
-    unreachable;
-}
-
-// ---------------------------------------------------------------------------
-// Phase 2 Multi-Thread Primitives (clone + shared futex barrier)
-// ---------------------------------------------------------------------------
-
-pub const SYS_clone: usize = 56;
-pub const SYS_futex: usize = 202;
-
-pub const FUTEX_WAIT_PRIVATE: usize = 128;
-pub const FUTEX_WAKE_PRIVATE: usize = 129;
-
-pub const CLONE_VM: usize = 0x0000_0100;
-pub const CLONE_FS: usize = 0x0000_0200;
-pub const CLONE_FILES: usize = 0x0000_0400;
-pub const CLONE_SIGHAND: usize = 0x0000_0800;
-pub const CLONE_THREAD: usize = 0x0001_0000;
-pub const CLONE_SYSVSEM: usize = 0x0004_0000;
-
-/// Spins/sleeps on a private futex word until all `expected` threads arrive
-/// at the pre-`rt_sigreturn` barrier, then wakes every waiter together.
-pub fn barrierWait(counter: *volatile u32, expected: u32) void {
-    const prev = @atomicRmw(u32, counter, .Add, 1, .acq_rel);
-    if (prev + 1 >= expected) {
-        _ = syscall3(SYS_futex, @intFromPtr(counter), FUTEX_WAKE_PRIVATE, expected);
-        return;
-    }
-    while (@atomicLoad(u32, counter, .acquire) < expected) {
-        const cur = @atomicLoad(u32, counter, .acquire);
-        if (cur >= expected) break;
-        _ = syscall4(SYS_futex, @intFromPtr(counter), FUTEX_WAIT_PRIVATE, cur, 0);
-    }
-}
-
-/// Raw x86_64 `clone(flags, child_stack, 0, 0, 0)` helper for worker fan-out.
-pub fn cloneThread(flags: u64, child_stack: u64) i64 {
-    return syscall2(SYS_clone, flags, child_stack);
+    // 9. Main thread builds its sigframe, waits at the barrier (if multi-threaded),
+    //    and invokes rt_sigreturn.
+    buildSigframeAndReturn(
+        &args.regs,
+        args.sigmask,
+        args.xstate_ptr,
+        args.xstate_len,
+        args.sigframe_scratch,
+        args.barrier_ptr,
+        total_threads,
+    );
 }

@@ -356,15 +356,6 @@ impl SeizedProcess {
         let orig_regs = self.get_regs()?;
         let rip = orig_regs.rip;
 
-        let mut saved = [0u8; 4];
-        self.read_mem(rip, &mut saved)
-            .with_context(|| format!("save 4 bytes at rip={rip:#x}"))?;
-
-        let mut patch = saved;
-        patch[..3].copy_from_slice(&SYSCALL_INT3_STUB);
-        self.write_mem(rip, &patch)
-            .with_context(|| format!("inject syscall;int3 at rip={rip:#x}"))?;
-
         let mut sc_regs = orig_regs;
         sc_regs.rax = nr;
         sc_regs.orig_rax = u64::MAX;
@@ -374,6 +365,39 @@ impl SeizedProcess {
         sc_regs.r10 = args[3];
         sc_regs.r8 = args[4];
         sc_regs.r9 = args[5];
+
+        // Fast path: if tracee is already stopped right after a `syscall` (0f 05)
+        // instruction, step over it with PTRACE_SINGLESTEP instead of patching
+        // r-xp code pages (avoids FOLL_FORCE COW zeroing bugs on r-xp mappings).
+        let mut prev2 = [0u8; 2];
+        if rip >= 2 && self.read_mem(rip - 2, &mut prev2).is_ok() && prev2 == [0x0f, 0x05] {
+            sc_regs.rip = rip - 2;
+            let res = (|| -> Result<u64> {
+                self.set_regs(&sc_regs)?;
+                let rc = unsafe { libc::ptrace(libc::PTRACE_SINGLESTEP, self.pid, 0usize, 0usize) };
+                if rc < 0 {
+                    let err = io::Error::last_os_error();
+                    bail!("PTRACE_SINGLESTEP({}) failed: {err}", self.pid);
+                }
+                self.wait_for_trap()?;
+                let after = self.get_regs()?;
+                Ok(after.rax)
+            })();
+            let restore_regs = self.set_regs(&orig_regs);
+            restore_regs.context("restore original registers after remote syscall")?;
+            return res;
+        }
+
+        // Fallback: patch `syscall; int3` at rip when not stopped at a syscall.
+        let mut saved = [0u8; 4];
+        self.read_mem(rip, &mut saved)
+            .with_context(|| format!("save 4 bytes at rip={rip:#x}"))?;
+
+        let mut patch = saved;
+        patch[..3].copy_from_slice(&SYSCALL_INT3_STUB);
+        self.write_mem(rip, &patch)
+            .with_context(|| format!("inject syscall;int3 at rip={rip:#x}"))?;
+
         sc_regs.rip = rip;
 
         let res = (|| -> Result<u64> {

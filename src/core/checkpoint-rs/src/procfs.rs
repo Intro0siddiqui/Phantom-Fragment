@@ -162,6 +162,13 @@ pub fn parse_maps(pid: i32) -> Result<Vec<MapEntry>> {
     parse_maps_str(&content)
 }
 
+/// Reads and parses `/proc/self/maps` (works even inside a fresh PID namespace
+/// where `/proc` is still mounted from the parent PID namespace).
+pub fn parse_maps_self() -> Result<Vec<MapEntry>> {
+    let content = fs::read_to_string("/proc/self/maps").context("read /proc/self/maps")?;
+    parse_maps_str(&content)
+}
+
 /// Reads `/proc/<pid>/pagemap` for `[start, end)` and coalesces contiguous
 /// resident (present bit 63 set) pages into `(addr, len)` runs.
 pub fn read_resident_pages(pid: i32, start: u64, end: u64) -> Result<Vec<(u64, u64)>> {
