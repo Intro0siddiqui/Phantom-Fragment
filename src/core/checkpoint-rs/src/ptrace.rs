@@ -76,24 +76,32 @@ impl SeizedProcess {
     }
 
     fn wait_status(&mut self) -> Result<i32> {
-        let mut status: i32 = 0;
+        use nix::sys::wait::{WaitStatus, waitpid};
+        use nix::unistd::Pid;
+        let pid = Pid::from_raw(self.pid);
         loop {
-            let wpid = unsafe { libc::waitpid(self.pid, &mut status, 0) };
-            if wpid < 0 {
-                let err = io::Error::last_os_error();
-                if err.raw_os_error() == Some(libc::EINTR) {
-                    continue;
+            match waitpid(pid, None) {
+                Ok(WaitStatus::Exited(_, code)) => {
+                    self.detached_or_dead = true;
+                    bail!("tracee {} exited unexpectedly (code={code})", self.pid);
                 }
-                bail!("waitpid({}) failed: {err}", self.pid);
+                Ok(WaitStatus::Signaled(_, sig, _)) => {
+                    self.detached_or_dead = true;
+                    bail!("tracee {} killed unexpectedly (sig={sig})", self.pid);
+                }
+                Ok(WaitStatus::Stopped(_, sig)) => {
+                    return Ok(((sig as i32) << 8) | 0x7f);
+                }
+                Ok(WaitStatus::PtraceEvent(_, sig, event)) => {
+                    return Ok((event << 16) | ((sig as i32) << 8) | 0x7f);
+                }
+                Ok(WaitStatus::PtraceSyscall(_)) => {
+                    return Ok(((libc::SIGTRAP | 0x80) << 8) | 0x7f);
+                }
+                Ok(_) => continue,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(err) => bail!("waitpid({}) failed: {err}", self.pid),
             }
-            if libc::WIFEXITED(status) || libc::WIFSIGNALED(status) {
-                self.detached_or_dead = true;
-                bail!(
-                    "tracee {} terminated unexpectedly (status={status:#x})",
-                    self.pid
-                );
-            }
-            return Ok(status);
         }
     }
 
@@ -239,28 +247,27 @@ impl SeizedProcess {
         if buf.is_empty() {
             return Ok(());
         }
-        let local_iov = libc::iovec {
-            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-            iov_len: buf.len(),
-        };
-        let remote_iov = libc::iovec {
-            iov_base: addr as *mut libc::c_void,
-            iov_len: buf.len(),
-        };
-        let n = unsafe { libc::process_vm_readv(self.pid, &local_iov, 1, &remote_iov, 1, 0) };
-        if n < 0 {
-            let err = io::Error::last_os_error();
+        let len = buf.len();
+        let mut local_iov = [std::io::IoSliceMut::new(buf)];
+        let remote_iov = [nix::sys::uio::RemoteIoVec {
+            base: addr as usize,
+            len,
+        }];
+        let n = nix::sys::uio::process_vm_readv(
+            nix::unistd::Pid::from_raw(self.pid),
+            &mut local_iov,
+            &remote_iov,
+        )
+        .with_context(|| {
+            format!(
+                "process_vm_readv({}, {addr:#x}, len={len}) failed",
+                self.pid
+            )
+        })?;
+        if n != len {
             bail!(
-                "process_vm_readv({}, {addr:#x}, len={}) failed: {err}",
-                self.pid,
-                buf.len()
-            );
-        }
-        if n as usize != buf.len() {
-            bail!(
-                "process_vm_readv({}, {addr:#x}) short read: {n}/{}",
-                self.pid,
-                buf.len()
+                "process_vm_readv({}, {addr:#x}) short read: {n}/{len}",
+                self.pid
             );
         }
         Ok(())
@@ -272,16 +279,17 @@ impl SeizedProcess {
         if data.is_empty() {
             return Ok(());
         }
-        let local_iov = libc::iovec {
-            iov_base: data.as_ptr() as *mut libc::c_void,
-            iov_len: data.len(),
-        };
-        let remote_iov = libc::iovec {
-            iov_base: addr as *mut libc::c_void,
-            iov_len: data.len(),
-        };
-        let n = unsafe { libc::process_vm_writev(self.pid, &local_iov, 1, &remote_iov, 1, 0) };
-        if n == data.len() as isize {
+        let local_iov = [std::io::IoSlice::new(data)];
+        let remote_iov = [nix::sys::uio::RemoteIoVec {
+            base: addr as usize,
+            len: data.len(),
+        }];
+        if let Ok(n) = nix::sys::uio::process_vm_writev(
+            nix::unistd::Pid::from_raw(self.pid),
+            &local_iov,
+            &remote_iov,
+        ) && n == data.len()
+        {
             return Ok(());
         }
         // Fallback for read-only code pages or partial writes.
@@ -470,12 +478,24 @@ impl SeizedProcess {
             Ok(output)
         })();
 
-        let restore_res = self.set_regs(&orig_regs);
-        let restore_xstate = self.set_xstate(&orig_xstate);
+        // Restore orig_regs FIRST so remote_munmap injects its stub at orig_regs.rip
+        // rather than inside the parasite page being unmapped.
+        let _ = self.set_regs(&orig_regs);
         let unmap_res = self.remote_munmap(region, PAGE_SIZE * 2);
+        let mut final_regs = orig_regs;
+        // Avoid re-entering kernel restart_syscall/ERESTART* after injected syscalls
+        // have executed on the tracee: returning -EINTR lets libc cleanly retry or return.
+        let orig_rax_i = orig_regs.orig_rax as i64;
+        let rax_i = orig_regs.rax as i64;
+        if orig_rax_i >= 0 && (-516..=-512).contains(&rax_i) {
+            final_regs.orig_rax = u64::MAX;
+            final_regs.rax = (-libc::EINTR as i64) as u64;
+        }
+        let restore_res = self.set_regs(&final_regs);
+        let restore_xstate = self.set_xstate(&orig_xstate);
+        unmap_res.context("munmap parasite pages")?;
         restore_res.context("restore original regs after parasite")?;
         restore_xstate.context("restore original xstate after parasite")?;
-        unmap_res.context("munmap parasite pages")?;
 
         res
     }

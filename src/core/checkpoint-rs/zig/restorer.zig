@@ -573,3 +573,40 @@ export fn _start(args: *const RestorerArgs) linksection(".text.entry") callconv(
         : .{ .memory = true });
     unreachable;
 }
+
+// ---------------------------------------------------------------------------
+// Phase 2 Multi-Thread Primitives (clone + shared futex barrier)
+// ---------------------------------------------------------------------------
+
+pub const SYS_clone: usize = 56;
+pub const SYS_futex: usize = 202;
+
+pub const FUTEX_WAIT_PRIVATE: usize = 128;
+pub const FUTEX_WAKE_PRIVATE: usize = 129;
+
+pub const CLONE_VM: usize = 0x0000_0100;
+pub const CLONE_FS: usize = 0x0000_0200;
+pub const CLONE_FILES: usize = 0x0000_0400;
+pub const CLONE_SIGHAND: usize = 0x0000_0800;
+pub const CLONE_THREAD: usize = 0x0001_0000;
+pub const CLONE_SYSVSEM: usize = 0x0004_0000;
+
+/// Spins/sleeps on a private futex word until all `expected` threads arrive
+/// at the pre-`rt_sigreturn` barrier, then wakes every waiter together.
+pub fn barrierWait(counter: *volatile u32, expected: u32) void {
+    const prev = @atomicRmw(u32, counter, .Add, 1, .acq_rel);
+    if (prev + 1 >= expected) {
+        _ = syscall3(SYS_futex, @intFromPtr(counter), FUTEX_WAKE_PRIVATE, expected);
+        return;
+    }
+    while (@atomicLoad(u32, counter, .acquire) < expected) {
+        const cur = @atomicLoad(u32, counter, .acquire);
+        if (cur >= expected) break;
+        _ = syscall4(SYS_futex, @intFromPtr(counter), FUTEX_WAIT_PRIVATE, cur, 0);
+    }
+}
+
+/// Raw x86_64 `clone(flags, child_stack, 0, 0, 0)` helper for worker fan-out.
+pub fn cloneThread(flags: u64, child_stack: u64) i64 {
+    return syscall2(SYS_clone, flags, child_stack);
+}

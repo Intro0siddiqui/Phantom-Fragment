@@ -21,6 +21,7 @@ use std::collections::BTreeMap;
 use std::ffi::CString;
 use std::fs;
 use std::mem::{align_of, size_of};
+use std::os::fd::FromRawFd;
 use std::path::Path;
 
 const PAGE_SIZE: u64 = 4096;
@@ -35,6 +36,9 @@ pub struct RestoreOptions {
     pub stdio_fds: Option<(i32, i32, i32)>,
     /// Skip the `uname -r` kernel release compatibility check (unsafe across different kernels).
     pub ignore_kernel_mismatch: bool,
+    /// Unshare a fresh rootless `CLONE_NEWUSER | CLONE_NEWPID` namespace before
+    /// forking the restored process so it runs inside an isolated PID namespace.
+    pub use_user_pid_ns: bool,
 }
 
 /// Unregisters glibc's restartable sequence (`rseq`) area in the child before
@@ -105,38 +109,27 @@ fn find_trampoline_addr(
 /// Relocates an open FD above `min_fd` (with `O_CLOEXEC`) so it does not
 /// collide with target process FD numbers `0..min_fd`.
 fn move_fd_high(fd: i32, min_fd: i32) -> Result<i32> {
-    let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, min_fd) };
-    if new_fd < 0 {
-        bail!(
-            "fcntl(F_DUPFD_CLOEXEC, {fd} -> >={min_fd}) failed: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    unsafe {
-        libc::close(fd);
-    }
+    use nix::fcntl::{FcntlArg, fcntl};
+    let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(fd) };
+    let new_fd = fcntl(borrowed, FcntlArg::F_DUPFD_CLOEXEC(min_fd))
+        .with_context(|| format!("fcntl(F_DUPFD_CLOEXEC, {fd} -> >={min_fd}) failed"))?;
+    let _ = nix::unistd::close(fd);
     Ok(new_fd)
 }
 
 fn dup_to_exact_fd(src_fd: i32, target_fd: i32, cloexec: bool) -> Result<()> {
+    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
     if src_fd != target_fd {
-        if unsafe { libc::dup2(src_fd, target_fd) } < 0 {
-            unsafe {
-                libc::close(src_fd);
-            }
-            bail!(
-                "dup2({src_fd}, {target_fd}) failed: {}",
-                std::io::Error::last_os_error()
-            );
-        }
-        unsafe {
-            libc::close(src_fd);
-        }
+        let mut target_owned = unsafe { std::os::fd::OwnedFd::from_raw_fd(target_fd) };
+        let src_borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(src_fd) };
+        let res = nix::unistd::dup2(src_borrowed, &mut target_owned);
+        let _ = std::os::fd::IntoRawFd::into_raw_fd(target_owned);
+        let _ = nix::unistd::close(src_fd);
+        res.with_context(|| format!("dup2({src_fd}, {target_fd}) failed"))?;
     }
     if cloexec {
-        unsafe {
-            libc::fcntl(target_fd, libc::F_SETFD, libc::FD_CLOEXEC);
-        }
+        let target_borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(target_fd) };
+        let _ = fcntl(target_borrowed, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
     }
     Ok(())
 }
@@ -199,6 +192,11 @@ pub fn restore_bundle_with_options(bundle_dir: &Path, opts: &RestoreOptions) -> 
                 .with_context(|| format!("read special FD blob {name}"))?;
             fd_blobs.insert(name.to_string(), data);
         }
+    }
+
+    if opts.use_user_pid_ns {
+        crate::ns::enter_rootless_user_pid_ns(true)
+            .context("enter rootless user+PID namespace before restore fork")?;
     }
 
     // Use raw SYS_fork so glibc's fork() wrapper does not re-register rseq in the child.
