@@ -6,18 +6,24 @@ use crate::abi::{
     VMA_FLAG_SHARED, VMA_FLAG_VDSO, VMA_FLAG_VVAR,
 };
 use crate::bundle::{
-    CheckpointManifest, ProcessSnapshot, SavedFdPayload, current_kernel_release,
+    CheckpointManifest, ProcessSnapshot, SavedFdPayload, ThreadSnapshot, current_kernel_release,
     save_bundle_with_fd_blobs,
 };
 use crate::fd_steal::PidFd;
 use crate::procfs::{
-    FdInfo, VmaKind, inspect_fds, parse_maps, parse_status_sigblk, read_resident_pages,
+    FdInfo, VmaKind, inspect_fds, list_threads, parse_epoll_fdinfo, parse_eventfd_fdinfo,
+    parse_maps, parse_status_sigblk, parse_timerfd_fdinfo, read_resident_pages,
 };
 use crate::ptrace::SeizedProcess;
 use anyhow::{Context, Result, bail};
+use nix::sys::signal::{Signal, kill};
+use nix::sys::stat::fstat;
+use nix::sys::uio::pread;
+use nix::unistd::{Pid, read, write};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
+use std::os::fd::BorrowedFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -75,6 +81,51 @@ fn capture_special_fds(
             let filename = format!("deleted_{}.bin", info.fd);
             fd_blobs.insert(filename.clone(), bytes);
             special_fds.insert(info.fd, SavedFdPayload::DeletedFile { filename });
+            continue;
+        }
+
+        // Capture eventfd, timerfd, and epoll descriptors from /proc/<pid>/fdinfo/<fd>.
+        if info.target.contains("anon_inode:[eventfd]") {
+            if let Ok(text) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{}", info.fd))
+                && let Some(counter) = parse_eventfd_fdinfo(&text)
+            {
+                let create_flags =
+                    (info.flags as u32) & (libc::O_NONBLOCK | libc::O_CLOEXEC) as u32;
+                special_fds.insert(
+                    info.fd,
+                    SavedFdPayload::EventFd {
+                        counter,
+                        flags: create_flags,
+                    },
+                );
+            }
+            continue;
+        }
+        if info.target.contains("anon_inode:[timerfd]") {
+            if let Ok(text) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{}", info.fd))
+                && let Some(tfd) = parse_timerfd_fdinfo(&text)
+            {
+                let create_flags =
+                    (info.flags as u32) & (libc::O_NONBLOCK | libc::O_CLOEXEC) as u32;
+                special_fds.insert(
+                    info.fd,
+                    SavedFdPayload::TimerFd {
+                        clock_id: tfd.clock_id,
+                        flags: create_flags,
+                        interval_sec: tfd.interval_sec,
+                        interval_nsec: tfd.interval_nsec,
+                        value_sec: tfd.value_sec,
+                        value_nsec: tfd.value_nsec,
+                    },
+                );
+            }
+            continue;
+        }
+        if info.target.contains("anon_inode:[eventpoll]")
+            && let Ok(text) = fs::read_to_string(format!("/proc/{pid}/fdinfo/{}", info.fd))
+        {
+            let entries = parse_epoll_fdinfo(&text);
+            special_fds.insert(info.fd, SavedFdPayload::Epoll { entries });
         }
     }
 
@@ -99,17 +150,10 @@ fn capture_special_fds(
                     let mut buf = vec![0u8; avail as usize];
                     let mut got = 0usize;
                     while got < buf.len() {
-                        let n = unsafe {
-                            libc::read(
-                                stolen_r.as_raw_fd(),
-                                buf[got..].as_mut_ptr().cast(),
-                                buf.len() - got,
-                            )
-                        };
-                        if n <= 0 {
-                            break;
+                        match read(&stolen_r, &mut buf[got..]) {
+                            Ok(0) | Err(_) => break,
+                            Ok(n) => got += n,
                         }
-                        got += n as usize;
                     }
                     buf.truncate(got);
 
@@ -120,17 +164,10 @@ fn capture_special_fds(
                     {
                         let mut written = 0usize;
                         while written < buf.len() {
-                            let n = unsafe {
-                                libc::write(
-                                    stolen_w.as_raw_fd(),
-                                    buf[written..].as_ptr().cast(),
-                                    buf.len() - written,
-                                )
-                            };
-                            if n <= 0 {
-                                break;
+                            match write(&stolen_w, &buf[written..]) {
+                                Ok(0) | Err(_) => break,
+                                Ok(n) => written += n,
                             }
-                            written += n as usize;
                         }
                     }
 
@@ -167,34 +204,21 @@ fn capture_special_fds(
 /// Reads the entire contents of a seekable FD using `pread(2)` so the underlying
 /// open file description's seek offset is never mutated.
 fn pread_all_fd(fd: i32) -> Result<Vec<u8>> {
-    let mut st: libc::stat = unsafe { std::mem::zeroed() };
-    if unsafe { libc::fstat(fd, &mut st) } != 0 {
-        bail!("fstat failed");
-    }
+    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
+    let st = fstat(borrowed).context("fstat failed")?;
     let size = st.st_size.max(0) as usize;
     let mut out = vec![0u8; size];
     let mut off = 0usize;
     while off < size {
-        let n = unsafe {
-            libc::pread(
-                fd,
-                out[off..].as_mut_ptr().cast(),
-                size - off,
-                off as libc::off_t,
-            )
-        };
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.kind() == std::io::ErrorKind::Interrupted {
-                continue;
+        match pread(borrowed, &mut out[off..], off as i64) {
+            Ok(0) => {
+                out.truncate(off);
+                break;
             }
-            bail!("pread failed: {err}");
+            Ok(n) => off += n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(err) => bail!("pread failed: {err}"),
         }
-        if n == 0 {
-            out.truncate(off);
-            break;
-        }
-        off += n as usize;
     }
     Ok(out)
 }
@@ -392,6 +416,36 @@ pub fn checkpoint_pid(
         .map(|d| d.as_secs())
         .unwrap_or(0);
 
+    let mut threads = vec![ThreadSnapshot {
+        tid: pid,
+        regs: regs.into(),
+        xstate: xstate.clone(),
+        sigmask,
+        fs_base: parasite_output.fs_base,
+        clear_child_tid: 0,
+    }];
+    if let Ok(tids) = list_threads(pid) {
+        for tid in tids {
+            if tid == pid {
+                continue;
+            }
+            if let Ok(t_seized) = SeizedProcess::seize(tid) {
+                if let (Ok(t_regs), Ok(t_xstate)) = (t_seized.get_regs(), t_seized.get_xstate()) {
+                    let t_sigmask = parse_status_sigblk(tid).unwrap_or(0);
+                    threads.push(ThreadSnapshot {
+                        tid,
+                        regs: t_regs.into(),
+                        xstate: t_xstate,
+                        sigmask: t_sigmask,
+                        fs_base: t_regs.fs_base,
+                        clear_child_tid: 0,
+                    });
+                }
+                let _ = t_seized.detach();
+            }
+        }
+    }
+
     let snapshot = ProcessSnapshot {
         regs: regs.into(),
         xstate,
@@ -403,6 +457,8 @@ pub fn checkpoint_pid(
         fds,
         special_fds,
         cwd,
+        threads,
+        namespace: None,
     };
 
     let manifest = CheckpointManifest {
@@ -424,9 +480,7 @@ pub fn checkpoint_pid(
         seized.detach().context("detach tracee")?;
     } else {
         seized.mark_dead();
-        unsafe {
-            libc::kill(pid, libc::SIGKILL);
-        }
+        let _ = kill(Pid::from_raw(pid), Signal::SIGKILL);
     }
 
     Ok(manifest)

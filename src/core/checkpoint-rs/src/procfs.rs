@@ -297,6 +297,117 @@ pub fn inspect_fds(pid: i32) -> Result<Vec<FdInfo>> {
     Ok(fds)
 }
 
+/// Lists thread IDs (TIDs) for a process from `/proc/<pid>/task/`.
+pub fn list_threads(pid: i32) -> Result<Vec<i32>> {
+    let task_dir = format!("/proc/{pid}/task");
+    let mut tids = Vec::new();
+    for entry in fs::read_dir(&task_dir).with_context(|| format!("read_dir {task_dir}"))? {
+        let Ok(entry) = entry else { continue };
+        if let Some(s) = entry.file_name().to_str()
+            && let Ok(tid) = s.parse::<i32>()
+        {
+            tids.push(tid);
+        }
+    }
+    tids.sort_unstable();
+    Ok(tids)
+}
+
+/// Parses `eventfd-count:` (hex) from `/proc/<pid>/fdinfo/<fd>`.
+pub fn parse_eventfd_fdinfo(content: &str) -> Option<u64> {
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("eventfd-count:") {
+            return u64::from_str_radix(rest.trim(), 16).ok();
+        }
+    }
+    None
+}
+
+/// Parsed `timerfd` state from `/proc/<pid>/fdinfo/<fd>`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ParsedTimerFd {
+    pub clock_id: i32,
+    pub interval_sec: i64,
+    pub interval_nsec: i64,
+    pub value_sec: i64,
+    pub value_nsec: i64,
+}
+
+fn parse_sec_nsec_pair(s: &str) -> Option<(i64, i64)> {
+    let inner = s.trim().strip_prefix('(')?.strip_suffix(')')?;
+    let (sec_s, nsec_s) = inner.split_once(',')?;
+    let sec = sec_s.trim().parse::<i64>().ok()?;
+    let nsec = nsec_s.trim().parse::<i64>().ok()?;
+    Some((sec, nsec))
+}
+
+/// Parses `clockid:`, `it_interval:`, and `it_value:` from `/proc/<pid>/fdinfo/<fd>`.
+pub fn parse_timerfd_fdinfo(content: &str) -> Option<ParsedTimerFd> {
+    let mut clock_id = None;
+    let mut interval = (0i64, 0i64);
+    let mut value = (0i64, 0i64);
+    for line in content.lines() {
+        if let Some(rest) = line.strip_prefix("clockid:") {
+            clock_id = rest.trim().parse::<i32>().ok();
+        } else if let Some(rest) = line.strip_prefix("it_interval:") {
+            if let Some(p) = parse_sec_nsec_pair(rest) {
+                interval = p;
+            }
+        } else if let Some(rest) = line.strip_prefix("it_value:")
+            && let Some(p) = parse_sec_nsec_pair(rest)
+        {
+            value = p;
+        }
+    }
+    Some(ParsedTimerFd {
+        clock_id: clock_id?,
+        interval_sec: interval.0,
+        interval_nsec: interval.1,
+        value_sec: value.0,
+        value_nsec: value.1,
+    })
+}
+
+/// Parses `tfd:` entries from an `epoll` `/proc/<pid>/fdinfo/<fd>`.
+pub fn parse_epoll_fdinfo(content: &str) -> Vec<crate::bundle::EpollEntry> {
+    let mut out = Vec::new();
+    for line in content.lines() {
+        let Some(rest) = line.strip_prefix("tfd:") else {
+            continue;
+        };
+        let mut target_fd: Option<i32> = None;
+        let mut events: u32 = 0;
+        let mut data: u64 = 0;
+        let mut iter = rest.split_whitespace();
+        if let Some(t) = iter.next() {
+            target_fd = t.parse::<i32>().ok();
+        }
+        while let Some(tok) = iter.next() {
+            match tok {
+                "events:" => {
+                    if let Some(v) = iter.next() {
+                        events = u32::from_str_radix(v.trim(), 16).unwrap_or(0);
+                    }
+                }
+                "data:" => {
+                    if let Some(v) = iter.next() {
+                        data = u64::from_str_radix(v.trim(), 16).unwrap_or(0);
+                    }
+                }
+                _ => {}
+            }
+        }
+        if let Some(fd) = target_fd {
+            out.push(crate::bundle::EpollEntry {
+                target_fd: fd,
+                events,
+                data,
+            });
+        }
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -361,5 +472,47 @@ ffffffffff600000-ffffffffff601000 --xp 00000000 00:00 0 [vsyscall]
         // Inspect FDs on self should include stdin/stdout/stderr or at least one FD.
         let fds = inspect_fds(pid).unwrap();
         assert!(!fds.is_empty());
+    }
+
+    #[test]
+    fn parse_special_fdinfo_helpers() {
+        assert_eq!(
+            parse_eventfd_fdinfo("pos:\t0\nflags:\t02\neventfd-count:               2a\n"),
+            Some(0x2a)
+        );
+
+        let tfd_text = "pos:\t0
+flags:\t02000002
+clockid: 1
+ticks: 0
+settime flags: 00
+it_value: (2, 500000000)
+it_interval: (1, 0)
+";
+        let tfd = parse_timerfd_fdinfo(tfd_text).unwrap();
+        assert_eq!(tfd.clock_id, 1);
+        assert_eq!((tfd.value_sec, tfd.value_nsec), (2, 500_000_000));
+        assert_eq!((tfd.interval_sec, tfd.interval_nsec), (1, 0));
+
+        let ep_text = "pos:\t0
+flags:\t02000002
+tfd:        7 events:       19 data:     deadbeef00000001  pos:0 ino:1234
+tfd:        9 events:       1d data:     0000000000000002  pos:0 ino:5678
+";
+        let eps = parse_epoll_fdinfo(ep_text);
+        assert_eq!(eps.len(), 2);
+        assert_eq!(eps[0].target_fd, 7);
+        assert_eq!(eps[0].events, 0x19);
+        assert_eq!(eps[0].data, 0xdead_beef_0000_0001);
+        assert_eq!(eps[1].target_fd, 9);
+        assert_eq!(eps[1].events, 0x1d);
+        assert_eq!(eps[1].data, 2);
+    }
+
+    #[test]
+    fn live_list_threads_contains_self() {
+        let pid = std::process::id() as i32;
+        let tids = list_threads(pid).unwrap();
+        assert!(tids.contains(&pid));
     }
 }

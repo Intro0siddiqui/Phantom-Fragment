@@ -49,6 +49,47 @@ pub enum SavedFdPayload {
         is_write_end: bool,
         filename: Option<String>,
     },
+    /// `eventfd` counter and creation flags (e.g., `EFD_SEMAPHORE`, `EFD_NONBLOCK`).
+    EventFd { counter: u64, flags: u32 },
+    /// `timerfd` clock ID, flags, interval, and remaining time (nanoseconds).
+    TimerFd {
+        clock_id: i32,
+        flags: u32,
+        interval_sec: i64,
+        interval_nsec: i64,
+        value_sec: i64,
+        value_nsec: i64,
+    },
+    /// `epoll` instance interest list parsed from `/proc/<pid>/fdinfo/<fd>`.
+    Epoll { entries: Vec<EpollEntry> },
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EpollEntry {
+    pub target_fd: i32,
+    pub events: u32,
+    pub data: u64,
+}
+
+/// Captured per-thread state for multi-threaded checkpoint/restore (Phase 2).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ThreadSnapshot {
+    pub tid: i32,
+    pub regs: RestorerRegs,
+    pub xstate: Vec<u8>,
+    pub sigmask: u64,
+    pub fs_base: u64,
+    #[serde(default)]
+    pub clear_child_tid: u64,
+}
+
+/// Optional rootless namespace metadata for PID-preserving restore.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamespaceInfo {
+    #[serde(default)]
+    pub target_pid: i32,
+    #[serde(default)]
+    pub use_user_pid_ns: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -65,6 +106,10 @@ pub struct ProcessSnapshot {
     #[serde(default)]
     pub special_fds: BTreeMap<i32, SavedFdPayload>,
     pub cwd: String,
+    #[serde(default)]
+    pub threads: Vec<ThreadSnapshot>,
+    #[serde(default)]
+    pub namespace: Option<NamespaceInfo>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -201,6 +246,8 @@ mod tests {
             }],
             special_fds: BTreeMap::new(),
             cwd: "/tmp".to_string(),
+            threads: Vec::new(),
+            namespace: None,
         };
 
         let manifest = CheckpointManifest {

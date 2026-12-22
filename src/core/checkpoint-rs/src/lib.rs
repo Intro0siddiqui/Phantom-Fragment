@@ -2,6 +2,7 @@ pub mod abi;
 pub mod bundle;
 pub mod dump;
 pub mod fd_steal;
+pub mod ns;
 pub mod procfs;
 pub mod ptrace;
 pub mod restore;
@@ -418,5 +419,128 @@ int main(int argc, char **argv) {
         assert!(lines[1].contains(&format!("pid={restored_pid}")));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn live_end_to_end_eventfd_timerfd_and_epoll() {
+        let mut ready_pipe = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(ready_pipe.as_mut_ptr()) }, 0);
+
+        let bundle_dir = std::env::temp_dir().join(format!("pf_cr_efd_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&bundle_dir);
+        let result_path = bundle_dir.join("result.txt");
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            unsafe {
+                libc::close(ready_pipe[0]);
+
+                let efd = libc::eventfd(7, libc::EFD_NONBLOCK);
+                assert!(efd >= 3);
+
+                let tfd = libc::timerfd_create(libc::CLOCK_MONOTONIC, libc::TFD_NONBLOCK);
+                assert!(tfd >= 3);
+                let spec = libc::itimerspec {
+                    it_interval: libc::timespec {
+                        tv_sec: 5,
+                        tv_nsec: 0,
+                    },
+                    it_value: libc::timespec {
+                        tv_sec: 5,
+                        tv_nsec: 0,
+                    },
+                };
+                assert_eq!(
+                    libc::timerfd_settime(tfd, 0, &spec, std::ptr::null_mut()),
+                    0
+                );
+
+                let epfd = libc::epoll_create1(0);
+                assert!(epfd >= 3);
+                let mut ev = libc::epoll_event {
+                    events: libc::EPOLLIN as u32,
+                    u64: 0x1234_5678_9abc_def0,
+                };
+                assert_eq!(libc::epoll_ctl(epfd, libc::EPOLL_CTL_ADD, efd, &mut ev), 0);
+
+                // Signal parent that FDs are armed.
+                let b = [1u8; 1];
+                assert_eq!(libc::write(ready_pipe[1], b.as_ptr().cast(), 1), 1);
+                libc::close(ready_pipe[1]);
+
+                // Wait until parent checkpoints + kills (or resumes restored clone).
+                for _ in 0..20 {
+                    libc::usleep(20_000);
+                }
+
+                // After restore, epoll_wait must still report eventfd ready with exact u64 data.
+                let mut out_ev = libc::epoll_event { events: 0, u64: 0 };
+                let nfds = libc::epoll_wait(epfd, &mut out_ev, 1, 100);
+                let mut cnt = 0u64;
+                let n = libc::read(efd, (&mut cnt as *mut u64).cast(), 8);
+                let mut tspec = libc::itimerspec {
+                    it_interval: libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    },
+                    it_value: libc::timespec {
+                        tv_sec: 0,
+                        tv_nsec: 0,
+                    },
+                };
+                let trc = libc::timerfd_gettime(tfd, &mut tspec);
+
+                let out_data = out_ev.u64;
+                let msg = format!(
+                    "nfds={nfds} data={out_data:#x} n={n} cnt={cnt} trc={trc} armed={}\n",
+                    tspec.it_value.tv_sec > 0 || tspec.it_value.tv_nsec > 0
+                );
+                let _ = fs::write(&result_path, msg);
+                libc::_exit(0);
+            }
+        }
+
+        unsafe { libc::close(ready_pipe[1]) };
+        let mut b = [0u8; 1];
+        assert_eq!(
+            unsafe { libc::read(ready_pipe[0], b.as_mut_ptr().cast(), 1) },
+            1
+        );
+        unsafe { libc::close(ready_pipe[0]) };
+
+        let manifest = dump::checkpoint_pid(pid, &bundle_dir, false).expect("checkpoint_pid");
+        assert!(manifest.fd_count >= 3);
+
+        // Wait for killed original to be reaped.
+        let mut st = 0i32;
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+
+        let restored_pid = restore::restore_bundle(&bundle_dir).expect("restore_bundle");
+        let start = Instant::now();
+        loop {
+            let r = unsafe { libc::waitpid(restored_pid, &mut st, libc::WNOHANG) };
+            if r == restored_pid {
+                assert!(
+                    libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+                    "status={st}"
+                );
+                break;
+            }
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "restored process timed out"
+            );
+            std::thread::sleep(Duration::from_millis(20));
+        }
+
+        let got = fs::read_to_string(&result_path).expect("read result.txt");
+        assert_eq!(
+            got.trim(),
+            "nfds=1 data=0x123456789abcdef0 n=8 cnt=7 trc=0 armed=true",
+            "unexpected result: {got:?}"
+        );
+
+        let _ = fs::remove_dir_all(&bundle_dir);
     }
 }
