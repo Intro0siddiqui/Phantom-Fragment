@@ -23,7 +23,6 @@ use nix::unistd::{Pid, read, write};
 use std::collections::BTreeMap;
 use std::fs::{self, File};
 use std::os::fd::AsRawFd;
-use std::os::fd::BorrowedFd;
 use std::os::unix::fs::FileExt;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -63,7 +62,7 @@ fn capture_special_fds(
         if let Some(rest) = info.target.strip_prefix("/memfd:") {
             let name = rest.strip_suffix(" (deleted)").unwrap_or(rest).to_string();
             if let Ok(stolen) = pidfd.getfd(info.fd, 0)
-                && let Ok(bytes) = pread_all_fd(stolen.as_raw_fd())
+                && let Ok(bytes) = pread_all_fd(&stolen)
             {
                 let filename = format!("memfd_{}.bin", info.fd);
                 fd_blobs.insert(filename.clone(), bytes);
@@ -76,7 +75,7 @@ fn capture_special_fds(
         if info.target.starts_with('/')
             && info.target.ends_with(" (deleted)")
             && let Ok(stolen) = pidfd.getfd(info.fd, 0)
-            && let Ok(bytes) = pread_all_fd(stolen.as_raw_fd())
+            && let Ok(bytes) = pread_all_fd(&stolen)
         {
             let filename = format!("deleted_{}.bin", info.fd);
             fd_blobs.insert(filename.clone(), bytes);
@@ -203,14 +202,13 @@ fn capture_special_fds(
 
 /// Reads the entire contents of a seekable FD using `pread(2)` so the underlying
 /// open file description's seek offset is never mutated.
-fn pread_all_fd(fd: i32) -> Result<Vec<u8>> {
-    let borrowed = unsafe { BorrowedFd::borrow_raw(fd) };
-    let st = fstat(borrowed).context("fstat failed")?;
+fn pread_all_fd(fd: &std::os::fd::OwnedFd) -> Result<Vec<u8>> {
+    let st = fstat(fd).context("fstat failed")?;
     let size = st.st_size.max(0) as usize;
     let mut out = vec![0u8; size];
     let mut off = 0usize;
     while off < size {
-        match pread(borrowed, &mut out[off..], off as i64) {
+        match pread(fd, &mut out[off..], off as i64) {
             Ok(0) => {
                 out.truncate(off);
                 break;

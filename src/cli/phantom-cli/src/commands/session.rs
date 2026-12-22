@@ -62,6 +62,9 @@ pub enum SessionCommands {
     Restore {
         /// Name of the checkpointed session to restore
         name: String,
+        /// Unshare a fresh rootless user+PID namespace before restoring
+        #[arg(long)]
+        user_pid_ns: bool,
     },
 }
 
@@ -84,7 +87,7 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
             name,
             leave_running,
         } => checkpoint(&name, leave_running),
-        SessionCommands::Restore { name } => restore(&name),
+        SessionCommands::Restore { name, user_pid_ns } => restore(&name, user_pid_ns),
     }
 }
 
@@ -457,7 +460,7 @@ pub fn checkpoint(name: &str, leave_running: bool) -> Result<()> {
     Ok(())
 }
 
-pub fn restore(name: &str) -> Result<()> {
+pub fn restore(name: &str, use_user_pid_ns: bool) -> Result<()> {
     SessionStore::validate_name(name)?;
 
     let paths = crate::config::PhantomPaths::new();
@@ -486,7 +489,11 @@ pub fn restore(name: &str) -> Result<()> {
             .context("restore session overlay upper layer")?;
     }
 
-    let restored_pid = checkpoint_rs::restore::restore_bundle(&ckpt_dir)
+    let opts = checkpoint_rs::restore::RestoreOptions {
+        use_user_pid_ns,
+        ..Default::default()
+    };
+    let restored_pid = checkpoint_rs::restore::restore_bundle_with_options(&ckpt_dir, &opts)
         .with_context(|| format!("restore session '{}' from {}", name, ckpt_dir.display()))?;
 
     if meta_opt.is_some() {
