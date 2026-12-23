@@ -5,7 +5,7 @@ use std::process::Command;
 
 const FUSE_OVERLAYFS_URL: &str =
     "https://github.com/containers/fuse-overlayfs/releases/download/v1.13/fuse-overlayfs-x86_64";
-const FUSE_SHA256: &str = "b7d9c5a8d4e3f2a1c9b8d7e6f5a4c3b2d1e0f9a8b7c6d5e4f3a2b1c0d9e8f7a6";
+const FUSE_SHA256: &str = "0011ad825dc0274b6e330fb9a8d3d578ea7bbf738bab08934b90be070b8d0a4a";
 
 pub struct FuseOverlayfsManager {
     bin_path: PathBuf,

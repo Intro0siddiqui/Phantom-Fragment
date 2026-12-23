@@ -5,7 +5,7 @@ use std::process::Command;
 
 const PROOT_URL: &str =
     "https://github.com/proot-me/proot-static-build/raw/master/static/proot-x86_64";
-const PROOT_SHA256: &str = "a8c0b6b9c5e4f7a2d8b3c1e0f9a2d4b6c8e0f2a4b6c8d0e2f4a6b8c0d2e4f6a8";
+const PROOT_SHA256: &str = "8007ba1ac74bba3147035a2643b394abc0e71cf9b7c8bdb3646b88af9fe2e987";
 
 pub struct ProotManager {
     bin_path: PathBuf,
