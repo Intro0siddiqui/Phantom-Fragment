@@ -143,14 +143,14 @@ fn getsockopt_i32(fd: BorrowedFd<'_>, level: i32, opt: i32) -> Option<i32> {
     if rc == 0 { Some(val) } else { None }
 }
 
-/// Extracts `(addr_string, port)` from `getsockname` on `AF_INET` / `AF_INET6`.
-fn getsockname_ip(fd: BorrowedFd<'_>) -> Option<(String, u16)> {
+/// Extracts `(addr_string, port, scope_id)` from `getsockname` on `AF_INET` / `AF_INET6`.
+fn getsockname_ip(fd: BorrowedFd<'_>) -> Option<(String, u16, u32)> {
     let ss: SockaddrStorage = getsockname(fd.as_raw_fd()).ok()?;
     if let Some(sin) = ss.as_sockaddr_in() {
-        Some((sin.ip().to_string(), sin.port()))
+        Some((sin.ip().to_string(), sin.port(), 0))
     } else {
         ss.as_sockaddr_in6()
-            .map(|sin6| (sin6.ip().to_string(), sin6.port()))
+            .map(|sin6| (sin6.ip().to_string(), sin6.port(), sin6.scope_id()))
     }
 }
 
@@ -185,14 +185,14 @@ fn tiocoutq(fd: BorrowedFd<'_>) -> Option<usize> {
     }
 }
 
-/// Extracts `(addr_string, port)` from `getpeername` on `AF_INET` / `AF_INET6`.
-fn getpeername_ip(fd: BorrowedFd<'_>) -> Option<(String, u16)> {
+/// Extracts `(addr_string, port, scope_id)` from `getpeername` on `AF_INET` / `AF_INET6`.
+fn getpeername_ip(fd: BorrowedFd<'_>) -> Option<(String, u16, u32)> {
     let ss: SockaddrStorage = getpeername(fd.as_raw_fd()).ok()?;
     if let Some(sin) = ss.as_sockaddr_in() {
-        Some((sin.ip().to_string(), sin.port()))
+        Some((sin.ip().to_string(), sin.port(), 0))
     } else {
         ss.as_sockaddr_in6()
-            .map(|sin6| (sin6.ip().to_string(), sin6.port()))
+            .map(|sin6| (sin6.ip().to_string(), sin6.port(), sin6.scope_id()))
     }
 }
 
@@ -244,8 +244,8 @@ fn capture_established_tcp(
     if !is_tcp_established(fd) {
         return None;
     }
-    let (local_addr, local_port) = getsockname_ip(fd)?;
-    let (remote_addr, remote_port) = getpeername_ip(fd)?;
+    let (local_addr, local_port, local_scope_id) = getsockname_ip(fd)?;
+    let (remote_addr, remote_port, remote_scope_id) = getpeername_ip(fd)?;
 
     // Requires CAP_NET_ADMIN in the socket's owning user+net namespace.
     setsockopt_tcp_i32(fd, TCP_REPAIR, 1).ok()?;
@@ -331,8 +331,10 @@ fn capture_established_tcp(
         domain,
         local_addr,
         local_port,
+        local_scope_id,
         remote_addr,
         remote_port,
+        remote_scope_id,
         recv_seq,
         send_seq,
         recv_blob,
@@ -434,7 +436,7 @@ pub fn capture_socket_fds(
 
         // 1. Listening IPv4/IPv6 socket
         if acceptconn && (domain == libc::AF_INET || domain == libc::AF_INET6) {
-            if let Some((addr, port)) = getsockname_ip(sfd) {
+            if let Some((addr, port, _scope_id)) = getsockname_ip(sfd) {
                 let reuse_addr = getsockopt(&stolen, sockopt::ReuseAddr).unwrap_or(false);
                 special_fds.insert(
                     info.fd,
@@ -661,8 +663,10 @@ pub fn restore_tcp_repair_socket(
     domain: i32,
     local_addr: &str,
     local_port: u16,
+    local_scope_id: u32,
     remote_addr: &str,
     remote_port: u16,
+    remote_scope_id: u32,
     recv_seq: u32,
     send_seq: u32,
     recv_data: Option<&[u8]>,
@@ -714,6 +718,18 @@ pub fn restore_tcp_repair_socket(
     set_int(TCP_REPAIR_QUEUE, TCP_SEND_QUEUE).context("select TCP_SEND_QUEUE")?;
     set_int(TCP_QUEUE_SEQ, send_start_seq as i32).context("set TCP_SEND_QUEUE seq")?;
 
+    // Pre-connect TCP_MAXSEG seeds tp->mss_cache (tcpi_snd_mss) across TCP_REPAIR exit.
+    // Linux 6.12 reserves 12 bytes of TCP timestamp option space during repair connect()
+    // even when TCPOPT_TIMESTAMP is omitted, so add 12 to preserve the exact captured snd_mss.
+    if let Some(opt) = options
+        && opt.snd_mss > 0
+    {
+        // Clamp to Linux MAX_TCP_WINDOW (32767); larger values fail TCP_MAXSEG with EINVAL
+        // (e.g. loopback snd_mss=32768 -> 32780).
+        let pre_mss = opt.snd_mss.saturating_add(12).min(32_767) as i32;
+        set_int(libc::TCP_MAXSEG, pre_mss).context("set pre-connect TCP_MAXSEG")?;
+    }
+
     match domain {
         libc::AF_INET => {
             let lip: Ipv4Addr = local_addr.parse().context("parse local IPv4")?;
@@ -745,8 +761,8 @@ pub fn restore_tcp_repair_socket(
                     );
                 }
             }
-            let lsin6 = SockaddrIn6::from(SocketAddrV6::new(lip, local_port, 0, 0));
-            let rsin6 = SockaddrIn6::from(SocketAddrV6::new(rip, remote_port, 0, 0));
+            let lsin6 = SockaddrIn6::from(SocketAddrV6::new(lip, local_port, 0, local_scope_id));
+            let rsin6 = SockaddrIn6::from(SocketAddrV6::new(rip, remote_port, 0, remote_scope_id));
             bind(sock.as_raw_fd(), &lsin6).context("bind TCP6 repair socket")?;
             connect(sock.as_raw_fd(), &rsin6).context("connect TCP6 repair socket")?;
         }

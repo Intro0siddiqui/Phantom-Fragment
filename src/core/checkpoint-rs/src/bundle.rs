@@ -87,8 +87,12 @@ pub enum SavedFdPayload {
         domain: i32,
         local_addr: String,
         local_port: u16,
+        #[serde(default)]
+        local_scope_id: u32,
         remote_addr: String,
         remote_port: u16,
+        #[serde(default)]
+        remote_scope_id: u32,
         recv_seq: u32,
         send_seq: u32,
         recv_blob: Option<String>,

@@ -86,7 +86,7 @@ Mapped into a non-colliding high virtual address range (`find_trampoline_addr`),
 
 ## 6. Completed Capabilities (Phase 1 + Phase 2 + Phase 3)
 
-**Verified live (34/34 tests in `checkpoint-rs`, 5/5 in `phantom daemon::warm::tests`, 4/4 in `phantom session::tests`):**
+**Verified live (35/35 tests in `checkpoint-rs`, 5/5 in `phantom daemon::warm::tests`, 4/4 in `phantom session::tests`):**
 - Single- and multi-threaded (`pthread_create`) rootless checkpoint -> `SIGKILL` -> disk restore -> synchronized `rt_sigreturn` (heap state, open regular files with seek offsets, RELRO GOT, custom `SIGUSR1` handlers, TLS `fs_base` + worker join).
 - Zero-patch `--leave-running` cure via `PTRACE_SINGLESTEP` fast path (both original and restored clone continue independently with zero `FOLL_FORCE` COW corruption).
 - Special FDs via `pidfd_getfd`: self-paired pipes with unread buffered bytes, unlinked `(deleted)` files with seek offsets, `memfd_create` descriptors, `eventfd`, `timerfd`, `epoll` (with exact `epoll_data.u64` watches), and TTY `termios`/`TIOCGWINSZ` state.
@@ -98,4 +98,4 @@ Mapped into a non-colliding high virtual address range (`find_trampoline_addr`),
 
 - Multi-process tree restore (`tree.rs`) inside a single shared rootless `CLONE_NEWUSER | CLONE_NEWPID` namespace (`outer_wrapper` -> `ns_init` PID 1 reaper with `PR_SET_PDEATHSIG(SIGKILL)` -> recursive `root` -> `children`), reconstructing true `ppid` parent-child ownership, `setsid()`, and `setpgid()` before forking descendants, with ack-pipe-serialized `ns_last_pid` and explicit `report_wfd` closure prior to `exec_prepared_restore`; verified by `live_restore_process_tree_in_user_pid_ns`.
 
-- `AF_INET6` `TCP_REPAIR` restore (`bind`/`connect` with `IPV6_V6ONLY=0` for IPv4-mapped `::ffff:...` addresses) plus `TCP_REPAIR_OPTIONS` (RFC 1323: `TCPOPT_SACK_PERMITTED`, `TCPOPT_WINDOW`, `TCPOPT_TIMESTAMP`, `TCPOPT_MAXSEG`, `TCP_TIMESTAMP`) and `TCP_REPAIR_WINDOW` capture/restore with backwards-compatible `#[serde(default)]` fields in `bundle.rs`; verified by `live_tcp_repair_roundtrip_in_rootless_netns` and `live_tcp6_repair_roundtrip_in_rootless_netns`.
+- `AF_INET6` `TCP_REPAIR` restore (`bind`/`connect` with `IPV6_V6ONLY=0` for IPv4-mapped `::ffff:...` addresses) plus `TCP_REPAIR_OPTIONS` (RFC 1323: `TCPOPT_SACK_PERMITTED`, `TCPOPT_WINDOW`, `TCPOPT_TIMESTAMP`, `TCPOPT_MAXSEG`, `TCP_TIMESTAMP`) and `TCP_REPAIR_WINDOW` capture/restore with backwards-compatible `#[serde(default)]` fields in `bundle.rs`; plus link-local IPv6 `local_scope_id`/`remote_scope_id` persistence and pre-connect `TCP_MAXSEG` (`snd_mss + 12`) preservation across `TCP_REPAIR=0`; verified by `live_tcp_repair_roundtrip_in_rootless_netns`, `live_tcp6_repair_roundtrip_in_rootless_netns`, and `live_tcp6_linklocal_scope_id_and_mtu1500_mss_in_rootless_netns`.

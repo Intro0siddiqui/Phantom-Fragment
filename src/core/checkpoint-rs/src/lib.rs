@@ -1513,8 +1513,10 @@ int main(int argc, char **argv) {
                     domain,
                     local_addr,
                     local_port,
+                    local_scope_id,
                     remote_addr,
                     remote_port,
+                    remote_scope_id,
                     recv_seq,
                     send_seq,
                     recv_data,
@@ -1526,8 +1528,10 @@ int main(int argc, char **argv) {
                         domain,
                         local_addr,
                         local_port,
+                        local_scope_id,
                         remote_addr,
                         remote_port,
+                        remote_scope_id,
                         recv_seq,
                         send_seq,
                         recv_blob,
@@ -1538,8 +1542,10 @@ int main(int argc, char **argv) {
                         *domain,
                         local_addr.as_str(),
                         *local_port,
+                        *local_scope_id,
                         remote_addr.as_str(),
                         *remote_port,
+                        *remote_scope_id,
                         *recv_seq,
                         *send_seq,
                         recv_blob
@@ -1565,8 +1571,10 @@ int main(int argc, char **argv) {
                     domain,
                     local_addr,
                     local_port,
+                    local_scope_id,
                     remote_addr,
                     remote_port,
+                    remote_scope_id,
                     recv_seq,
                     send_seq,
                     recv_data,
@@ -1743,8 +1751,10 @@ int main(int argc, char **argv) {
                     domain,
                     local_addr,
                     local_port,
+                    local_scope_id,
                     remote_addr,
                     remote_port,
+                    remote_scope_id,
                     recv_seq,
                     send_seq,
                     recv_data,
@@ -1756,8 +1766,10 @@ int main(int argc, char **argv) {
                         domain,
                         local_addr,
                         local_port,
+                        local_scope_id,
                         remote_addr,
                         remote_port,
+                        remote_scope_id,
                         recv_seq,
                         send_seq,
                         recv_blob,
@@ -1773,8 +1785,10 @@ int main(int argc, char **argv) {
                             *domain,
                             local_addr.as_str(),
                             *local_port,
+                            *local_scope_id,
                             remote_addr.as_str(),
                             *remote_port,
+                            *remote_scope_id,
                             *recv_seq,
                             *send_seq,
                             recv_blob
@@ -1798,8 +1812,10 @@ int main(int argc, char **argv) {
                     domain,
                     local_addr,
                     local_port,
+                    local_scope_id,
                     remote_addr,
                     remote_port,
+                    remote_scope_id,
                     recv_seq,
                     send_seq,
                     recv_data,
@@ -1817,6 +1833,353 @@ int main(int argc, char **argv) {
                 Ok(()) => 0,
                 Err(e) => {
                     eprintln!("tcp6_repair roundtrip netns test failed: {e:#}");
+                    1
+                }
+            };
+            unsafe { libc::_exit(code) };
+        }
+
+        let mut st = 0i32;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+            "child failed: wstatus={st:#x}"
+        );
+    }
+
+    #[test]
+    fn live_tcp6_linklocal_scope_id_and_mtu1500_mss_in_rootless_netns() {
+        if !ns::unprivileged_userns_available() {
+            return;
+        }
+        use nix::sched::{CloneFlags, unshare};
+        use nix::sys::socket::{
+            AddressFamily, Backlog, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn,
+            SockaddrIn6, accept, bind, connect, getsockname, listen, send, setsockopt, socket,
+            sockopt,
+        };
+        use nix::unistd::{Gid, Uid};
+        use std::collections::BTreeMap;
+        use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+        use std::os::fd::AsRawFd;
+
+        let uid = Uid::current();
+        let gid = Gid::current();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+
+        if pid == 0 {
+            let run = || -> anyhow::Result<()> {
+                unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET)?;
+                fs::write("/proc/self/setgroups", "deny")?;
+                fs::write("/proc/self/uid_map", format!("0 {} 1\n", uid.as_raw()))?;
+                fs::write("/proc/self/gid_map", format!("0 {} 1\n", gid.as_raw()))?;
+
+                // Bring lo up and set MTU=1500.
+                let ioctl_sock = socket(
+                    AddressFamily::Inet,
+                    SockType::Datagram,
+                    SockFlag::empty(),
+                    None,
+                )?;
+                let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+                ifr.ifr_name[0] = b'l' as libc::c_char;
+                ifr.ifr_name[1] = b'o' as libc::c_char;
+                assert_eq!(
+                    unsafe { libc::ioctl(ioctl_sock.as_raw_fd(), libc::SIOCGIFFLAGS, &mut ifr) },
+                    0
+                );
+                unsafe {
+                    ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as i16;
+                }
+                assert_eq!(
+                    unsafe { libc::ioctl(ioctl_sock.as_raw_fd(), libc::SIOCSIFFLAGS, &mut ifr) },
+                    0
+                );
+                ifr.ifr_ifru.ifru_mtu = 1500;
+                assert_eq!(
+                    unsafe { libc::ioctl(ioctl_sock.as_raw_fd(), libc::SIOCSIFMTU, &mut ifr) },
+                    0
+                );
+                let lo_idx = unsafe { libc::if_nametoindex(c"lo".as_ptr()) };
+                assert!(lo_idx > 0);
+                drop(ioctl_sock);
+
+                // --- Part A: MTU-1500 IPv4 pre-connect TCP_MAXSEG preservation ---
+                let lfd4 = socket(
+                    AddressFamily::Inet,
+                    SockType::Stream,
+                    SockFlag::empty(),
+                    Some(SockProtocol::Tcp),
+                )?;
+                setsockopt(&lfd4, sockopt::ReuseAddr, &true)?;
+                bind(
+                    lfd4.as_raw_fd(),
+                    &SockaddrIn::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+                )?;
+                listen(&lfd4, Backlog::new(4)?)?;
+                let port4 = getsockname::<nix::sys::socket::SockaddrStorage>(lfd4.as_raw_fd())?
+                    .as_sockaddr_in()
+                    .unwrap()
+                    .port();
+                let cfd4 = socket(
+                    AddressFamily::Inet,
+                    SockType::Stream,
+                    SockFlag::empty(),
+                    Some(SockProtocol::Tcp),
+                )?;
+                connect(
+                    cfd4.as_raw_fd(),
+                    &SockaddrIn::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port4)),
+                )?;
+                let sfd4_raw = accept(lfd4.as_raw_fd())?;
+                assert_eq!(send(sfd4_raw, b"mtu1500", MsgFlags::empty())?, 7);
+                std::thread::sleep(Duration::from_millis(20));
+
+                let my_pid = std::process::id() as i32;
+                let pidfd = fd_steal::PidFd::open(my_pid, 0)?;
+                let mut special4 = BTreeMap::new();
+                let mut blobs4 = BTreeMap::new();
+                let fds4 = vec![procfs::FdInfo {
+                    fd: cfd4.as_raw_fd(),
+                    target: "socket:[0]".to_string(),
+                    pos: 0,
+                    flags: 0,
+                }];
+                net::capture_socket_fds(my_pid, &pidfd, &fds4, true, &mut special4, &mut blobs4);
+                let (d4, la4, lp4, lsc4, ra4, rp4, rsc4, rseq4, sseq4, rdata4, sdata4, opt4, win4) =
+                    match special4.get(&cfd4.as_raw_fd()).expect("capture ipv4") {
+                        bundle::SavedFdPayload::TcpRepairSocket {
+                            domain,
+                            local_addr,
+                            local_port,
+                            local_scope_id,
+                            remote_addr,
+                            remote_port,
+                            remote_scope_id,
+                            recv_seq,
+                            send_seq,
+                            recv_blob,
+                            send_blob,
+                            options,
+                            window,
+                        } => (
+                            *domain,
+                            local_addr.as_str(),
+                            *local_port,
+                            *local_scope_id,
+                            remote_addr.as_str(),
+                            *remote_port,
+                            *remote_scope_id,
+                            *recv_seq,
+                            *send_seq,
+                            recv_blob
+                                .as_ref()
+                                .and_then(|n| blobs4.get(n).map(Vec::as_slice)),
+                            send_blob
+                                .as_ref()
+                                .and_then(|n| blobs4.get(n).map(Vec::as_slice)),
+                            options.as_ref(),
+                            window.as_ref(),
+                        ),
+                        other => panic!("unexpected payload: {other:?}"),
+                    };
+                let orig_mss = opt4.expect("expected options").snd_mss;
+                assert_eq!(orig_mss, 1448, "MTU 1500 + TS should yield snd_mss=1448");
+                drop(cfd4);
+                unsafe { libc::close(sfd4_raw) };
+                drop(lfd4);
+
+                let restored4 = net::restore_tcp_repair_socket(
+                    d4, la4, lp4, lsc4, ra4, rp4, rsc4, rseq4, sseq4, rdata4, sdata4, opt4, win4,
+                )?;
+                let mut info = std::mem::MaybeUninit::<libc::tcp_info>::zeroed();
+                let mut info_len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+                assert_eq!(
+                    unsafe {
+                        libc::getsockopt(
+                            restored4.as_raw_fd(),
+                            libc::IPPROTO_TCP,
+                            libc::TCP_INFO,
+                            info.as_mut_ptr().cast(),
+                            &mut info_len,
+                        )
+                    },
+                    0
+                );
+                let info = unsafe { info.assume_init() };
+                assert_eq!(
+                    info.tcpi_snd_mss, orig_mss,
+                    "tcpi_snd_mss must remain {orig_mss} after exiting TCP_REPAIR"
+                );
+                drop(restored4);
+
+                // --- Part B: Link-local IPv6 fe80::1 sin6_scope_id persistence ---
+                // Add fe80::1/64 on lo via AF_NETLINK RTM_NEWADDR with IFA_F_NODAD.
+                #[repr(C)]
+                struct NlAddrReq {
+                    nlh: libc::nlmsghdr,
+                    ifa: libc::ifaddrmsg,
+                    attr_hdr: libc::rtattr,
+                    addr: [u8; 16],
+                }
+                let nl_fd = socket(
+                    AddressFamily::Netlink,
+                    SockType::Raw,
+                    SockFlag::empty(),
+                    Some(SockProtocol::NetlinkRoute),
+                )?;
+                let fe80: Ipv6Addr = "fe80::1".parse()?;
+                let req = NlAddrReq {
+                    nlh: libc::nlmsghdr {
+                        nlmsg_len: std::mem::size_of::<NlAddrReq>() as u32,
+                        nlmsg_type: libc::RTM_NEWADDR,
+                        nlmsg_flags: (libc::NLM_F_REQUEST | libc::NLM_F_ACK | libc::NLM_F_CREATE)
+                            as u16,
+                        nlmsg_seq: 1,
+                        nlmsg_pid: 0,
+                    },
+                    ifa: libc::ifaddrmsg {
+                        ifa_family: libc::AF_INET6 as u8,
+                        ifa_prefixlen: 64,
+                        ifa_flags: libc::IFA_F_NODAD as u8,
+                        ifa_scope: libc::RT_SCOPE_LINK,
+                        ifa_index: lo_idx,
+                    },
+                    attr_hdr: libc::rtattr {
+                        rta_len: (std::mem::size_of::<libc::rtattr>() + 16) as u16,
+                        rta_type: libc::IFA_LOCAL,
+                    },
+                    addr: fe80.octets(),
+                };
+                let sent = unsafe {
+                    libc::send(
+                        nl_fd.as_raw_fd(),
+                        (&req as *const NlAddrReq).cast(),
+                        std::mem::size_of::<NlAddrReq>(),
+                        0,
+                    )
+                };
+                assert_eq!(sent as usize, std::mem::size_of::<NlAddrReq>());
+                let mut nl_resp = [0u8; 1024];
+                let rlen = unsafe {
+                    libc::recv(
+                        nl_fd.as_raw_fd(),
+                        nl_resp.as_mut_ptr().cast(),
+                        nl_resp.len(),
+                        0,
+                    )
+                };
+                assert!(rlen >= 20);
+                drop(nl_fd);
+
+                let lfd6 = socket(
+                    AddressFamily::Inet6,
+                    SockType::Stream,
+                    SockFlag::empty(),
+                    Some(SockProtocol::Tcp),
+                )?;
+                setsockopt(&lfd6, sockopt::ReuseAddr, &true)?;
+                bind(
+                    lfd6.as_raw_fd(),
+                    &SockaddrIn6::from(SocketAddrV6::new(fe80, 0, 0, lo_idx)),
+                )?;
+                listen(&lfd6, Backlog::new(4)?)?;
+                let port6 = getsockname::<nix::sys::socket::SockaddrStorage>(lfd6.as_raw_fd())?
+                    .as_sockaddr_in6()
+                    .unwrap()
+                    .port();
+                let cfd6 = socket(
+                    AddressFamily::Inet6,
+                    SockType::Stream,
+                    SockFlag::empty(),
+                    Some(SockProtocol::Tcp),
+                )?;
+                connect(
+                    cfd6.as_raw_fd(),
+                    &SockaddrIn6::from(SocketAddrV6::new(fe80, port6, 0, lo_idx)),
+                )?;
+                let sfd6_raw = accept(lfd6.as_raw_fd())?;
+                assert_eq!(send(sfd6_raw, b"scope-ok", MsgFlags::empty())?, 8);
+                std::thread::sleep(Duration::from_millis(20));
+
+                let mut special6 = BTreeMap::new();
+                let mut blobs6 = BTreeMap::new();
+                let fds6 = vec![procfs::FdInfo {
+                    fd: cfd6.as_raw_fd(),
+                    target: "socket:[0]".to_string(),
+                    pos: 0,
+                    flags: 0,
+                }];
+                net::capture_socket_fds(my_pid, &pidfd, &fds6, true, &mut special6, &mut blobs6);
+                let (d6, la6, lp6, lsc6, ra6, rp6, rsc6, rseq6, sseq6, rdata6, sdata6, opt6, win6) =
+                    match special6.get(&cfd6.as_raw_fd()).expect("capture ipv6 ll") {
+                        bundle::SavedFdPayload::TcpRepairSocket {
+                            domain,
+                            local_addr,
+                            local_port,
+                            local_scope_id,
+                            remote_addr,
+                            remote_port,
+                            remote_scope_id,
+                            recv_seq,
+                            send_seq,
+                            recv_blob,
+                            send_blob,
+                            options,
+                            window,
+                        } => (
+                            *domain,
+                            local_addr.as_str(),
+                            *local_port,
+                            *local_scope_id,
+                            remote_addr.as_str(),
+                            *remote_port,
+                            *remote_scope_id,
+                            *recv_seq,
+                            *send_seq,
+                            recv_blob
+                                .as_ref()
+                                .and_then(|n| blobs6.get(n).map(Vec::as_slice)),
+                            send_blob
+                                .as_ref()
+                                .and_then(|n| blobs6.get(n).map(Vec::as_slice)),
+                            options.as_ref(),
+                            window.as_ref(),
+                        ),
+                        other => panic!("unexpected payload: {other:?}"),
+                    };
+                assert_eq!(lsc6, lo_idx);
+                assert_eq!(rsc6, lo_idx);
+                drop(cfd6);
+                unsafe { libc::close(sfd6_raw) };
+                drop(lfd6);
+
+                // Without scope_id, link-local bind must fail (EINVAL).
+                assert!(
+                    net::restore_tcp_repair_socket(
+                        d6, la6, lp6, 0, ra6, rp6, 0, rseq6, sseq6, rdata6, sdata6, opt6, win6,
+                    )
+                    .is_err(),
+                    "fe80:: bind without scope_id must fail"
+                );
+                // With captured scope_id, restore must succeed.
+                let restored6 = net::restore_tcp_repair_socket(
+                    d6, la6, lp6, lsc6, ra6, rp6, rsc6, rseq6, sseq6, rdata6, sdata6, opt6, win6,
+                )?;
+                let mut buf = [0u8; 32];
+                let n = nix::sys::socket::recv(
+                    restored6.as_raw_fd(),
+                    &mut buf,
+                    MsgFlags::MSG_DONTWAIT,
+                )?;
+                assert_eq!(&buf[..n], b"scope-ok");
+                Ok(())
+            };
+            let code = match run() {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("tcp6 link-local / mtu1500 test failed: {e:#}");
                     1
                 }
             };
