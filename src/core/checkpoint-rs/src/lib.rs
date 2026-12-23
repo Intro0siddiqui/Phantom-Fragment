@@ -7,6 +7,8 @@ pub mod ns;
 pub mod procfs;
 pub mod ptrace;
 pub mod restore;
+pub mod tree;
+pub mod vdso;
 
 /// Freestanding x86_64 PIC parasite blob compiled from `zig/parasite.zig`.
 pub const PARASITE_BLOB: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/parasite.bin"));
