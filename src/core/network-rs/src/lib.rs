@@ -3,6 +3,8 @@
 //!
 //! Handles network namespace isolation and configuration.
 
+pub mod port_forward;
+
 use anyhow::{Result, anyhow};
 use futures::stream::TryStreamExt;
 use netlink_packet_route::link::LinkAttribute;

@@ -63,6 +63,10 @@ pub(super) fn handle_client(state: &Arc<DaemonState>, stream: &mut UnixStream) -
             close_fds(&fds);
             handle_get_metrics(state, stream)
         }
+        MessageType::SessionExec => {
+            close_fds(&fds);
+            send_error(stream, "SessionExec mother fork wiring is not yet enabled")
+        }
         MessageType::Shutdown => {
             close_fds(&fds);
             state.running.store(false, Ordering::SeqCst);
@@ -292,6 +296,10 @@ fn handle_session_exec(
         exit_code: None,
         freeze_after: request.freeze_after,
         checkpoint_dir: None,
+        volumes: Vec::new(),
+        healthcheck: None,
+        restart_policy: crate::healthcheck::RestartPolicy::No,
+        restart_count: 0,
     };
     let ring_buffer = Arc::new(Mutex::new(RingBuffer::new(RING_BUFFER_CAPACITY)));
     let (client_relay_daemon, client_relay_client) = if !request.detach {

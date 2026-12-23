@@ -89,6 +89,8 @@ pub(crate) struct NativeSpec {
     pub(crate) env: Vec<(String, String)>,
     /// Host file to bind over the image's `/etc/resolv.conf` (network enabled).
     pub(crate) resolv_conf: Option<PathBuf>,
+    /// User-requested bind mounts and named volumes (`--volume src:dst[:ro|:rw]`).
+    pub(crate) volumes: Vec<crate::volume_spec::VolumeMount>,
 }
 
 /// Why the native engine could not run the command.
@@ -152,6 +154,8 @@ struct RootSetup {
     etc_dir: CString,
     /// `(host resolv.conf, target inside the image)`.
     resolv: Option<(CString, CString)>,
+    /// User-requested bind mounts pre-resolved against `root`.
+    binds: Vec<crate::volume_spec::ChildBindMount>,
 }
 
 impl RootSetup {
@@ -197,6 +201,14 @@ impl RootSetup {
             ptmx: path("dev/ptmx")?,
             dev_targets,
             resolv,
+            binds: spec
+                .volumes
+                .iter()
+                .map(|v| {
+                    v.to_child_bind(root)
+                        .map_err(|e| NativeFailure::Fatal(format!("prepare volume mount: {e}")))
+                })
+                .collect::<std::result::Result<Vec<_>, NativeFailure>>()?,
         })
     }
 }
@@ -655,6 +667,12 @@ fn run_reaper(
         {
             report(report_fd, b'U', "bind /etc/resolv.conf");
         }
+    }
+
+    // Apply user bind mounts / named volumes before sealing the rootfs read-only
+    // so mount-point creation succeeds even under read-only profiles.
+    if let Err(step) = crate::volume_spec::mount_and_seal_binds(&setup.binds) {
+        report(report_fd, b'F', step);
     }
 
     // A read-only profile gets the image bind-mounted read-only. Sealing happens

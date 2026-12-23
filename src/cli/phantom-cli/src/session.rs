@@ -91,6 +91,18 @@ pub struct SessionMeta {
     /// Path to on-disk checkpoint bundle when checkpointed (Rung 2).
     #[serde(default)]
     pub checkpoint_dir: Option<PathBuf>,
+    /// Bind mounts / named volumes attached to this session.
+    #[serde(default)]
+    pub volumes: Vec<crate::volume_spec::VolumeMount>,
+    /// Optional healthcheck probe configuration.
+    #[serde(default)]
+    pub healthcheck: Option<crate::healthcheck::HealthcheckConfig>,
+    /// Restart policy applied when the session exits unexpectedly.
+    #[serde(default)]
+    pub restart_policy: crate::healthcheck::RestartPolicy,
+    /// Number of automatic restarts performed so far.
+    #[serde(default)]
+    pub restart_count: u32,
 }
 
 /// File lock wrapper for atomic per-session operations.
@@ -427,6 +439,10 @@ mod tests {
             exit_code: None,
             freeze_after: None,
             checkpoint_dir: None,
+            volumes: Vec::new(),
+            healthcheck: None,
+            restart_policy: crate::healthcheck::RestartPolicy::No,
+            restart_count: 0,
         }
     }
 

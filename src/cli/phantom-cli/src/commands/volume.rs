@@ -41,7 +41,7 @@ pub enum VolumeCommands {
 
 use crate::commands::CommandContext;
 
-fn validate_volume_name(name: &str) -> Result<()> {
+pub fn validate_volume_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.starts_with('.')
         || name.contains('/')

@@ -56,6 +56,7 @@ pub enum MessageType {
     Resize = 0x0D,
     Freeze = 0x0E,
     Unfreeze = 0x0F,
+    SessionExec = 0x10,
     Error = 0xFF,
 }
 
@@ -77,6 +78,7 @@ impl From<u8> for MessageType {
             0x0D => MessageType::Resize,
             0x0E => MessageType::Freeze,
             0x0F => MessageType::Unfreeze,
+            0x10 => MessageType::SessionExec,
             0xFF => MessageType::Error,
             _ => MessageType::Error,
         }

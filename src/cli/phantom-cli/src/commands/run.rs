@@ -107,6 +107,14 @@ pub struct RunArgs {
     #[arg(short = 'n', long)]
     pub network: bool,
 
+    /// Bind-mount host path or named volume into the fragment (src:dst[:ro|:rw])
+    #[arg(short = 'v', long = "volume")]
+    pub volumes: Vec<String>,
+
+    /// Publish a host port to the fragment (host_port:guest_port[/tcp|/udp] or host_ip:host_port:guest_port[/tcp|/udp])
+    #[arg(short = 'p', long = "publish")]
+    pub publish: Vec<String>,
+
     /// Run as true root (requires sudo)
     #[arg(short = 'r', long)]
     pub root: bool,
@@ -211,6 +219,8 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         no_pull,
         verify,
         network,
+        volumes,
+        publish,
         root,
         proot,
         overlay,
@@ -224,6 +234,22 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         command,
         config: config_path_opt,
     } = args;
+
+    if !volumes.is_empty() && (zygote || warm) {
+        anyhow::bail!(
+            "--volume is not supported with --zygote or --warm; re-run without those flags"
+        );
+    }
+    let parsed_volumes: Vec<crate::volume_spec::VolumeMount> = volumes
+        .iter()
+        .map(|raw| crate::volume_spec::parse_volume_spec(raw, &paths.volumes()))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let parsed_ports: Vec<network_rs::port_forward::PortForwardSpec> = publish
+        .iter()
+        .map(|raw| raw.parse::<network_rs::port_forward::PortForwardSpec>())
+        .collect::<Result<Vec<_>, _>>()
+        .map_err(|e| anyhow::anyhow!("Invalid --publish specification: {e}"))?;
 
     let app_config = if let Some(config_path) = config_path_opt {
         Config::from_file(&PathBuf::from(&config_path)).unwrap_or_else(|e| {
@@ -727,6 +753,36 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
                 paths: layer_paths.clone(),
             };
 
+            if !parsed_ports.is_empty() {
+                if !effective_network {
+                    anyhow::bail!("--publish requires networking (--network / -n)");
+                }
+                for pf in &parsed_ports {
+                    if pf.host_ip.is_loopback() && pf.host_port == pf.guest_port {
+                        anyhow::bail!(
+                            "Port forward {}:{} -> 127.0.0.1:{} collides on the same loopback port",
+                            pf.host_ip,
+                            pf.host_port,
+                            pf.guest_port
+                        );
+                    }
+                }
+            }
+            let _port_forward_guard = if !parsed_ports.is_empty() {
+                let guest_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+                Some(
+                    network_rs::port_forward::start_forwards(
+                        &parsed_ports,
+                        guest_ip,
+                        network_rs::port_forward::DEFAULT_UDP_IDLE_TTL,
+                    )
+                    .await
+                    .context("Failed to start rootless port forwarders")?,
+                )
+            } else {
+                None
+            };
+
             let spec = crate::engine::native::NativeSpec {
                 rootfs: rootfs_path.clone(),
                 layer: Some(crate::engine::native::LayerRuntime {
@@ -744,6 +800,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
                 policy,
                 env,
                 resolv_conf: resolv_conf.clone(),
+                volumes: parsed_volumes.clone(),
             };
             ui::info("Engine:", "native");
             match crate::engine::native::execute(&spec) {

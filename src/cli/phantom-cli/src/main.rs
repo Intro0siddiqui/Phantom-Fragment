@@ -7,12 +7,15 @@ mod daemon;
 mod engine;
 mod fragment_pool;
 mod fragment_registry;
-mod io_utils;
 #[deny(unsafe_code)]
+mod healthcheck;
+mod io_utils;
 mod layer;
 mod permission_prompt;
 pub mod session;
 mod ui;
+#[deny(unsafe_code)]
+mod volume_spec;
 
 use commands::CommandContext;
 use fragment_registry::FragmentRegistry;

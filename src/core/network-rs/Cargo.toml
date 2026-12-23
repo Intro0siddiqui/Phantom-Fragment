@@ -11,6 +11,6 @@ nix = { version = "0.31", features = ["sched", "mount"] }
 futures = "0.3"
 rtnetlink = "0.23"
 netlink-packet-route = "0.33"
-tokio = { version = "1", features = ["rt"] }
+tokio = { version = "1", features = ["rt", "net", "io-util", "time", "sync", "macros"] }
 serde = { workspace = true }
 thiserror = { workspace = true }
