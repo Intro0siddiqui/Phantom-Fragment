@@ -51,6 +51,10 @@ pub struct RestoredTree {
     pub root_pid: i32,
     /// Mapping from saved original PID to restored live PID.
     pub pid_map: BTreeMap<i32, i32>,
+    /// Mapping from saved PGID to restored PGID (when applied).
+    pub pgid_map: BTreeMap<i32, i32>,
+    /// Non-fatal warnings (e.g., EPERM when setting pgid across sessions).
+    pub warnings: Vec<String>,
 }
 
 /// Parses `(pid, ppid, pgid, sid)` from a `/proc/<pid>/stat` line, safely
@@ -233,11 +237,38 @@ pub fn load_process_tree_manifest(tree_dir: &Path) -> Result<ProcessTreeManifest
     serde_json::from_str(&content).with_context(|| format!("failed to parse {}", path.display()))
 }
 
+fn apply_node_pgid(
+    node: &ProcessTreeNode,
+    new_pid: i32,
+    pgid_map: &mut BTreeMap<i32, i32>,
+    warnings: &mut Vec<String>,
+) {
+    let target_pgid = if node.pgid == node.pid {
+        new_pid
+    } else if let Some(&mapped) = pgid_map.get(&node.pgid) {
+        mapped
+    } else {
+        return;
+    };
+    let rc = unsafe { libc::setpgid(new_pid, target_pgid) };
+    if rc == 0 {
+        pgid_map.insert(node.pgid, target_pgid);
+    } else {
+        let err = std::io::Error::last_os_error();
+        warnings.push(format!(
+            "setpgid({new_pid}, {target_pgid}) for saved pid {} failed: {err}",
+            node.pid
+        ));
+    }
+}
+
 fn restore_node_recursive(
     node: &ProcessTreeNode,
     tree_dir: &Path,
     opts: &RestoreOptions,
     pid_map: &mut BTreeMap<i32, i32>,
+    pgid_map: &mut BTreeMap<i32, i32>,
+    warnings: &mut Vec<String>,
 ) -> Result<i32> {
     let bundle_path = tree_dir.join(&node.bundle_dir);
     let new_pid = restore_bundle_with_options(&bundle_path, opts).with_context(|| {
@@ -248,8 +279,9 @@ fn restore_node_recursive(
         )
     })?;
     pid_map.insert(node.pid, new_pid);
+    apply_node_pgid(node, new_pid, pgid_map, warnings);
     for child in &node.children {
-        restore_node_recursive(child, tree_dir, opts, pid_map)?;
+        restore_node_recursive(child, tree_dir, opts, pid_map, pgid_map, warnings)?;
     }
     Ok(new_pid)
 }
@@ -258,8 +290,22 @@ fn restore_node_recursive(
 pub fn restore_process_tree(tree_dir: &Path, opts: &RestoreOptions) -> Result<RestoredTree> {
     let manifest = load_process_tree_manifest(tree_dir)?;
     let mut pid_map = BTreeMap::new();
-    let root_pid = restore_node_recursive(&manifest.root, tree_dir, opts, &mut pid_map)?;
-    Ok(RestoredTree { root_pid, pid_map })
+    let mut pgid_map = BTreeMap::new();
+    let mut warnings = Vec::new();
+    let root_pid = restore_node_recursive(
+        &manifest.root,
+        tree_dir,
+        opts,
+        &mut pid_map,
+        &mut pgid_map,
+        &mut warnings,
+    )?;
+    Ok(RestoredTree {
+        root_pid,
+        pid_map,
+        pgid_map,
+        warnings,
+    })
 }
 
 #[cfg(test)]

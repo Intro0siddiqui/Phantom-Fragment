@@ -552,6 +552,9 @@ pub fn checkpoint_pid_incremental(
         cwd,
         threads,
         namespace: None,
+        vdso_symbols: crate::vdso::inspect_host_vdso()
+            .ok()
+            .map(|(_, _, syms)| syms),
     };
 
     let manifest = CheckpointManifest {

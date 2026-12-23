@@ -193,14 +193,23 @@ pub fn restore_bundle_with_options(bundle_dir: &Path, opts: &RestoreOptions) -> 
         None
     };
 
-    if !opts.ignore_kernel_mismatch && !loaded.manifest.kernel_release.is_empty() {
+    let mut vdso_proxy_bytes: Option<Vec<u8>> = None;
+    if !loaded.manifest.kernel_release.is_empty() {
         let cur_kernel = current_kernel_release();
         if cur_kernel != loaded.manifest.kernel_release {
-            bail!(
-                "kernel release mismatch (vDSO ABI): checkpoint was taken on '{}', current kernel is '{}'",
-                loaded.manifest.kernel_release,
-                cur_kernel
-            );
+            if let Some(ref saved_syms) = loaded.snapshot.vdso_symbols {
+                let (host_base, _host_len, host_syms) = crate::vdso::inspect_host_vdso()
+                    .context("inspect host [vdso] for cross-kernel proxy")?;
+                let proxy = crate::vdso::build_vdso_proxy_page(saved_syms, host_base, &host_syms)
+                    .context("build cross-kernel vDSO proxy page")?;
+                vdso_proxy_bytes = Some(proxy.bytes);
+            } else if !opts.ignore_kernel_mismatch {
+                bail!(
+                    "kernel release mismatch (vDSO ABI): checkpoint was taken on '{}', current kernel is '{}'",
+                    loaded.manifest.kernel_release,
+                    cur_kernel
+                );
+            }
         }
     }
 
@@ -333,6 +342,7 @@ pub fn restore_bundle_with_options(bundle_dir: &Path, opts: &RestoreOptions) -> 
         resolved_pages_opt,
         &cwd_cstr,
         &fd_blobs,
+        vdso_proxy_bytes.as_deref(),
         opts,
     );
     if let Err(e) = res {
@@ -351,6 +361,7 @@ fn restore_in_child(
     resolved_pages: Option<&[u8]>,
     cwd_cstr: &CString,
     fd_blobs: &BTreeMap<String, Vec<u8>>,
+    vdso_proxy_bytes: Option<&[u8]>,
     opts: &RestoreOptions,
 ) -> Result<()> {
     // 1. Restore working directory.
@@ -785,6 +796,27 @@ fn restore_in_child(
         .find(|v| (v.flags & VMA_FLAG_VVAR) != 0)
         .map(|v| v.start)
         .unwrap_or(0);
+
+    // Cross-kernel vDSO proxy: keep host [vdso]/[vvar] mapped at their original
+    // addresses and install a memfd-backed RX trampoline page at saved_vdso_addr.
+    if let Some(proxy_bytes) = vdso_proxy_bytes
+        && saved_vdso_addr != 0
+    {
+        let mfd = memfd_create("pf_vdso_proxy", MFdFlags::MFD_CLOEXEC)
+            .context("memfd_create for vDSO proxy failed")?;
+        write_all_fd(mfd.as_fd(), proxy_bytes).context("write vDSO proxy memfd")?;
+        let proxy_fd = move_fd_high(mfd, high_fd_base)?;
+        close_fds.push(proxy_fd);
+        cur_vdso_addr = 0;
+        cur_vvar_addr = 0;
+        if let Some(vdso_vma) = vmas.iter_mut().find(|v| (v.flags & VMA_FLAG_VDSO) != 0) {
+            vdso_vma.flags = VMA_FLAG_FILE;
+            vdso_vma.prot = (libc::PROT_READ | libc::PROT_EXEC) as u32;
+            vdso_vma.file_fd = proxy_fd;
+            vdso_vma.file_offset = 0;
+            vdso_vma.len = proxy_bytes.len() as u64;
+        }
+    }
 
     // 6. Compute trampoline layout.
     let blob_region_len = align_up(RESTORER_BLOB.len() as u64, PAGE_SIZE);

@@ -159,6 +159,10 @@ pub struct ProcessSnapshot {
     pub threads: Vec<ThreadSnapshot>,
     #[serde(default)]
     pub namespace: Option<NamespaceInfo>,
+    /// Exported dynamic symbol offsets captured from the tracee's `[vdso]` mapping
+    /// for cross-kernel proxy trampoline restoration.
+    #[serde(default)]
+    pub vdso_symbols: Option<crate::vdso::VdsoSymbolMap>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -476,6 +480,7 @@ mod tests {
             cwd: "/tmp".to_string(),
             threads: Vec::new(),
             namespace: None,
+            vdso_symbols: None,
         };
 
         let manifest = CheckpointManifest {
@@ -531,6 +536,7 @@ mod tests {
             cwd: "/tmp".to_string(),
             threads: Vec::new(),
             namespace: None,
+            vdso_symbols: None,
         };
         let base_snap = make_snap(vec![RestorerPageRun {
             dest_addr: 0x1000_0000,
