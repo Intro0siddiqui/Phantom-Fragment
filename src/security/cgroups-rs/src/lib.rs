@@ -406,6 +406,84 @@ impl CgroupManager {
     pub fn path(&self) -> &Path {
         &self.full_path
     }
+
+    pub fn procs_path(&self) -> PathBuf {
+        self.full_path.join("cgroup.procs")
+    }
+
+    /// Create a cgroup handle rooted under the caller's delegated cgroup v2
+    /// subtree (parsed from `/proc/self/cgroup`), falling back to
+    /// `/sys/fs/cgroup/<leaf_name>` when running as root.
+    pub fn new_delegated(leaf_name: &str) -> Self {
+        let valid_leaf = !leaf_name.is_empty()
+            && !leaf_name.contains(' ')
+            && Path::new(leaf_name).components().count() == 1
+            && matches!(
+                Path::new(leaf_name).components().next(),
+                Some(Component::Normal(_))
+            );
+        if !valid_leaf {
+            log::warn!(
+                "Rejecting invalid delegated cgroup leaf name: {}",
+                leaf_name
+            );
+            return Self {
+                full_path: PathBuf::from("/sys/fs/cgroup"),
+                valid: false,
+            };
+        }
+
+        let base = delegated_cgroup_base();
+        let full_path = base.join(leaf_name);
+        Self {
+            full_path,
+            valid: true,
+        }
+    }
+}
+
+/// Extract the relative cgroup v2 path from `/proc/self/cgroup` content
+/// (the unified hierarchy entry starting with `0::`).
+pub fn parse_cgroup_v2_path(proc_cgroup: &str) -> Option<String> {
+    for line in proc_cgroup.lines() {
+        if let Some(rest) = line.strip_prefix("0::") {
+            let trimmed = rest.trim().trim_start_matches('/');
+            return Some(trimmed.to_string());
+        }
+    }
+    None
+}
+
+/// Resolve the writable cgroup v2 base directory for the current process.
+///
+/// Root uses `/sys/fs/cgroup`; unprivileged users resolve their delegated
+/// subtree from `/proc/self/cgroup` when present.
+pub fn delegated_cgroup_base() -> PathBuf {
+    let root = PathBuf::from("/sys/fs/cgroup");
+    if nix::unistd::geteuid().as_raw() == 0 {
+        return root;
+    }
+    if let Ok(content) = fs::read_to_string("/proc/self/cgroup")
+        && let Some(rel) = parse_cgroup_v2_path(&content)
+        && !rel.is_empty()
+    {
+        let mut candidate = root.clone();
+        let mut safe = true;
+        for comp in Path::new(&rel).components() {
+            match comp {
+                Component::Normal(c) => candidate.push(c),
+                Component::CurDir => {}
+                _ => {
+                    safe = false;
+                    break;
+                }
+            }
+        }
+        if safe && candidate.is_dir() {
+            return candidate;
+        }
+    }
+    root
 }
 
 // ============ Automatic Systemd User Slice Setup ============
@@ -813,5 +891,47 @@ mod tests {
         let version = detect_cgroup_version();
         // Should return 0, 1, or 2
         assert!(version <= 2);
+    }
+}
+
+#[cfg(test)]
+mod delegated_tests {
+    use super::*;
+
+    #[test]
+    fn parses_cgroup_v2_unified_line() {
+        let sample = "0::/user.slice/user-1000.slice/user@1000.service/app.slice
+";
+        assert_eq!(
+            parse_cgroup_v2_path(sample).as_deref(),
+            Some("user.slice/user-1000.slice/user@1000.service/app.slice")
+        );
+        assert_eq!(
+            parse_cgroup_v2_path(
+                "0::/
+"
+            )
+            .as_deref(),
+            Some("")
+        );
+        assert_eq!(
+            parse_cgroup_v2_path(
+                "1:name=systemd:/foo
+"
+            ),
+            None
+        );
+    }
+
+    #[test]
+    fn new_delegated_rejects_traversal_and_sets_procs_path() {
+        assert!(!CgroupManager::new_delegated("../escape").valid);
+        assert!(!CgroupManager::new_delegated("a/b").valid);
+        assert!(!CgroupManager::new_delegated("").valid);
+
+        let mgr = CgroupManager::new_delegated("phantom_cold_test");
+        assert!(mgr.valid);
+        assert!(mgr.path().ends_with("phantom_cold_test"));
+        assert_eq!(mgr.procs_path(), mgr.path().join("cgroup.procs"));
     }
 }

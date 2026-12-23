@@ -125,9 +125,72 @@ pub struct Profile {
     pub file_write: bool,
     pub memory_mb: Option<usize>,
     pub cpu_count: Option<usize>,
+    #[serde(default)]
+    pub pids_limit: Option<u32>,
     pub cpu_affinity: Option<Vec<u32>>,
     pub numa_node: Option<u32>,
     pub seccomp_rules: Option<Vec<SeccompRuleConfig>>,
+}
+
+/// Resolved per-fragment cgroup v2 resource limits.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ResourceLimits {
+    pub memory_mb: Option<u64>,
+    pub cpu_count: Option<u64>,
+    pub cpu_quota: Option<f32>,
+    pub pids_limit: Option<u32>,
+}
+
+impl ResourceLimits {
+    /// Resolve effective limits with precedence:
+    /// `CLI override > phantom.toml [security] > active profile default`.
+    /// Passing `Some(0)` on the CLI explicitly disables that cap (`None`).
+    pub fn resolve(
+        cli_memory_mb: Option<u64>,
+        cli_cpus: Option<u64>,
+        cli_pids_limit: Option<u32>,
+        security: &SecurityConfig,
+        profile: Option<&Profile>,
+    ) -> Self {
+        let memory_mb = match cli_memory_mb {
+            Some(0) => None,
+            Some(v) => Some(v),
+            None => security
+                .memory_limit_mb
+                .or_else(|| profile.and_then(|p| p.memory_mb).map(|m| m as u64)),
+        };
+        let cpu_count = match cli_cpus {
+            Some(0) => None,
+            Some(v) => Some(v),
+            None => profile.and_then(|p| p.cpu_count).map(|c| c as u64),
+        };
+        let cpu_quota = if cli_cpus.is_some() {
+            None
+        } else {
+            security.cpu_quota
+        };
+        let pids_limit = match cli_pids_limit {
+            Some(0) => None,
+            Some(v) => Some(v),
+            None => security
+                .pids_limit
+                .or_else(|| profile.and_then(|p| p.pids_limit)),
+        };
+
+        Self {
+            memory_mb,
+            cpu_count,
+            cpu_quota,
+            pids_limit,
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.memory_mb.is_none()
+            && self.cpu_count.is_none()
+            && self.cpu_quota.is_none()
+            && self.pids_limit.is_none()
+    }
 }
 
 fn default_true() -> bool {
@@ -149,6 +212,7 @@ impl Config {
                     file_write: true,
                     memory_mb: Some(512),
                     cpu_count: None,
+                    pids_limit: Some(256),
                     cpu_affinity: None,
                     numa_node: None,
                     seccomp_rules: None,
@@ -163,6 +227,7 @@ impl Config {
                     file_write: false,
                     memory_mb: Some(256),
                     cpu_count: Some(1),
+                    pids_limit: Some(64),
                     cpu_affinity: None,
                     numa_node: None,
                     seccomp_rules: None,
@@ -177,6 +242,7 @@ impl Config {
                     file_write: false,
                     memory_mb: Some(256),
                     cpu_count: Some(1),
+                    pids_limit: Some(64),
                     cpu_affinity: None,
                     numa_node: None,
                     seccomp_rules: None,
@@ -446,5 +512,50 @@ depends_on = ["ghost"]
 "#;
         let cfg: Config = toml::from_str(missing_toml).unwrap();
         assert!(cfg.resolve_service_order().is_err());
+    }
+}
+
+#[cfg(test)]
+mod resource_limit_tests {
+    use super::*;
+
+    #[test]
+    fn resolves_profile_defaults_config_and_cli_overrides() {
+        let cfg = Config::load().unwrap();
+        let sandbox = cfg.get_profile("sandbox");
+        let hardened = cfg.get_profile("hardened");
+        let empty_sec = SecurityConfig::default();
+
+        // Profile defaults apply out of the box.
+        let def_sb = ResourceLimits::resolve(None, None, None, &empty_sec, sandbox);
+        assert_eq!(def_sb.memory_mb, Some(512));
+        assert_eq!(def_sb.pids_limit, Some(256));
+        assert_eq!(def_sb.cpu_count, None);
+
+        let def_hd = ResourceLimits::resolve(None, None, None, &empty_sec, hardened);
+        assert_eq!(def_hd.memory_mb, Some(256));
+        assert_eq!(def_hd.cpu_count, Some(1));
+        assert_eq!(def_hd.pids_limit, Some(64));
+
+        // [security] overrides profile defaults; CLI overrides both.
+        let sec = SecurityConfig {
+            pids_limit: Some(128),
+            memory_limit_mb: Some(1024),
+            cpu_quota: Some(1.5),
+        };
+        let from_sec = ResourceLimits::resolve(None, None, None, &sec, hardened);
+        assert_eq!(from_sec.memory_mb, Some(1024));
+        assert_eq!(from_sec.pids_limit, Some(128));
+        assert_eq!(from_sec.cpu_quota, Some(1.5));
+
+        let from_cli = ResourceLimits::resolve(Some(2048), Some(2), Some(512), &sec, hardened);
+        assert_eq!(from_cli.memory_mb, Some(2048));
+        assert_eq!(from_cli.cpu_count, Some(2));
+        assert_eq!(from_cli.cpu_quota, None);
+        assert_eq!(from_cli.pids_limit, Some(512));
+
+        // Explicit 0 on CLI disables caps.
+        let uncapped = ResourceLimits::resolve(Some(0), Some(0), Some(0), &sec, hardened);
+        assert!(uncapped.is_empty());
     }
 }

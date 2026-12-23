@@ -93,6 +93,8 @@ pub(crate) struct NativeSpec {
     pub(crate) volumes: Vec<crate::volume_spec::VolumeMount>,
     /// Run as real host root (`--root`) without `CLONE_NEWUSER`.
     pub(crate) privileged_root: bool,
+    /// Per-fragment cgroup v2 resource limits (memory, CPU, PIDs).
+    pub(crate) limits: crate::config::ResourceLimits,
 }
 
 /// Why the native engine could not run the command.
@@ -292,6 +294,63 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
     let gid_map = CString::new(format!("{} {} 1", spec.inside_gid, host_gid))
         .expect("generated gid map cannot contain a NUL byte");
 
+    struct CgroupGuard(Option<cgroups_rs::CgroupManager>);
+    impl Drop for CgroupGuard {
+        fn drop(&mut self) {
+            if let Some(cg) = self.0.take() {
+                let _ = cg.destroy();
+            }
+        }
+    }
+
+    let (cgroup_procs, _cgroup_guard) = if !spec.limits.is_empty() {
+        static COLD_CG_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let leaf = format!(
+            "phantom_cold_{}_{}",
+            std::process::id(),
+            COLD_CG_COUNTER.fetch_add(1, Ordering::Relaxed)
+        );
+        let cg = cgroups_rs::CgroupManager::new_delegated(&leaf);
+        match cg.create() {
+            Ok(()) => {
+                if let Some(mem_mb) = spec.limits.memory_mb
+                    && let Err(e) = cg.set_memory_limit(mem_mb)
+                {
+                    log::warn!("cold cgroup memory.max ({mem_mb} MiB) failed: {e}");
+                }
+                if let Some(quota) = spec.limits.cpu_quota {
+                    if let Err(e) = cg.set_cpu_quota(quota) {
+                        log::warn!("cold cgroup cpu.max (quota {quota}) failed: {e}");
+                    }
+                } else if let Some(cpus) = spec.limits.cpu_count
+                    && let Err(e) = cg.set_cpu_limit(cpus)
+                {
+                    log::warn!("cold cgroup cpu.max ({cpus} CPUs) failed: {e}");
+                }
+                if let Some(pids) = spec.limits.pids_limit
+                    && let Err(e) = cg.set_pid_limit(pids)
+                {
+                    log::warn!("cold cgroup pids.max ({pids}) failed: {e}");
+                }
+                let procs =
+                    CString::new(cg.procs_path().to_string_lossy().as_bytes()).map_err(|_| {
+                        NativeFailure::Fatal("cgroup.procs path contains NUL byte".into())
+                    })?;
+                (Some(procs), CgroupGuard(Some(cg)))
+            }
+            Err(e) => {
+                log::warn!(
+                    "Could not create cold fragment cgroup '{}' (running without cgroup caps): {}",
+                    cg.path().display(),
+                    e
+                );
+                (None, CgroupGuard(None))
+            }
+        }
+    } else {
+        (None, CgroupGuard(None))
+    };
+
     let command = Command::new(spec)?;
 
     let (read_pipe, write_pipe) =
@@ -314,6 +373,7 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
             write_fd,
             setup,
             child_layer,
+            cgroup_procs,
             uid_map,
             gid_map,
             &SandboxCtx {
@@ -421,11 +481,13 @@ struct SandboxCtx<'a> {
 ///
 /// This process stays in the host PID namespace; its child is PID 1 of the new
 /// one. It waits for that child and mirrors its status.
+#[allow(clippy::too_many_arguments)]
 fn run_sandbox(
     cli_pid: libc::pid_t,
     report_fd: RawFd,
     setup: RootSetup,
     child_layer: Option<ChildLayer>,
+    cgroup_procs: Option<CString>,
     uid_map: CString,
     gid_map: CString,
     ctx: &SandboxCtx<'_>,
@@ -435,6 +497,18 @@ fn run_sandbox(
     let _ = nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL);
     if nix::unistd::getppid().as_raw() != cli_pid {
         kernel_rs::exit_raw(SETUP_FAILED);
+    }
+
+    // Join the per-run cgroup before unshare/chroot so the reaper and command
+    // inherit its memory, CPU, and PID caps.
+    if let Some(ref procs) = cgroup_procs
+        && let Ok(fd) = nix::fcntl::open(
+            procs.as_c_str(),
+            nix::fcntl::OFlag::O_WRONLY | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )
+    {
+        let _ = nix::unistd::write(&fd, b"0");
     }
 
     use nix::sched::{CloneFlags, unshare};

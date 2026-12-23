@@ -127,6 +127,18 @@ pub struct RunArgs {
     #[arg(long = "upper-size", default_value_t = crate::layer::DEFAULT_UPPER_SIZE_MB)]
     pub upper_size: u64,
 
+    /// Memory limit in MiB for the fragment cgroup (0 disables the cap)
+    #[arg(short = 'm', long = "memory")]
+    pub memory: Option<u64>,
+
+    /// CPU count limit for the fragment cgroup (0 disables the cap)
+    #[arg(long = "cpus")]
+    pub cpus: Option<u64>,
+
+    /// Maximum number of processes/threads in the fragment cgroup (0 disables the cap)
+    #[arg(long = "pids-limit")]
+    pub pids_limit: Option<u32>,
+
     /// Security profile (direct, sandbox, hardened, wasm)
     ///
     /// `None` means the caller did not choose one. Cold execution then uses
@@ -207,6 +219,9 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         publish,
         root,
         upper_size,
+        memory,
+        cpus,
+        pids_limit,
         profile,
         wasm,
         warm,
@@ -751,6 +766,13 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             resolv_conf: resolv_conf.clone(),
             volumes: parsed_volumes.clone(),
             privileged_root: root,
+            limits: crate::config::ResourceLimits::resolve(
+                memory,
+                cpus,
+                pids_limit,
+                &app_config.security,
+                app_config.get_profile(&profile_name),
+            ),
         };
         ui::info("Engine:", "native");
         let exit_code = match crate::engine::native::execute(&spec) {
