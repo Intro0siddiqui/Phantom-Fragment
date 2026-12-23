@@ -673,6 +673,17 @@ int main(int argc, char **argv) {
         );
 
         let restored_pid = restore::restore_bundle(&bundle_dir).expect("restore mt bundle");
+        // Wait until the restorer has spawned the worker thread before sending SIGUSR1.
+        let spawn_deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < spawn_deadline {
+            let n_tasks = fs::read_dir(format!("/proc/{restored_pid}/task"))
+                .map(|it| it.count())
+                .unwrap_or(0);
+            if n_tasks >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
         // Let both restored threads run for ~60ms so worker increments post-restore.
         std::thread::sleep(Duration::from_millis(60));
         assert_eq!(unsafe { libc::kill(restored_pid, libc::SIGUSR1) }, 0);
@@ -684,10 +695,33 @@ int main(int argc, char **argv) {
             if r == restored_pid {
                 break;
             }
-            assert!(
-                Instant::now() < deadline,
-                "restored mt pid {restored_pid} timed out"
-            );
+            if Instant::now() >= deadline {
+                let mut diag = String::new();
+                if let Ok(entries) = fs::read_dir(format!("/proc/{restored_pid}/task")) {
+                    for ent in entries.flatten() {
+                        let tid = ent.file_name().to_string_lossy().into_owned();
+                        let wchan =
+                            fs::read_to_string(ent.path().join("wchan")).unwrap_or_default();
+                        let sc = fs::read_to_string(ent.path().join("syscall")).unwrap_or_default();
+                        diag.push_str(&format!(
+                            "  tid={tid} wchan={wchan:?} syscall={sc:?}
+"
+                        ));
+                    }
+                }
+                let ctid: Vec<u64> = loaded
+                    .snapshot
+                    .threads
+                    .iter()
+                    .map(|t| t.clear_child_tid)
+                    .collect();
+                unsafe { libc::kill(restored_pid, libc::SIGKILL) };
+                let _ = unsafe { libc::waitpid(restored_pid, &mut st, 0) };
+                panic!(
+                    "restored mt pid {restored_pid} timed out (clear_child_tids={ctid:#x?}):
+{diag}"
+                );
+            }
             std::thread::sleep(Duration::from_millis(10));
         }
         assert!(

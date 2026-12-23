@@ -1053,10 +1053,19 @@ fn restore_in_child(
             0
         };
 
+        let sanitize_erestart = |r: &mut crate::abi::RestorerRegs| {
+            let orig_rax_i = r.orig_rax as i64;
+            let rax_i = r.rax as i64;
+            if orig_rax_i >= 0 && (-516..=-512).contains(&rax_i) {
+                r.orig_rax = u64::MAX;
+                r.rax = (-libc::EINTR as i64) as u64;
+            }
+        };
         let mut regs = snap.regs;
         if regs.fs_base == 0 && snap.parasite_output.fs_base != 0 {
             regs.fs_base = snap.parasite_output.fs_base;
         }
+        sanitize_erestart(&mut regs);
 
         let args = RestorerArgs {
             magic: RESTORER_MAGIC,
@@ -1127,8 +1136,10 @@ fn restore_in_child(
                 } else {
                     w.regs.fs_base
                 };
+                let mut w_regs = w.regs;
+                sanitize_erestart(&mut w_regs);
                 let rt = RestorerThread {
-                    regs: w.regs,
+                    regs: w_regs,
                     sigmask: w.sigmask,
                     fs_base,
                     gs_base: w.regs.gs_base,

@@ -511,20 +511,26 @@ pub fn checkpoint_pid_incremental(
             let t_sigmask = parse_status_sigblk(*tid)
                 .with_context(|| format!("read sigblk mask for worker tid {tid}"))?;
             // Locate glibc `struct pthread.tid` (clear_child_tid) inside the worker's
-            // TLS block [fs_base + 0x200 .. fs_base + 0x400] so `set_tid_address` in
-            // restorer.zig wakes `pthread_join` when the restored worker exits.
+            // TLS block so `set_tid_address` in restorer.zig wakes `pthread_join` when
+            // the restored worker exits. Check canonical x86_64 glibc offset 0x2d0 first
+            // to avoid false matches in earlier TLS fields, then fall back to [0x200..0x600].
             let mut clear_child_tid = 0u64;
             if t_regs.fs_base != 0 {
-                let mut tls_win = [0u8; 0x200];
+                let needle = tid.to_le_bytes();
+                let mut tls_win = [0u8; 0x400];
                 if seized
                     .read_mem(t_regs.fs_base + 0x200, &mut tls_win)
                     .is_ok()
                 {
-                    let needle = tid.to_le_bytes();
-                    for off in (0..tls_win.len()).step_by(4) {
-                        if tls_win[off..off + 4] == needle {
-                            clear_child_tid = t_regs.fs_base + 0x200 + off as u64;
-                            break;
+                    let canonical = 0x2d0usize - 0x200usize;
+                    if tls_win[canonical..canonical + 4] == needle {
+                        clear_child_tid = t_regs.fs_base + 0x2d0;
+                    } else {
+                        for off in (0..tls_win.len()).step_by(4) {
+                            if tls_win[off..off + 4] == needle {
+                                clear_child_tid = t_regs.fs_base + 0x200 + off as u64;
+                                break;
+                            }
                         }
                     }
                 }
