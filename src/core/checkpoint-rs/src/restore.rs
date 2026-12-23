@@ -43,6 +43,26 @@ pub struct RestoreOptions {
     /// Optional target PID (> 1) to preserve inside the fresh PID namespace via
     /// `/proc/sys/kernel/ns_last_pid` (implies `use_user_pid_ns = true`).
     pub preserve_pid: Option<i32>,
+    /// Optional sandbox re-confinement applied inside `restorer.bin` right before
+    /// spawning worker threads and executing `rt_sigreturn`.
+    pub sandbox: Option<SandboxRestoreConfig>,
+}
+
+/// Optional sandbox re-confinement configuration passed into `restorer.bin`.
+#[derive(Clone, Debug, Default)]
+pub struct SandboxRestoreConfig {
+    /// Call `prctl(PR_SET_NO_NEW_PRIVS, 1)` before Landlock/seccomp.
+    pub no_new_privs: bool,
+    /// Zero effective/permitted/inheritable capabilities via `SYS_capset` if `capset_data` is `None`.
+    pub drop_all_caps: bool,
+    /// Optional pre-built Landlock ruleset FD (duplicated above `high_fd_base` and closed by `restorer.bin`).
+    pub landlock_fd: Option<i32>,
+    /// Optional raw seccomp BPF instruction bytes (must be a multiple of 8 bytes = `sock_filter`).
+    pub seccomp_bpf: Option<Vec<u8>>,
+    /// Flags passed to `SYS_seccomp(SECCOMP_SET_MODE_FILTER, flags, prog)`.
+    pub seccomp_flags: u32,
+    /// Optional bounding-set capability drop bitmask (`0..63`).
+    pub cap_bset_drop_mask: u64,
 }
 
 /// Unregisters glibc's restartable sequence (`rseq`) area in the child before
@@ -275,7 +295,10 @@ pub fn restore_bundle_with_options(bundle_dir: &Path, opts: &RestoreOptions) -> 
             };
             unsafe { libc::_exit(code) };
         }
-        // Inside PID 1 of the new PID namespace:
+        // Inside PID 1 of the new PID namespace: tear down if outer wrapper dies.
+        unsafe {
+            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+        }
         if let Some(target_pid) = opts.preserve_pid {
             if let Err(e) = crate::ns::set_ns_last_pid(target_pid) {
                 let msg = format!(
@@ -346,6 +369,18 @@ fn restore_in_child(
                 unsafe {
                     libc::dup2(src, dst);
                 }
+            }
+        }
+        // Close unique original source FDs > 2 so PTY slave EOF/EIO is not delayed.
+        let mut closed = [false; 3];
+        for (i, fd) in [in_fd, out_fd, err_fd].into_iter().enumerate() {
+            if fd > 2 && !closed[i] {
+                for (j, other) in [in_fd, out_fd, err_fd].into_iter().enumerate() {
+                    if other == fd {
+                        closed[j] = true;
+                    }
+                }
+                let _ = nix::unistd::close(fd);
             }
         }
     }
@@ -812,6 +847,43 @@ fn restore_in_child(
         worker_layouts.push((wx_off, wsf_off, wst_off));
     }
 
+    let mut sb_flags = 0u32;
+    let mut sb_landlock_fd = -1i32;
+    let mut sb_seccomp_flags = 0u32;
+    let mut sb_cap_bset_drop_mask = 0u64;
+    let mut sb_bpf_bytes: Option<&[u8]> = None;
+    let mut sb_fprog_off = 0u64;
+    let mut sb_bpf_off = 0u64;
+    if let Some(ref sb) = opts.sandbox {
+        if sb.no_new_privs {
+            sb_flags |= crate::abi::SANDBOX_FLAG_NO_NEW_PRIVS;
+        }
+        if sb.drop_all_caps {
+            sb_flags |= crate::abi::SANDBOX_FLAG_CAPSET_ZERO;
+        }
+        if let Some(lfd) = sb.landlock_fd {
+            let borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(lfd) };
+            let hi = nix::fcntl::fcntl(
+                borrowed,
+                nix::fcntl::FcntlArg::F_DUPFD_CLOEXEC(high_fd_base),
+            )
+            .context("dup landlock_fd high")?;
+            sb_landlock_fd = hi;
+        }
+        sb_seccomp_flags = sb.seccomp_flags;
+        sb_cap_bset_drop_mask = sb.cap_bset_drop_mask;
+        if let Some(ref bpf) = sb.seccomp_bpf
+            && !bpf.is_empty()
+            && bpf.len() % 8 == 0
+        {
+            sb_fprog_off = align_up(cursor, 8);
+            cursor = sb_fprog_off + size_of::<crate::abi::SockFprog>() as u64;
+            sb_bpf_off = align_up(cursor, 8);
+            cursor = sb_bpf_off + bpf.len() as u64;
+            sb_bpf_bytes = Some(bpf.as_slice());
+        }
+    }
+
     let stack_bottom_off = align_up(cursor, PAGE_SIZE);
     let stack_size = PAGE_SIZE * 4;
     let total_tramp_len = stack_bottom_off + stack_size;
@@ -878,6 +950,26 @@ fn restore_in_child(
             );
         }
 
+        let sb_seccomp_prog_ptr = if let Some(bpf) = sb_bpf_bytes {
+            std::ptr::copy_nonoverlapping(
+                bpf.as_ptr(),
+                (tramp_addr + sb_bpf_off) as *mut u8,
+                bpf.len(),
+            );
+            let fprog = crate::abi::SockFprog {
+                len: (bpf.len() / 8) as u16,
+                _pad: [0; 3],
+                filter_ptr: tramp_addr + sb_bpf_off,
+            };
+            std::ptr::write(
+                (tramp_addr + sb_fprog_off) as *mut crate::abi::SockFprog,
+                fprog,
+            );
+            tramp_addr + sb_fprog_off
+        } else {
+            0
+        };
+
         let mut regs = snap.regs;
         if regs.fs_base == 0 && snap.parasite_output.fs_base != 0 {
             regs.fs_base = snap.parasite_output.fs_base;
@@ -928,6 +1020,13 @@ fn restore_in_child(
             } else {
                 0
             },
+            sandbox_flags: sb_flags,
+            landlock_fd: sb_landlock_fd,
+            seccomp_prog_ptr: sb_seccomp_prog_ptr,
+            seccomp_flags: sb_seccomp_flags,
+            _sb_pad: 0,
+            cap_bset_drop_mask: sb_cap_bset_drop_mask,
+            capset_data_ptr: 0,
         };
 
         if worker_count > 0 {

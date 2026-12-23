@@ -319,6 +319,10 @@ pub fn kill(name: &str) -> Result<()> {
     if ckpt_dir.exists() {
         let _ = std::fs::remove_dir_all(&ckpt_dir);
     }
+    let relay_sock = crate::daemon::relay::relay_socket_path(store.dir(), name);
+    if relay_sock.exists() {
+        let _ = std::fs::remove_file(&relay_sock);
+    }
 
     Ok(())
 }
@@ -504,19 +508,25 @@ pub fn restore(name: &str, use_user_pid_ns: bool, preserve_pid: Option<i32>) -> 
             .context("restore session overlay upper layer")?;
     }
 
-    let opts = checkpoint_rs::restore::RestoreOptions {
-        use_user_pid_ns: use_user_pid_ns || preserve_pid.is_some(),
+    let allocate_pty = meta_opt.as_ref().is_none_or(|m| m.pty);
+    let relay_sock = crate::daemon::relay::relay_socket_path(store.dir(), name);
+    let (relay_pid, restored_pid) = crate::daemon::relay::spawn_session_relay(
+        name,
+        &ckpt_dir,
+        &relay_sock,
+        use_user_pid_ns,
         preserve_pid,
-        ..Default::default()
-    };
-    let restored_pid = checkpoint_rs::restore::restore_bundle_with_options(&ckpt_dir, &opts)
-        .with_context(|| format!("restore session '{}' from {}", name, ckpt_dir.display()))?;
+        allocate_pty,
+    )
+    .with_context(|| format!("restore session '{}' from {}", name, ckpt_dir.display()))?;
 
     if meta_opt.is_some() {
         let _ = store.update(name, |m| {
             m.state = SessionState::Detached;
             m.command_pid = restored_pid as u32;
-            m.daemon_pid = 0;
+            m.daemon_pid = relay_pid;
+            m.socket = relay_sock.clone();
+            m.pty = allocate_pty;
         });
     }
 

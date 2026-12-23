@@ -257,6 +257,35 @@ pub struct RestorerArgs {
     pub _mt_pad: u32,
     pub workers_ptr: u64,
     pub barrier_ptr: u64,
+    // Phase 4 sandbox re-confinement additions (+40 B -> 2584 B):
+    pub sandbox_flags: u32,
+    pub landlock_fd: i32,
+    pub seccomp_prog_ptr: u64,
+    pub seccomp_flags: u32,
+    pub _sb_pad: u32,
+    pub cap_bset_drop_mask: u64,
+    pub capset_data_ptr: u64,
+}
+
+pub const SANDBOX_FLAG_NO_NEW_PRIVS: u32 = 1 << 0;
+pub const SANDBOX_FLAG_CAPSET_ZERO: u32 = 1 << 1;
+
+/// Kernel `sock_fprog` header passed inside trampoline memory to `SYS_seccomp`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct SockFprog {
+    pub len: u16,
+    pub _pad: [u16; 3],
+    pub filter_ptr: u64,
+}
+
+/// Kernel `__user_cap_data_struct` entry (12 B, covering 32 capabilities).
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct KernelCapData {
+    pub effective: u32,
+    pub permitted: u32,
+    pub inheritable: u32,
 }
 
 /// Per-worker thread descriptor passed to `restorer.bin` for multi-thread fan-out.
@@ -306,6 +335,13 @@ impl Default for RestorerArgs {
             _mt_pad: 0,
             workers_ptr: 0,
             barrier_ptr: 0,
+            sandbox_flags: 0,
+            landlock_fd: -1,
+            seccomp_prog_ptr: 0,
+            seccomp_flags: 0,
+            _sb_pad: 0,
+            cap_bset_drop_mask: 0,
+            capset_data_ptr: 0,
         }
     }
 }
@@ -390,7 +426,7 @@ const _: () = assert!(offset_of!(RestorerThread, sigframe_scratch) == 256);
 const _: () = assert!(offset_of!(RestorerThread, worker_stack_top) == 264);
 const _: () = assert!(offset_of!(RestorerThread, clear_child_tid) == 272);
 
-const _: () = assert!(size_of::<RestorerArgs>() == 2544);
+const _: () = assert!(size_of::<RestorerArgs>() == 2584);
 const _: () = assert!(offset_of!(RestorerArgs, magic) == 0);
 const _: () = assert!(offset_of!(RestorerArgs, pages_fd) == 8);
 const _: () = assert!(offset_of!(RestorerArgs, unmap_count) == 12);
@@ -441,7 +477,7 @@ mod tests {
         assert_eq!(size_of::<RestorerPageRun>(), 24);
         assert_eq!(size_of::<RestorerRegs>(), 216);
         assert_eq!(size_of::<RestorerThread>(), 280);
-        assert_eq!(size_of::<RestorerArgs>(), 2544);
+        assert_eq!(size_of::<RestorerArgs>(), 2584);
 
         let args = RestorerArgs::default();
         assert_eq!(args.magic, RESTORER_MAGIC);

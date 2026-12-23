@@ -354,6 +354,71 @@ pub fn load_bundle_resolved(dir: &Path) -> Result<LoadedBundle> {
     })
 }
 
+/// Flattens an incremental delta checkpoint bundle chain at `src_dir` into a
+/// standalone self-contained bundle at `dst_dir` (`parent_bundle: None`).
+///
+/// Copies `fds/` blobs from ancestors (oldest -> newest so leaf wins) and any
+/// `upper/` overlay snapshot from `src_dir`.
+pub fn compact_bundle(src_dir: &Path, dst_dir: &Path) -> Result<CheckpointManifest> {
+    let mut loaded = load_bundle_resolved(src_dir)
+        .with_context(|| format!("resolve bundle chain at {}", src_dir.display()))?;
+
+    // Collect ancestor chain directories (oldest -> newest) for fds/ blob merging.
+    let mut chain_dirs = Vec::<std::path::PathBuf>::new();
+    let mut cur = src_dir.to_path_buf();
+    let mut visited = std::collections::BTreeSet::new();
+    loop {
+        let canon = fs::canonicalize(&cur).unwrap_or_else(|_| cur.clone());
+        if !visited.insert(canon) {
+            break;
+        }
+        let b = load_bundle(&cur)?;
+        let parent = b.manifest.parent_bundle.clone();
+        chain_dirs.push(cur);
+        match parent {
+            Some(p) => {
+                let p_path = Path::new(&p);
+                cur = if p_path.is_absolute() {
+                    p_path.to_path_buf()
+                } else {
+                    chain_dirs.last().unwrap().join(p_path)
+                };
+            }
+            None => break,
+        }
+    }
+    chain_dirs.reverse();
+
+    let mut fd_blobs = BTreeMap::<String, Vec<u8>>::new();
+    for d in &chain_dirs {
+        let fds_dir = d.join(FDS_DIR);
+        if fds_dir.is_dir() {
+            for entry in fs::read_dir(&fds_dir)? {
+                let entry = entry?;
+                if entry.file_type()?.is_file() {
+                    let name = entry.file_name().to_string_lossy().into_owned();
+                    let data = fs::read(entry.path())?;
+                    fd_blobs.insert(name, data);
+                }
+            }
+        }
+    }
+
+    loaded.manifest.parent_bundle = None;
+    loaded.manifest.pages_len = loaded.pages.len() as u64;
+    loaded.manifest.page_run_count = loaded.snapshot.page_runs.len();
+
+    save_bundle_with_fd_blobs(
+        dst_dir,
+        &loaded.manifest,
+        &loaded.snapshot,
+        &loaded.pages,
+        &fd_blobs,
+    )?;
+
+    Ok(loaded.manifest)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -437,5 +502,80 @@ mod tests {
         assert_eq!(loaded.pages, pages);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn compact_bundle_flattens_delta_chain() {
+        let tmp =
+            std::env::temp_dir().join(format!("checkpoint_rs_compact_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let base_dir = tmp.join("base");
+        let delta_dir = tmp.join("delta");
+        let flat_dir = tmp.join("flat");
+
+        let base_pages = {
+            let mut v = vec![0x11u8; 4096];
+            v.extend(vec![0x22u8; 4096]);
+            v
+        };
+        let make_snap = |runs: Vec<RestorerPageRun>| ProcessSnapshot {
+            regs: RestorerRegs::default(),
+            xstate: Vec::new(),
+            sigmask: 0,
+            parasite_output: ParasiteOutput::default(),
+            vmas: Vec::new(),
+            vma_paths: Vec::new(),
+            page_runs: runs,
+            fds: Vec::new(),
+            special_fds: BTreeMap::new(),
+            cwd: "/tmp".to_string(),
+            threads: Vec::new(),
+            namespace: None,
+        };
+        let base_snap = make_snap(vec![RestorerPageRun {
+            dest_addr: 0x1000_0000,
+            len: 8192,
+            img_offset: 0,
+        }]);
+        let base_manifest = CheckpointManifest {
+            version: 1,
+            pid: 1,
+            arch: "x86_64".to_string(),
+            kernel_release: current_kernel_release(),
+            created_unix_secs: 1,
+            pages_len: 8192,
+            vma_count: 0,
+            page_run_count: 1,
+            fd_count: 0,
+            parent_bundle: None,
+        };
+        save_bundle(&base_dir, &base_manifest, &base_snap, &base_pages).unwrap();
+
+        let delta_pages = vec![0xAAu8; 4096];
+        let delta_snap = make_snap(vec![RestorerPageRun {
+            dest_addr: 0x1000_0000,
+            len: 4096,
+            img_offset: 0,
+        }]);
+        let delta_manifest = CheckpointManifest {
+            parent_bundle: Some(base_dir.to_string_lossy().into_owned()),
+            pages_len: 4096,
+            ..base_manifest
+        };
+        save_bundle(&delta_dir, &delta_manifest, &delta_snap, &delta_pages).unwrap();
+
+        let flat_manifest = compact_bundle(&delta_dir, &flat_dir).unwrap();
+        assert_eq!(flat_manifest.parent_bundle, None);
+        assert_eq!(flat_manifest.pages_len, 8192);
+
+        // Delete ancestors; compacted bundle must load standalone with merged pages.
+        fs::remove_dir_all(&base_dir).unwrap();
+        fs::remove_dir_all(&delta_dir).unwrap();
+        let loaded = load_bundle(&flat_dir).unwrap();
+        assert_eq!(loaded.manifest.parent_bundle, None);
+        assert_eq!(&loaded.pages[..4096], &[0xAAu8; 4096]);
+        assert_eq!(&loaded.pages[4096..8192], &[0x22u8; 4096]);
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

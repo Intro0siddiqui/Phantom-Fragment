@@ -7,8 +7,8 @@ use crate::procfs::FdInfo;
 use anyhow::{Context, Result, bail};
 use nix::sys::socket::{
     AddressFamily, Backlog, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn, SockaddrIn6,
-    SockaddrStorage, bind, connect, getsockname, getsockopt, listen, recv, send, setsockopt,
-    socket, sockopt,
+    SockaddrStorage, bind, connect, getpeername, getsockname, getsockopt, listen, recv, send,
+    setsockopt, socket, sockopt,
 };
 use nix::sys::termios::{self, ControlFlags, InputFlags, LocalFlags, OutputFlags, SetArg};
 use nix::unistd::isatty;
@@ -22,6 +22,7 @@ const TCP_REPAIR_QUEUE: libc::c_int = 20;
 const TCP_QUEUE_SEQ: libc::c_int = 21;
 const TCP_RECV_QUEUE: libc::c_int = 1;
 const TCP_SEND_QUEUE: libc::c_int = 2;
+const TCP_NO_QUEUE: libc::c_int = 0;
 
 /// Queries `FIONREAD` (pending readable bytes / head datagram length) on `fd`.
 fn fionread(fd: BorrowedFd<'_>) -> Option<usize> {
@@ -120,6 +121,144 @@ fn getsockname_ip(fd: BorrowedFd<'_>) -> Option<(String, u16)> {
         ss.as_sockaddr_in6()
             .map(|sin6| (sin6.ip().to_string(), sin6.port()))
     }
+}
+
+/// Sets an `IPPROTO_TCP` integer socket option.
+fn setsockopt_tcp_i32(fd: BorrowedFd<'_>, opt: i32, val: i32) -> std::io::Result<()> {
+    // Safety: caller passes a valid open socket FD and a single c_int value.
+    let rc = unsafe {
+        libc::setsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            opt,
+            (&val as *const libc::c_int).cast(),
+            std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+        )
+    };
+    if rc == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::last_os_error())
+    }
+}
+
+/// Queries `TIOCOUTQ` / `SIOCOUTQ` (unsent/unacked bytes in the TCP send queue).
+fn tiocoutq(fd: BorrowedFd<'_>) -> Option<usize> {
+    let mut avail: libc::c_int = 0;
+    // Safety: TIOCOUTQ writes a single c_int into `avail`.
+    let rc = unsafe { libc::ioctl(fd.as_raw_fd(), libc::TIOCOUTQ, &mut avail) };
+    if rc == 0 && avail > 0 {
+        Some(avail as usize)
+    } else {
+        None
+    }
+}
+
+/// Extracts `(addr_string, port)` from `getpeername` on `AF_INET` / `AF_INET6`.
+fn getpeername_ip(fd: BorrowedFd<'_>) -> Option<(String, u16)> {
+    let ss: SockaddrStorage = getpeername(fd.as_raw_fd()).ok()?;
+    if let Some(sin) = ss.as_sockaddr_in() {
+        Some((sin.ip().to_string(), sin.port()))
+    } else {
+        ss.as_sockaddr_in6()
+            .map(|sin6| (sin6.ip().to_string(), sin6.port()))
+    }
+}
+
+/// Returns `true` if the TCP socket is in `TCP_ESTABLISHED`.
+fn is_tcp_established(fd: BorrowedFd<'_>) -> bool {
+    let mut info = std::mem::MaybeUninit::<libc::tcp_info>::zeroed();
+    let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
+    // Safety: getsockopt writes at most `len` bytes into `info`.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd.as_raw_fd(),
+            libc::IPPROTO_TCP,
+            libc::TCP_INFO,
+            info.as_mut_ptr().cast(),
+            &mut len,
+        )
+    };
+    if rc != 0 || len == 0 {
+        return false;
+    }
+    // Safety: `tcpi_state` is the first u8 field of `libc::tcp_info`.
+    let info = unsafe { info.assume_init() };
+    const TCP_ESTABLISHED: u8 = 1;
+    info.tcpi_state == TCP_ESTABLISHED
+}
+
+/// Captures an established `AF_INET`/`AF_INET6` TCP socket using `TCP_REPAIR`.
+///
+/// Always resets `TCP_REPAIR_QUEUE = TCP_NO_QUEUE` and `TCP_REPAIR = 0` before
+/// returning so `--leave-running` never leaves the tracee's socket in repair mode.
+fn capture_established_tcp(
+    fd: BorrowedFd<'_>,
+    orig_fd: i32,
+    domain: i32,
+    fd_blobs: &mut BTreeMap<String, Vec<u8>>,
+) -> Option<SavedFdPayload> {
+    if !is_tcp_established(fd) {
+        return None;
+    }
+    let (local_addr, local_port) = getsockname_ip(fd)?;
+    let (remote_addr, remote_port) = getpeername_ip(fd)?;
+
+    // Requires CAP_NET_ADMIN in the socket's owning user+net namespace.
+    setsockopt_tcp_i32(fd, TCP_REPAIR, 1).ok()?;
+
+    let peek_queue = |queue: i32, use_outq: bool| -> (u32, Option<Vec<u8>>) {
+        if setsockopt_tcp_i32(fd, TCP_REPAIR_QUEUE, queue).is_err() {
+            return (0, None);
+        }
+        let seq = getsockopt_i32(fd, libc::IPPROTO_TCP, TCP_QUEUE_SEQ).unwrap_or(0) as u32;
+        let avail = if use_outq { tiocoutq(fd) } else { fionread(fd) };
+        let data = avail.and_then(|sz| {
+            let mut buf = vec![0u8; sz];
+            let n = recv(
+                fd.as_raw_fd(),
+                &mut buf,
+                MsgFlags::MSG_PEEK | MsgFlags::MSG_DONTWAIT,
+            )
+            .ok()?;
+            if n == 0 {
+                return None;
+            }
+            buf.truncate(n);
+            Some(buf)
+        });
+        (seq, data)
+    };
+
+    let (recv_seq, recv_bytes) = peek_queue(TCP_RECV_QUEUE, false);
+    let (send_seq, send_bytes) = peek_queue(TCP_SEND_QUEUE, true);
+
+    // Restore normal socket mode because pidfd_getfd shares the kernel file description.
+    let _ = setsockopt_tcp_i32(fd, TCP_REPAIR_QUEUE, TCP_NO_QUEUE);
+    let _ = setsockopt_tcp_i32(fd, TCP_REPAIR, 0);
+
+    let recv_blob = recv_bytes.map(|bytes| {
+        let name = format!("tcp_{orig_fd}_recv.bin");
+        fd_blobs.insert(name.clone(), bytes);
+        name
+    });
+    let send_blob = send_bytes.map(|bytes| {
+        let name = format!("tcp_{orig_fd}_send.bin");
+        fd_blobs.insert(name.clone(), bytes);
+        name
+    });
+
+    Some(SavedFdPayload::TcpRepairSocket {
+        domain,
+        local_addr,
+        local_port,
+        remote_addr,
+        remote_port,
+        recv_seq,
+        send_seq,
+        recv_blob,
+        send_blob,
+    })
 }
 
 /// Drains unread bytes from an `AF_UNIX` socket end.
@@ -228,6 +367,18 @@ pub fn capture_socket_fds(
                         reuse_addr,
                     },
                 );
+            }
+            continue;
+        }
+
+        // 1b. Established IPv4/IPv6 TCP socket (requires CAP_NET_ADMIN in owning user+net ns)
+        if !acceptconn
+            && (domain == libc::AF_INET || domain == libc::AF_INET6)
+            && sock_type == libc::SOCK_STREAM
+            && (protocol == 0 || protocol == libc::IPPROTO_TCP)
+        {
+            if let Some(payload) = capture_established_tcp(sfd, info.fd, domain, fd_blobs) {
+                special_fds.insert(info.fd, payload);
             }
             continue;
         }

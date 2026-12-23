@@ -135,6 +135,28 @@ pub const RestorerArgs = extern struct {
     _mt_pad: u32,
     workers_ptr: u64,
     barrier_ptr: u64,
+    // Phase 4 sandbox re-confinement additions (+40 B -> 2584 B):
+    sandbox_flags: u32,
+    landlock_fd: i32,
+    seccomp_prog_ptr: u64,
+    seccomp_flags: u32,
+    _sb_pad: u32,
+    cap_bset_drop_mask: u64,
+    capset_data_ptr: u64,
+};
+
+const SANDBOX_FLAG_NO_NEW_PRIVS: u32 = 1 << 0;
+const SANDBOX_FLAG_CAPSET_ZERO: u32 = 1 << 1;
+
+const KernelCapHeader = extern struct {
+    version: u32,
+    pid: i32,
+};
+
+const KernelCapData = extern struct {
+    effective: u32,
+    permitted: u32,
+    inheritable: u32,
 };
 
 // ---------------------------------------------------------------------------
@@ -214,14 +236,23 @@ comptime {
     if (@offsetOf(RestorerThread, "worker_stack_top") != 264) @compileError("RestorerThread.worker_stack_top offset != 264");
     if (@offsetOf(RestorerThread, "clear_child_tid") != 272) @compileError("RestorerThread.clear_child_tid offset != 272");
 
-    // RestorerArgs (2544 bytes, align 8, zero implicit padding)
-    if (@sizeOf(RestorerArgs) != 2544) @compileError("RestorerArgs size != 2544");
+    // RestorerArgs (2584 bytes, align 8, zero implicit padding)
+    if (@sizeOf(RestorerArgs) != 2584) @compileError("RestorerArgs size != 2584");
     if (@alignOf(RestorerArgs) != 8) @compileError("RestorerArgs align != 8");
     if (@offsetOf(RestorerArgs, "sigframe_scratch") != 2512) @compileError("RestorerArgs.sigframe_scratch offset != 2512");
     if (@offsetOf(RestorerArgs, "worker_count") != 2520) @compileError("RestorerArgs.worker_count offset != 2520");
     if (@offsetOf(RestorerArgs, "_mt_pad") != 2524) @compileError("RestorerArgs._mt_pad offset != 2524");
     if (@offsetOf(RestorerArgs, "workers_ptr") != 2528) @compileError("RestorerArgs.workers_ptr offset != 2528");
     if (@offsetOf(RestorerArgs, "barrier_ptr") != 2536) @compileError("RestorerArgs.barrier_ptr offset != 2536");
+    if (@offsetOf(RestorerArgs, "sandbox_flags") != 2544) @compileError("RestorerArgs.sandbox_flags offset != 2544");
+    if (@offsetOf(RestorerArgs, "landlock_fd") != 2548) @compileError("RestorerArgs.landlock_fd offset != 2548");
+    if (@offsetOf(RestorerArgs, "seccomp_prog_ptr") != 2552) @compileError("RestorerArgs.seccomp_prog_ptr offset != 2552");
+    if (@offsetOf(RestorerArgs, "seccomp_flags") != 2560) @compileError("RestorerArgs.seccomp_flags offset != 2560");
+    if (@offsetOf(RestorerArgs, "_sb_pad") != 2564) @compileError("RestorerArgs._sb_pad offset != 2564");
+    if (@offsetOf(RestorerArgs, "cap_bset_drop_mask") != 2568) @compileError("RestorerArgs.cap_bset_drop_mask offset != 2568");
+    if (@offsetOf(RestorerArgs, "capset_data_ptr") != 2576) @compileError("RestorerArgs.capset_data_ptr offset != 2576");
+    if (@sizeOf(KernelCapHeader) != 8) @compileError("KernelCapHeader size != 8");
+    if (@sizeOf(KernelCapData) != 12) @compileError("KernelCapData size != 12");
 }
 
 // ---------------------------------------------------------------------------
@@ -242,7 +273,16 @@ const SYS_sigaltstack: u64 = 131;
 const SYS_arch_prctl: u64 = 158;
 const SYS_futex: u64 = 202;
 const SYS_set_tid_address: u64 = 218;
+const SYS_capset: u64 = 126;
+const SYS_prctl: u64 = 157;
 const SYS_exit_group: u64 = 231;
+const SYS_seccomp: u64 = 317;
+const SYS_landlock_restrict_self: u64 = 446;
+
+const PR_CAPBSET_DROP: u64 = 24;
+const PR_SET_NO_NEW_PRIVS: u64 = 38;
+const SECCOMP_SET_MODE_FILTER: u64 = 1;
+const LINUX_CAPABILITY_VERSION_3: u32 = 0x2008_0522;
 
 const PROT_READ: u64 = 1;
 const PROT_WRITE: u64 = 2;
@@ -734,6 +774,53 @@ export fn _start(args: *const RestorerArgs) linksection(".text.entry") callconv(
             if (fd >= 0) {
                 _ = syscall1(SYS_close, @bitCast(@as(i64, fd)));
             }
+        }
+    }
+
+    // 7b. Optional sandbox re-confinement before spawning worker threads so all
+    //     threads inherit no_new_privs, capability drops, Landlock domain, and seccomp.
+    if ((args.sandbox_flags & SANDBOX_FLAG_NO_NEW_PRIVS) != 0) {
+        if (isSysErr(syscall5(SYS_prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0))) {
+            die(109);
+        }
+    }
+    if (args.cap_bset_drop_mask != 0) {
+        var cap: u6 = 0;
+        while (true) {
+            if ((args.cap_bset_drop_mask & (@as(u64, 1) << cap)) != 0) {
+                if (isSysErr(syscall5(SYS_prctl, PR_CAPBSET_DROP, cap, 0, 0, 0))) {
+                    die(110);
+                }
+            }
+            if (cap == 63) break;
+            cap += 1;
+        }
+    }
+    if (args.landlock_fd >= 0) {
+        const ll_fd: u64 = @bitCast(@as(i64, args.landlock_fd));
+        if (isSysErr(syscall2(SYS_landlock_restrict_self, ll_fd, 0))) {
+            die(111);
+        }
+        _ = syscall1(SYS_close, ll_fd);
+    }
+    if (args.seccomp_prog_ptr != 0) {
+        if (isSysErr(syscall3(SYS_seccomp, SECCOMP_SET_MODE_FILTER, args.seccomp_flags, args.seccomp_prog_ptr))) {
+            die(112);
+        }
+    }
+    if (args.capset_data_ptr != 0) {
+        var hdr = KernelCapHeader{ .version = LINUX_CAPABILITY_VERSION_3, .pid = 0 };
+        if (isSysErr(syscall2(SYS_capset, @intFromPtr(&hdr), args.capset_data_ptr))) {
+            die(113);
+        }
+    } else if ((args.sandbox_flags & SANDBOX_FLAG_CAPSET_ZERO) != 0) {
+        var hdr = KernelCapHeader{ .version = LINUX_CAPABILITY_VERSION_3, .pid = 0 };
+        var zero_caps = [_]KernelCapData{
+            .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+            .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+        };
+        if (isSysErr(syscall2(SYS_capset, @intFromPtr(&hdr), @intFromPtr(&zero_caps)))) {
+            die(113);
         }
     }
 

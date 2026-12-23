@@ -172,6 +172,9 @@ async fn main() -> anyhow::Result<()> {
     if args.iter().any(|a| a == "--internal-warm-daemon") {
         return daemon::run_daemon_mode(&args);
     }
+    if args.iter().any(|a| a == "--internal-session-relay") {
+        return daemon::relay::run_session_relay_from_args(&args);
+    }
 
     // Try to run the main logic, handling NeedSudo errors
     match run_cli().await {

@@ -1,5 +1,6 @@
 #[deny(unsafe_code)]
 pub mod pty;
+pub mod relay;
 pub mod supervisor;
 pub mod warm;
 
