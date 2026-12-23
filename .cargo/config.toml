@@ -1,5 +1,6 @@
 [build]
+rustc-wrapper = "sccache"
 rustflags = ["--cfg", "tokio_unstable"]
 
 [target.'cfg(target_os = "linux")']
-rustflags = ["--cfg", "tokio_unstable"]
+rustflags = ["--cfg", "tokio_unstable", "-C", "link-arg=-fuse-ld=mold"]
