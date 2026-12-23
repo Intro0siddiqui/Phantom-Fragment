@@ -93,9 +93,38 @@ pub enum SavedFdPayload {
         send_seq: u32,
         recv_blob: Option<String>,
         send_blob: Option<String>,
+        #[serde(default)]
+        options: Option<TcpRepairOptions>,
+        #[serde(default)]
+        window: Option<TcpRepairWindow>,
     },
     /// Saved TTY `termios` + `winsize` settings.
     Tty(TtyState),
+}
+
+/// RFC 1323 negotiated TCP options captured from `TCP_INFO` + `TCP_TIMESTAMP`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpRepairOptions {
+    #[serde(default)]
+    pub tcpi_options: u8,
+    #[serde(default)]
+    pub snd_wscale: u8,
+    #[serde(default)]
+    pub rcv_wscale: u8,
+    #[serde(default)]
+    pub snd_mss: u32,
+    #[serde(default)]
+    pub timestamp: Option<u32>,
+}
+
+/// Snapshot of Linux `struct tcp_repair_window`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TcpRepairWindow {
+    pub snd_wl1: u32,
+    pub snd_wnd: u32,
+    pub max_window: u32,
+    pub rcv_wnd: u32,
+    pub rcv_wup: u32,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

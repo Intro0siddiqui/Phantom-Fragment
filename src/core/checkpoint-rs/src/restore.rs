@@ -729,6 +729,8 @@ fn restore_in_child(
                     send_seq,
                     recv_blob,
                     send_blob,
+                    options,
+                    window,
                 } => {
                     let rdata = recv_blob
                         .as_deref()
@@ -748,6 +750,8 @@ fn restore_in_child(
                         *send_seq,
                         rdata,
                         sdata,
+                        options.as_ref(),
+                        window.as_ref(),
                     )?;
                     dup_to_exact_fd(raw_fd, fd_info.fd, cloexec)?;
                 }

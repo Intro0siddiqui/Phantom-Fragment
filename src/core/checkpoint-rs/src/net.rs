@@ -1,7 +1,7 @@
 //! Socket (`AF_UNIX` socketpairs, listening TCP/Unix, `TCP_REPAIR`) and TTY
 //! (`termios` + `winsize`) capture/restore helpers for rootless checkpointing.
 
-use crate::bundle::{SavedFdPayload, TtyState};
+use crate::bundle::{SavedFdPayload, TcpRepairOptions, TcpRepairWindow, TtyState};
 use crate::fd_steal::PidFd;
 use crate::procfs::FdInfo;
 use anyhow::{Context, Result, bail};
@@ -20,9 +20,40 @@ use std::os::fd::{AsFd, AsRawFd, BorrowedFd, OwnedFd};
 const TCP_REPAIR: libc::c_int = 19;
 const TCP_REPAIR_QUEUE: libc::c_int = 20;
 const TCP_QUEUE_SEQ: libc::c_int = 21;
+const TCP_REPAIR_OPTIONS: libc::c_int = 22;
+const TCP_TIMESTAMP: libc::c_int = 24;
+const TCP_REPAIR_WINDOW: libc::c_int = 29;
 const TCP_RECV_QUEUE: libc::c_int = 1;
 const TCP_SEND_QUEUE: libc::c_int = 2;
 const TCP_NO_QUEUE: libc::c_int = 0;
+
+// RFC 1323 / TCP option codes (netinet/tcp.h)
+const TCPOPT_MAXSEG: u32 = 2;
+const TCPOPT_WINDOW: u32 = 3;
+const TCPOPT_SACK_PERMITTED: u32 = 4;
+const TCPOPT_TIMESTAMP: u32 = 8;
+
+// tcp_info.tcpi_options bitmask
+const TCPI_OPT_TIMESTAMPS: u8 = 1;
+const TCPI_OPT_SACK: u8 = 2;
+const TCPI_OPT_WSCALE: u8 = 4;
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct LinuxTcpRepairOpt {
+    opt_code: u32,
+    opt_val: u32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct LinuxTcpRepairWindow {
+    snd_wl1: u32,
+    snd_wnd: u32,
+    max_window: u32,
+    rcv_wnd: u32,
+    rcv_wup: u32,
+}
 
 /// Queries `FIONREAD` (pending readable bytes / head datagram length) on `fd`.
 fn fionread(fd: BorrowedFd<'_>) -> Option<usize> {
@@ -165,8 +196,8 @@ fn getpeername_ip(fd: BorrowedFd<'_>) -> Option<(String, u16)> {
     }
 }
 
-/// Returns `true` if the TCP socket is in `TCP_ESTABLISHED`.
-fn is_tcp_established(fd: BorrowedFd<'_>) -> bool {
+/// Queries `TCP_INFO` on a TCP socket.
+fn get_tcp_info(fd: BorrowedFd<'_>) -> Option<libc::tcp_info> {
     let mut info = std::mem::MaybeUninit::<libc::tcp_info>::zeroed();
     let mut len = std::mem::size_of::<libc::tcp_info>() as libc::socklen_t;
     // Safety: getsockopt writes at most `len` bytes into `info`.
@@ -180,12 +211,24 @@ fn is_tcp_established(fd: BorrowedFd<'_>) -> bool {
         )
     };
     if rc != 0 || len == 0 {
-        return false;
+        return None;
     }
-    // Safety: `tcpi_state` is the first u8 field of `libc::tcp_info`.
-    let info = unsafe { info.assume_init() };
+    // Safety: zero-initialized buffer; kernel populated the first `len` bytes.
+    Some(unsafe { info.assume_init() })
+}
+
+/// Returns `true` if the TCP socket is in `TCP_ESTABLISHED`.
+fn is_tcp_established(fd: BorrowedFd<'_>) -> bool {
     const TCP_ESTABLISHED: u8 = 1;
-    info.tcpi_state == TCP_ESTABLISHED
+    get_tcp_info(fd).is_some_and(|info| info.tcpi_state == TCP_ESTABLISHED)
+}
+
+/// Extracts `(snd_wscale, rcv_wscale)` from Linux `tcp_info` packed byte at offset 6.
+fn tcp_info_wscale(info: &libc::tcp_info) -> (u8, u8) {
+    // In Linux uapi/linux/tcp.h on x86_64 little-endian:
+    // byte 6 holds `tcpi_snd_wscale:4` (low nibble) and `tcpi_rcv_wscale:4` (high nibble).
+    let raw = unsafe { *((info as *const libc::tcp_info).cast::<u8>().add(6)) };
+    (raw & 0x0f, (raw >> 4) & 0x0f)
 }
 
 /// Captures an established `AF_INET`/`AF_INET6` TCP socket using `TCP_REPAIR`.
@@ -233,6 +276,42 @@ fn capture_established_tcp(
     let (recv_seq, recv_bytes) = peek_queue(TCP_RECV_QUEUE, false);
     let (send_seq, send_bytes) = peek_queue(TCP_SEND_QUEUE, true);
 
+    let options = get_tcp_info(fd).map(|ti| {
+        let (snd_wscale, rcv_wscale) = tcp_info_wscale(&ti);
+        TcpRepairOptions {
+            tcpi_options: ti.tcpi_options,
+            snd_wscale,
+            rcv_wscale,
+            snd_mss: ti.tcpi_snd_mss,
+            timestamp: getsockopt_i32(fd, libc::IPPROTO_TCP, TCP_TIMESTAMP).map(|v| v as u32),
+        }
+    });
+    let window = {
+        let mut win = LinuxTcpRepairWindow::default();
+        let mut len = std::mem::size_of::<LinuxTcpRepairWindow>() as libc::socklen_t;
+        // Safety: getsockopt writes at most `len` bytes into `win`.
+        let rc = unsafe {
+            libc::getsockopt(
+                fd.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                TCP_REPAIR_WINDOW,
+                (&mut win as *mut LinuxTcpRepairWindow).cast(),
+                &mut len,
+            )
+        };
+        if rc == 0 {
+            Some(TcpRepairWindow {
+                snd_wl1: win.snd_wl1,
+                snd_wnd: win.snd_wnd,
+                max_window: win.max_window,
+                rcv_wnd: win.rcv_wnd,
+                rcv_wup: win.rcv_wup,
+            })
+        } else {
+            None
+        }
+    };
+
     // Restore normal socket mode because pidfd_getfd shares the kernel file description.
     let _ = setsockopt_tcp_i32(fd, TCP_REPAIR_QUEUE, TCP_NO_QUEUE);
     let _ = setsockopt_tcp_i32(fd, TCP_REPAIR, 0);
@@ -258,6 +337,8 @@ fn capture_established_tcp(
         send_seq,
         recv_blob,
         send_blob,
+        options,
+        window,
     })
 }
 
@@ -586,6 +667,8 @@ pub fn restore_tcp_repair_socket(
     send_seq: u32,
     recv_data: Option<&[u8]>,
     send_data: Option<&[u8]>,
+    options: Option<&TcpRepairOptions>,
+    window: Option<&TcpRepairWindow>,
 ) -> Result<OwnedFd> {
     let family = match domain {
         libc::AF_INET => AddressFamily::Inet,
@@ -631,13 +714,43 @@ pub fn restore_tcp_repair_socket(
     set_int(TCP_REPAIR_QUEUE, TCP_SEND_QUEUE).context("select TCP_SEND_QUEUE")?;
     set_int(TCP_QUEUE_SEQ, send_start_seq as i32).context("set TCP_SEND_QUEUE seq")?;
 
-    if domain == libc::AF_INET {
-        let lip: Ipv4Addr = local_addr.parse().context("parse local IPv4")?;
-        let rip: Ipv4Addr = remote_addr.parse().context("parse remote IPv4")?;
-        let lsin = SockaddrIn::from(SocketAddrV4::new(lip, local_port));
-        let rsin = SockaddrIn::from(SocketAddrV4::new(rip, remote_port));
-        bind(sock.as_raw_fd(), &lsin).context("bind TCP repair socket")?;
-        connect(sock.as_raw_fd(), &rsin).context("connect TCP repair socket")?;
+    match domain {
+        libc::AF_INET => {
+            let lip: Ipv4Addr = local_addr.parse().context("parse local IPv4")?;
+            let rip: Ipv4Addr = remote_addr.parse().context("parse remote IPv4")?;
+            let lsin = SockaddrIn::from(SocketAddrV4::new(lip, local_port));
+            let rsin = SockaddrIn::from(SocketAddrV4::new(rip, remote_port));
+            bind(sock.as_raw_fd(), &lsin).context("bind TCP repair socket")?;
+            connect(sock.as_raw_fd(), &rsin).context("connect TCP repair socket")?;
+        }
+        libc::AF_INET6 => {
+            let lip: Ipv6Addr = local_addr.parse().context("parse local IPv6")?;
+            let rip: Ipv6Addr = remote_addr.parse().context("parse remote IPv6")?;
+            if lip.to_ipv4_mapped().is_some() || rip.to_ipv4_mapped().is_some() {
+                let v6only: libc::c_int = 0;
+                // Safety: IPV6_V6ONLY takes a single c_int value.
+                let rc = unsafe {
+                    libc::setsockopt(
+                        sock.as_raw_fd(),
+                        libc::IPPROTO_IPV6,
+                        libc::IPV6_V6ONLY,
+                        (&v6only as *const libc::c_int).cast(),
+                        std::mem::size_of::<libc::c_int>() as libc::socklen_t,
+                    )
+                };
+                if rc != 0 {
+                    bail!(
+                        "setsockopt(IPV6_V6ONLY, 0) failed: {}",
+                        std::io::Error::last_os_error()
+                    );
+                }
+            }
+            let lsin6 = SockaddrIn6::from(SocketAddrV6::new(lip, local_port, 0, 0));
+            let rsin6 = SockaddrIn6::from(SocketAddrV6::new(rip, remote_port, 0, 0));
+            bind(sock.as_raw_fd(), &lsin6).context("bind TCP6 repair socket")?;
+            connect(sock.as_raw_fd(), &rsin6).context("connect TCP6 repair socket")?;
+        }
+        other => bail!("unsupported TCP_REPAIR domain {other}"),
     }
 
     // Inject queued bytes AFTER connect() (send() returns EPIPE in TCP_CLOSE).
@@ -654,6 +767,82 @@ pub fn restore_tcp_repair_socket(
         set_int(TCP_REPAIR_QUEUE, TCP_SEND_QUEUE).context("select TCP_SEND_QUEUE for inject")?;
         inject_unix_queue(sock.as_raw_fd(), libc::SOCK_STREAM, buf)
             .context("inject TCP send queue")?;
+    }
+
+    // TCP_REPAIR_WINDOW requires rcv_wup <= rcv_nxt, so apply AFTER queue injection.
+    if let Some(w) = window {
+        let lw = LinuxTcpRepairWindow {
+            snd_wl1: w.snd_wl1,
+            snd_wnd: w.snd_wnd,
+            max_window: w.max_window,
+            rcv_wnd: w.rcv_wnd,
+            rcv_wup: w.rcv_wup,
+        };
+        let rc = unsafe {
+            libc::setsockopt(
+                sock.as_raw_fd(),
+                libc::IPPROTO_TCP,
+                TCP_REPAIR_WINDOW,
+                (&lw as *const LinuxTcpRepairWindow).cast(),
+                std::mem::size_of::<LinuxTcpRepairWindow>() as libc::socklen_t,
+            )
+        };
+        if rc != 0 {
+            bail!(
+                "setsockopt(TCP_REPAIR_WINDOW) failed: {}",
+                std::io::Error::last_os_error()
+            );
+        }
+    }
+
+    // TCP_REPAIR_OPTIONS requires TCP_ESTABLISHED (must be called AFTER connect()).
+    if let Some(opt) = options {
+        let mut repair_opts: Vec<LinuxTcpRepairOpt> = Vec::with_capacity(4);
+        if (opt.tcpi_options & TCPI_OPT_SACK) != 0 {
+            repair_opts.push(LinuxTcpRepairOpt {
+                opt_code: TCPOPT_SACK_PERMITTED,
+                opt_val: 0,
+            });
+        }
+        if (opt.tcpi_options & TCPI_OPT_WSCALE) != 0 {
+            repair_opts.push(LinuxTcpRepairOpt {
+                opt_code: TCPOPT_WINDOW,
+                opt_val: (opt.snd_wscale as u32) | ((opt.rcv_wscale as u32) << 16),
+            });
+        }
+        if (opt.tcpi_options & TCPI_OPT_TIMESTAMPS) != 0 {
+            repair_opts.push(LinuxTcpRepairOpt {
+                opt_code: TCPOPT_TIMESTAMP,
+                opt_val: 0,
+            });
+        }
+        if opt.snd_mss > 0 {
+            repair_opts.push(LinuxTcpRepairOpt {
+                opt_code: TCPOPT_MAXSEG,
+                opt_val: opt.snd_mss,
+            });
+        }
+        if !repair_opts.is_empty() {
+            let rc = unsafe {
+                libc::setsockopt(
+                    sock.as_raw_fd(),
+                    libc::IPPROTO_TCP,
+                    TCP_REPAIR_OPTIONS,
+                    repair_opts.as_ptr().cast(),
+                    (repair_opts.len() * std::mem::size_of::<LinuxTcpRepairOpt>())
+                        as libc::socklen_t,
+                )
+            };
+            if rc != 0 {
+                bail!(
+                    "setsockopt(TCP_REPAIR_OPTIONS) failed: {}",
+                    std::io::Error::last_os_error()
+                );
+            }
+        }
+        if let Some(ts) = opt.timestamp {
+            set_int(TCP_TIMESTAMP, ts as i32).context("set TCP_TIMESTAMP")?;
+        }
     }
 
     set_int(TCP_REPAIR_QUEUE, TCP_NO_QUEUE).context("reset TCP_REPAIR_QUEUE")?;
