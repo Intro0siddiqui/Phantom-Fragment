@@ -119,8 +119,7 @@ fn vaddr_to_offset(
             return usize::try_from(p_offset + (vaddr - p_vaddr)).ok();
         }
     }
-    // Fallback for in-memory mapped vDSO where vaddr == offset relative to base.
-    usize::try_from(vaddr).ok().filter(|&o| o < elf.len())
+    None
 }
 
 /// Counts dynamic symbols via `DT_HASH` or `DT_GNU_HASH`.
@@ -198,7 +197,7 @@ pub fn parse_vdso_symbols(elf: &[u8]) -> Result<VdsoSymbolMap> {
         }
     }
     let dyn_off = dyn_off.context("vDSO ELF missing PT_DYNAMIC segment")?;
-    let load_bias = load_bias.unwrap_or(0);
+    let load_bias = load_bias.context("vDSO ELF missing PT_LOAD segment")?;
 
     let mut strtab_va = None;
     let mut symtab_va = None;

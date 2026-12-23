@@ -623,19 +623,21 @@ pub fn restore_tcp_repair_socket(
     set_int(TCP_REPAIR, 1)?;
 
     // Restore receive & send queue sequence numbers + buffered bytes.
-    let _ = set_int(TCP_REPAIR_QUEUE, TCP_RECV_QUEUE);
-    let _ = set_int(TCP_QUEUE_SEQ, recv_seq as i32);
+    set_int(TCP_REPAIR_QUEUE, TCP_RECV_QUEUE).context("select TCP_RECV_QUEUE")?;
+    set_int(TCP_QUEUE_SEQ, recv_seq as i32).context("set TCP_RECV_QUEUE seq")?;
     if let Some(buf) = recv_data
         && !buf.is_empty()
     {
-        let _ = inject_unix_queue(sock.as_raw_fd(), libc::SOCK_STREAM, buf);
+        inject_unix_queue(sock.as_raw_fd(), libc::SOCK_STREAM, buf)
+            .context("inject TCP recv queue")?;
     }
-    let _ = set_int(TCP_REPAIR_QUEUE, TCP_SEND_QUEUE);
-    let _ = set_int(TCP_QUEUE_SEQ, send_seq as i32);
+    set_int(TCP_REPAIR_QUEUE, TCP_SEND_QUEUE).context("select TCP_SEND_QUEUE")?;
+    set_int(TCP_QUEUE_SEQ, send_seq as i32).context("set TCP_SEND_QUEUE seq")?;
     if let Some(buf) = send_data
         && !buf.is_empty()
     {
-        let _ = inject_unix_queue(sock.as_raw_fd(), libc::SOCK_STREAM, buf);
+        inject_unix_queue(sock.as_raw_fd(), libc::SOCK_STREAM, buf)
+            .context("inject TCP send queue")?;
     }
 
     if domain == libc::AF_INET {
@@ -643,10 +645,11 @@ pub fn restore_tcp_repair_socket(
         let rip: Ipv4Addr = remote_addr.parse().context("parse remote IPv4")?;
         let lsin = SockaddrIn::from(SocketAddrV4::new(lip, local_port));
         let rsin = SockaddrIn::from(SocketAddrV4::new(rip, remote_port));
-        let _ = bind(sock.as_raw_fd(), &lsin);
-        let _ = connect(sock.as_raw_fd(), &rsin);
+        bind(sock.as_raw_fd(), &lsin).context("bind TCP repair socket")?;
+        connect(sock.as_raw_fd(), &rsin).context("connect TCP repair socket")?;
     }
 
-    let _ = set_int(TCP_REPAIR, 0);
+    set_int(TCP_REPAIR_QUEUE, TCP_NO_QUEUE).context("reset TCP_REPAIR_QUEUE")?;
+    set_int(TCP_REPAIR, 0).context("exit TCP_REPAIR mode")?;
     Ok(sock)
 }

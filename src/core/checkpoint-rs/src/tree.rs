@@ -94,27 +94,36 @@ pub fn read_proc_stat_ids(pid: i32) -> Result<ProcStatIds> {
     parse_proc_stat_ids(&content)
 }
 
-fn read_direct_children_proc_file(pid: i32) -> Option<Vec<i32>> {
-    let task_dir = fs::read_dir(format!("/proc/{pid}/task")).ok()?;
+fn read_direct_children_proc_file(pid: i32) -> Result<Option<Vec<i32>>> {
+    let task_dir = fs::read_dir(format!("/proc/{pid}/task"))
+        .with_context(|| format!("failed to read /proc/{pid}/task"))?;
     let mut children = Vec::new();
     let mut saw_children_file = false;
-    for entry in task_dir.flatten() {
+    for entry in task_dir {
+        let entry = entry.with_context(|| format!("error iterating /proc/{pid}/task"))?;
         let path = entry.path().join("children");
-        if let Ok(text) = fs::read_to_string(&path) {
-            saw_children_file = true;
-            for tok in text.split_whitespace() {
-                if let Ok(cpid) = tok.parse::<i32>() {
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                saw_children_file = true;
+                for tok in text.split_whitespace() {
+                    let cpid = tok.parse::<i32>().with_context(|| {
+                        format!("invalid child pid '{tok}' in {}", path.display())
+                    })?;
                     children.push(cpid);
                 }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => {
+                return Err(e).with_context(|| format!("failed to read {}", path.display()));
             }
         }
     }
     if saw_children_file {
         children.sort_unstable();
         children.dedup();
-        Some(children)
+        Ok(Some(children))
     } else {
-        None
+        Ok(None)
     }
 }
 
@@ -146,7 +155,7 @@ fn build_tree_node(
     fallback_map: &Option<BTreeMap<i32, Vec<i32>>>,
 ) -> Result<(ProcessTreeNode, usize)> {
     let ids = read_proc_stat_ids(pid)?;
-    let child_pids = if let Some(kids) = read_direct_children_proc_file(pid) {
+    let child_pids = if let Some(kids) = read_direct_children_proc_file(pid)? {
         kids
     } else if let Some(map) = fallback_map {
         map.get(&pid).cloned().unwrap_or_default()
@@ -178,7 +187,7 @@ fn build_tree_node(
 
 /// Discovers the full descendant process tree rooted at `root_pid`.
 pub fn discover_process_tree(root_pid: i32) -> Result<ProcessTreeManifest> {
-    let fallback_map = if read_direct_children_proc_file(root_pid).is_some() {
+    let fallback_map = if read_direct_children_proc_file(root_pid)?.is_some() {
         None
     } else {
         Some(scan_proc_children_map())

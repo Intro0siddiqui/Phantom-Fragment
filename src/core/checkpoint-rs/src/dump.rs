@@ -508,7 +508,8 @@ pub fn checkpoint_pid_incremental(
     }];
     for (tid, t_seized) in &worker_guards {
         if let (Ok(t_regs), Ok(t_xstate)) = (t_seized.get_regs(), t_seized.get_xstate()) {
-            let t_sigmask = parse_status_sigblk(*tid).unwrap_or(0);
+            let t_sigmask = parse_status_sigblk(*tid)
+                .with_context(|| format!("read sigblk mask for worker tid {tid}"))?;
             // Locate glibc `struct pthread.tid` (clear_child_tid) inside the worker's
             // TLS block [fs_base + 0x200 .. fs_base + 0x400] so `set_tid_address` in
             // restorer.zig wakes `pthread_join` when the restored worker exits.
@@ -552,9 +553,13 @@ pub fn checkpoint_pid_incremental(
         cwd,
         threads,
         namespace: None,
-        vdso_symbols: crate::vdso::inspect_host_vdso()
-            .ok()
-            .map(|(_, _, syms)| syms),
+        vdso_symbols: match crate::vdso::inspect_host_vdso() {
+            Ok((_, _, syms)) => Some(syms),
+            Err(err) => {
+                eprintln!("checkpoint-rs: warning: failed to inspect host [vdso]: {err:#}");
+                None
+            }
+        },
     };
 
     let manifest = CheckpointManifest {

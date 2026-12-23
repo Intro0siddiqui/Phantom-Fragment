@@ -580,7 +580,8 @@ fn restore_in_child(
                     if let Some(data) = fd_blobs.get(filename) {
                         write_all_fd(mfd.as_fd(), data)?;
                     }
-                    let _ = lseek(mfd.as_fd(), fd_info.pos as libc::off_t, Whence::SeekSet);
+                    lseek(mfd.as_fd(), fd_info.pos as libc::off_t, Whence::SeekSet)
+                        .with_context(|| format!("restore seek offset on memfd {}", fd_info.fd))?;
                     dup_to_exact_fd(mfd, fd_info.fd, cloexec)?;
                 }
                 SavedFdPayload::DeletedFile { filename } => {
@@ -596,7 +597,10 @@ fn restore_in_child(
                     if let Some(data) = fd_blobs.get(filename) {
                         write_all_fd(owned.as_fd(), data)?;
                     }
-                    let _ = lseek(owned.as_fd(), fd_info.pos as libc::off_t, Whence::SeekSet);
+                    lseek(owned.as_fd(), fd_info.pos as libc::off_t, Whence::SeekSet)
+                        .with_context(|| {
+                            format!("restore seek offset on deleted fd {}", fd_info.fd)
+                        })?;
                     dup_to_exact_fd(owned, fd_info.fd, cloexec)?;
                 }
                 SavedFdPayload::EventFd { counter, flags } => {
@@ -614,7 +618,9 @@ fn restore_in_child(
                     .context("eventfd failed")?;
                     if *counter > u32::MAX as u64 {
                         let rem = (*counter - u32::MAX as u64).to_ne_bytes();
-                        let _ = write_all_fd(efd.as_fd(), &rem);
+                        write_all_fd(efd.as_fd(), &rem).with_context(|| {
+                            format!("restore high bits on eventfd {}", fd_info.fd)
+                        })?;
                     }
                     dup_to_exact_fd(efd.into(), fd_info.fd, cloexec)?;
                 }
@@ -737,7 +743,8 @@ fn restore_in_child(
             continue;
         };
         if fd_info.pos > 0 {
-            let _ = lseek(owned.as_fd(), fd_info.pos as libc::off_t, Whence::SeekSet);
+            lseek(owned.as_fd(), fd_info.pos as libc::off_t, Whence::SeekSet)
+                .with_context(|| format!("restore seek offset on fd {}", fd_info.fd))?;
         }
         dup_to_exact_fd(owned, fd_info.fd, cloexec)?;
     }
@@ -750,8 +757,15 @@ fn restore_in_child(
                     events: entry.events,
                     u64: entry.data,
                 };
-                unsafe {
-                    let _ = libc::epoll_ctl(ep_fd, libc::EPOLL_CTL_ADD, entry.target_fd, &mut ev);
+                let rc = unsafe {
+                    libc::epoll_ctl(ep_fd, libc::EPOLL_CTL_ADD, entry.target_fd, &mut ev)
+                };
+                if rc != 0 {
+                    bail!(
+                        "epoll_ctl(ADD, ep_fd={ep_fd}, target_fd={}) failed: {}",
+                        entry.target_fd,
+                        std::io::Error::last_os_error()
+                    );
                 }
             }
         }

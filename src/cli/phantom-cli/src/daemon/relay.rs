@@ -181,11 +181,12 @@ fn run_relay_inner(
         let (master_raw, slave_raw) = pty.into_raw_parts();
         // Safety: open_raw just returned freshly owned master/slave FDs.
         let master = unsafe { OwnedFd::from_raw_fd(master_raw) };
-        let flags = fcntl(&master, FcntlArg::F_GETFL).unwrap_or(0);
-        let _ = fcntl(
+        let flags = fcntl(&master, FcntlArg::F_GETFL).context("fcntl(F_GETFL) on PTY master")?;
+        fcntl(
             &master,
             FcntlArg::F_SETFL(OFlag::from_bits_truncate(flags) | OFlag::O_NONBLOCK),
-        );
+        )
+        .context("fcntl(F_SETFL, O_NONBLOCK) on PTY master")?;
         (Some(Arc::new(master)), Some(slave_raw))
     } else {
         (None, None)
@@ -287,7 +288,9 @@ fn serve_relay(
                 guard.exit_code = Some(code);
                 guard.client_tx = None;
             }
-            let _ = SessionStore::set_dead(&sname, code);
+            if let Err(err) = SessionStore::set_dead(&sname, code) {
+                log::warn!("relay: failed to mark session '{sname}' dead (exit {code}): {err:#}");
+            }
             let _ = std::fs::remove_file(&sock);
             run.store(false, Ordering::Release);
         });
@@ -308,8 +311,9 @@ fn serve_relay(
                     MessageType::Signal => {
                         if let Some(&sig_byte) = msg.payload.first()
                             && let Ok(sig) = Signal::try_from(sig_byte as i32)
+                            && let Err(err) = kill(Pid::from_raw(restored_pid), sig)
                         {
-                            let _ = kill(Pid::from_raw(restored_pid), sig);
+                            log::warn!("relay: kill({restored_pid}, {sig}) failed: {err}");
                         }
                     }
                     MessageType::Attach => {
@@ -408,7 +412,9 @@ fn handle_attach(
                 MessageType::Resize if msg.payload.len() >= 4 => {
                     let rows = u16::from_le_bytes([msg.payload[0], msg.payload[1]]);
                     let cols = u16::from_le_bytes([msg.payload[2], msg.payload[3]]);
-                    let _ = kernel_rs::tty_set_winsize(master.as_raw_fd(), rows, cols);
+                    if let Err(err) = kernel_rs::tty_set_winsize(master.as_raw_fd(), rows, cols) {
+                        log::warn!("relay: tty_set_winsize({rows}x{cols}) failed: {err:#}");
+                    }
                 }
                 MessageType::Signal => {
                     if let Some(&sig_byte) = msg.payload.first()
