@@ -16,7 +16,7 @@ Phantom Fragment's Rung 2 checkpoint/restore splits cleanly along the Rust/Zig b
 | Blob | Size | Role |
 |------|------|------|
 | `parasite.bin` | **312 bytes** | Injected into tracee to read kernel state not exposed in `/proc` |
-| `restorer.bin` | **1,826 bytes** | Multi-thread trampoline in fresh child that reconstructs address space, spawns worker threads via `SYS_clone` + futex barrier, and executes `rt_sigreturn` |
+| `restorer.bin` | **2,182 bytes** | Multi-thread trampoline in fresh child that reconstructs address space, applies Step 7b sandbox re-confinement, spawns worker threads via `SYS_clone` + futex barrier, and executes `rt_sigreturn` |
 
 ---
 
@@ -68,7 +68,7 @@ Stored at `~/.phantom/checkpoints/<session_name>/`:
 
 ## 5. Multi-Thread Restorer Trampoline Sequence (`zig/restorer.zig`)
 
-Mapped into a non-colliding high virtual address range (`find_trampoline_addr`), entered with SysV-aligned private stack (`rsp % 16 == 8`). ABI structures: `RestorerArgs` (**2,544 bytes**, align 8) and per-worker `RestorerThread` (**280 bytes**, align 8):
+Mapped into a non-colliding high virtual address range (`find_trampoline_addr`), entered with SysV-aligned private stack (`rsp % 16 == 8`). ABI structures: `RestorerArgs` (**2,584 bytes**, align 8; trailing sandbox fields `sandbox_flags@2544`, `landlock_fd@2548`, `seccomp_prog_ptr@2552`, `seccomp_flags@2560`, `_sb_pad@2564`, `cap_bset_drop_mask@2568`, `capset_data_ptr@2576`) and per-worker `RestorerThread` (**280 bytes**, align 8):
 
 1. Verify `args.magic == 0x5046_5245_5354_5231` (`"PFRESTR1"`).
 2. `munmap` all temporary loader VMAs (`unmaps[0..unmap_count]`).
@@ -78,6 +78,7 @@ Mapped into a non-colliding high virtual address range (`find_trampoline_addr`),
 6. `mprotect` every VMA to its exact saved permissions (`rwx`).
 7. Restore `sigaction`s (`1..64`), `sigaltstack`, and `setitimer` (`0..2`).
 8. Close `pages_fd` and all temporary VMA backing file FDs (`close_fds`).
+8b. **Step 7b — Sandbox re-confinement** (before `spawnWorker`, so all threads inherit the restrictions without requiring `TSYNC`): apply `PR_SET_NO_NEW_PRIVS` (die `109`), `PR_CAPBSET_DROP` (die `110`), `SYS_landlock_restrict_self` (die `111`), `SYS_seccomp(SECCOMP_SET_MODE_FILTER)` (die `112`), and `SYS_capset` (die `113`).
 9. For each worker in `workers[0..worker_count]`, invoke `SYS_clone(CLONE_VM|CLONE_FS|CLONE_FILES|CLONE_SIGHAND|CLONE_THREAD|CLONE_SYSVSEM, worker_stack_top, 0, 0, 0)` passing `worker_ptr`/`barrier_ptr`/`total_threads`/`&workerEntry` in callee-saved registers (`r12..r15`) so the child switches to its own trampoline stack without touching the parent stack.
 10. Each worker sets `ARCH_SET_FS`/`ARCH_SET_GS` and `set_tid_address(clear_child_tid)`, builds its 64-byte-aligned `ucontext_t` + `xstate` in its own `sigframe_scratch`, synchronizes on the shared `futex` barrier (`barrierWait`), and executes `SYS_rt_sigreturn (15)`. The main thread joins the same barrier and executes `SYS_rt_sigreturn (15)` simultaneously.
 
@@ -85,17 +86,16 @@ Mapped into a non-colliding high virtual address range (`find_trampoline_addr`),
 
 ## 6. Completed Capabilities (Phase 1 + Phase 2 + Phase 3)
 
-**Verified live (24/24 tests in `checkpoint-rs`):**
+**Verified live (26/26 tests in `checkpoint-rs`, 4/4 in `phantom session::tests`):**
 - Single- and multi-threaded (`pthread_create`) rootless checkpoint -> `SIGKILL` -> disk restore -> synchronized `rt_sigreturn` (heap state, open regular files with seek offsets, RELRO GOT, custom `SIGUSR1` handlers, TLS `fs_base` + worker join).
 - Zero-patch `--leave-running` cure via `PTRACE_SINGLESTEP` fast path (both original and restored clone continue independently with zero `FOLL_FORCE` COW corruption).
 - Special FDs via `pidfd_getfd`: self-paired pipes with unread buffered bytes, unlinked `(deleted)` files with seek offsets, `memfd_create` descriptors, `eventfd`, `timerfd`, `epoll` (with exact `epoll_data.u64` watches), and TTY `termios`/`TIOCGWINSZ` state.
-- Network & IPC sockets (`net.rs`): `AF_UNIX` `SOCK_STREAM` and framed `SOCK_DGRAM` socketpairs with unread queue preservation, listening `AF_INET`/`AF_INET6` TCP sockets (`SO_REUSEADDR`/`SO_REUSEPORT` + `bind` + `listen`), and `TCP_REPAIR` helper inside rootless `CLONE_NEWUSER | CLONE_NEWNET`.
-- Incremental dirty-page delta checkpoints (`checkpoint_pid_incremental` + `load_bundle_resolved` + `--parent <bundle>`), writing only pages modified relative to the parent bundle.
+- Network & IPC sockets (`net.rs`): `AF_UNIX` `SOCK_STREAM` and framed `SOCK_DGRAM` socketpairs with unread queue preservation, listening `AF_INET`/`AF_INET6` TCP sockets (`SO_REUSEADDR`/`SO_REUSEPORT` + `bind` + `listen`), and established TCP `TCP_REPAIR` capture (`capture_established_tcp`, using `TIOCOUTQ` for send-queue sizing and always resetting `TCP_REPAIR_QUEUE = 0` / `TCP_REPAIR = 0`), verified by `live_tcp_repair_capture_in_rootless_netns`.
+- Incremental dirty-page delta checkpoints (`checkpoint_pid_incremental` + `load_bundle_resolved` + `compact_bundle` + `--parent <bundle>`), writing only pages modified relative to the parent bundle and compacting delta chains into standalone bundles.
 - Rootless PID preservation (`--user-pid-ns` / `--preserve-pid <pid>`): unshares `CLONE_NEWUSER | CLONE_NEWPID`, writes `/proc/sys/kernel/ns_last_pid = target - 1` inside the new PID namespace's PID 1 helper, and forks the restored process at the exact target PID.
-- `phantom session checkpoint <name> [--leave-running] [--parent <bundle>]` and `phantom session restore <name> [--user-pid-ns] [--preserve-pid <pid>]` with `SessionState::Checkpointed` and overlay `upper` layer snapshotting.
+- `phantom session checkpoint <name> [--leave-running] [--parent <bundle>]` and `phantom session restore <name> [--user-pid-ns] [--preserve-pid <pid>]` with `SessionState::Checkpointed`, overlay `upper` layer snapshotting, and detached `--internal-session-relay` (`daemon/relay.rs`) speaking the warm-daemon `Attach`/`Detach`/`Resize`/`Signal`/`ExecResponse` protocol for post-restore `phantom session attach`.
+- Sandbox re-confinement inside `restorer.zig` Step 7b via `RestoreOptions::sandbox` (plus `PR_SET_PDEATHSIG(SIGKILL)` on `ns_init` and closing unique `stdio_fds > 2` after `dup2`).
 
 **Future Extensions (Post-Phase 3):**
 - Multi-process tree dump & restore (`fork` children + shared PGID/SID reconstruction).
-- Re-binding restored session FDs `0, 1, 2` to a fresh warm-daemon PTY slave (using `RestoreOptions::stdio_fds`) so `phantom session attach` works seamlessly after restore.
-- Re-applying Landlock + seccomp + capability drop inside `restorer.zig` right before `rt_sigreturn`.
 - Cross-kernel vDSO proxy trampoline (currently guarded by `uname -r` equality check).
