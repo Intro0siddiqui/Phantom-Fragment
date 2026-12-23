@@ -152,6 +152,36 @@ user+mount namespace. Overlay mount and bulk-write paths are not the cold bottle
 (~0.17 ms and ~1 GB/s respectively); the ~6 ms cold-vs-`--version` gap is sandbox setup
 plus `execve` and is the next profiling target.
 
+#### Cold-path profile (2026-12-23, temporary env-gated phase timers, since reverted)
+
+Phase timestamps inside one cold `run alpine true` (medians of 40 runs; `main_entry` is
+the first line of `main()`, `native_done` is the parent after the command exits). The
+in-process span `main_entry→native_done` is 5.87 ms median of the ~9–11 ms wall; the
+residual (dynamic loader before `main`, plus teardown/`LayerGuard` removal after
+`native_done`) is ~3.3–4.9 ms and is bounded by the `--version` wall (2.7–4.3 ms).
+
+| Segment | Median |
+|---|---|
+| `main_entry→run_exec_entry` (logging init, clap parse, config/context) | 0.78 ms |
+| `run_exec_entry→pre_native` (dispatch prep, layer prepare) | 0.42 ms |
+| `native_entry→prepared` (RootSetup, ChildLayer, argv/envp build) | 0.07 ms |
+| `prepared→sandbox_child` (fork, unshare, uid/gid maps) | 0.51 ms |
+| `sandbox_child→layer_done` (reaper fork, tmpfs + overlay mount) | 0.64 ms |
+| `layer_done→mounts_done` (~10 mounts: dev, tmp, run, vartmp, proc, dev binds, devpts, shm) | 0.43 ms |
+| `mounts_done→cmd_start` (resolv.conf bind, chroot, fork command) | 0.35 ms |
+| Landlock apply | 0.23 ms |
+| Capability drop | 0.05 ms |
+| Seccomp apply (`caps_done→pre_exec`) | 0.41 ms |
+| `pre_exec→native_done` (execve, `true` startup, exits, waits) | 1.94 ms |
+
+`wait4` rusage (n=25 medians) agrees the path is CPU-bound, not I/O-waiting: cold
+user 2.5 ms + sys 7.8 ms with ~10 voluntary context switches, vs `--version`
+user 1.1 ms + sys 3.5 ms. Largest remaining targets, in order: process loader/startup
+and teardown (residual), the `execve` segment, the three-fork chain
+(CLI → sandbox child → PID-1 reaper → command), and the ~12 mounts. Note the historical
+repeated cold medians ranged ~5–13 ms on this host, so the current ~9–11 ms sits inside
+that band; load average during profiling was ~2.
+
 
 ## Storage tiers
 
