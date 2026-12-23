@@ -1,6 +1,8 @@
 # Technical Overview
 
-Status: index. Last verified against `8b51686` (native cold engine), version 3.1.0.
+Status: index. Last verified against `885a3bb` (2026-12-24 merge: this page absorbed
+the `docs/README.md` index and the roadmap's status table; measured numbers below are
+pointers, not copies).
 
 This page is a map, not a specification. Each claim below has a document behind it; if
 the two disagree, the component document is correct and this page is stale.
@@ -21,39 +23,15 @@ plus capability dropping and `no_new_privs` so those restrictions survive `execv
 
 ## Measured, on one machine
 
-Release build, 14-core Ultra 5 225H, kernel 7.3.0. `alpine` cached locally, command
-`true`, 40 samples after 3 warm-ups, median (min in parentheses):
-
-| Path | Time |
-|---|---|
-| `phantom --version` (no container work) | 1.2 ms |
-| cold `run alpine true` (native engine) | **3.1 ms** (2.7) |
-| warm `run --warm alpine true` | **3.1 ms** (2.8) |
-| rootless `podman run --rm alpine:latest true` | **224 ms** (210) |
-| direct daemon RPC `Exec` | 2–3 ms |
-
-Binary: ~19 MB, dynamically linked (glibc, OpenSSL, libseccomp).
-
-So cold is ~72× faster than rootless podman, and warm is the same as cold within noise.
-Two changes brought cold down and, in doing so, removed warm's margin:
-
-- The image puller used to build a registry client and open the image store on every run,
-  even for an already-extracted rootfs (~23 ms). That work now happens only inside
-  `pull()`, so cold fell from 39 ms.
-- The CLI built a multi-thread tokio runtime before parsing the command (one worker per
-  core, ~1.4 ms measured in isolation and more inside the 398-crate binary). It now runs
-  on a current-thread runtime; the warm daemon still builds its own multi-thread runtime.
-  `--version` fell from 6.9 ms and cold from 14 ms.
-
-What is left of cold is process startup plus the sandbox itself. In the same session,
-`phantom --version` measures 1.2 ms, so ~1.9 ms covers image lookup, `unshare` with
-uid/gid maps, mounts, `chroot`, Landlock, capability drop, seccomp, `execve` and the
-command. Warm replaces that with a pool acquire, a socket round trip and a `fork` inside
-the mother, which costs the same or slightly more for single commands. Under a 16-command
-burst, eliminating hot-path fsync and lock contention allows warm to edge ahead (12.6 ms
-cold versus 11.8 ms on a one-slot warm pool, 10.9 ms on four). See
-[warm-exec-v2](components/warm-exec-v2.md) for the two warm methods, the fragment
-save/resume design, and what is actually implemented.
+Canonical numbers live in `README.md` (Performance) and
+[warm-exec-v2](components/warm-exec-v2.md) — this page intentionally does not copy
+them, since copied tables drift (an earlier copy here read 3.1 ms cold / 224 ms
+podman / ~19 MB binary; superseded). Current headline, 2026-12-23 release on this
+host: cold `run alpine true` ~9–11 ms median, warm ~7.1 ms, rootless podman
+`run --rm alpine true` ~390 ms, binary ~9 MB dynamically linked. Cold's remaining
+cost is process startup plus the sandbox itself (`unshare` with uid/gid maps,
+mounts, `chroot`, Landlock, capability drop, seccomp, `execve`); the image puller
+and store are now built only inside `pull()`, not on every cached run.
 
 
 ## How a run is dispatched
@@ -71,7 +49,8 @@ phantom run <image> <cmd>
                          bwrap fallback (namespaces only, never for a confined profile)
 
 phantom session <subcommand>
-└── create|attach|pause|unpause|kill -> warm daemon -> dedicated session mother (pty + cgroup)
+├── create|attach|pause|unpause|kill -> warm daemon -> dedicated session mother (pty + cgroup)
+└── checkpoint|restore|compact -> rootless zero-CRIU bundle in ~/.phantom/checkpoints/<name>/
 ```
 
 `--engine auto|native|bwrap` selects the backend explicitly. `auto` falls back to bwrap
@@ -83,22 +62,30 @@ capability or exec failure is fatal and never falls back.
 | Document | Covers |
 |---|---|
 | [native-executor](components/native-executor.md) | the default cold engine: process layout, mounts, verified behaviour, gaps |
-| [warm-exec-v2](components/warm-exec-v2.md) | what warm is, the two methods, the session save/resume design (attach + pause), protocol, known limitations |
+| [warm-exec-v2](components/warm-exec-v2.md) | what warm is, the two methods, the session save/resume design (attach + pause + checkpoint), protocol, known limitations |
+| [checkpoint-restore-v1](components/checkpoint-restore-v1.md) | rootless zero-CRIU checkpoint/restore: bundle format, restorer trampoline, capabilities and limits |
 | [adaptive-execution](components/adaptive-execution.md) | `execution-rs`: mode selection and the host fork-exec path |
 | [memory-discipline](components/memory-discipline.md) | the Zig buffer pool, KSM and NUMA |
 | [policy-dsl](components/policy-dsl.md) | YAML policy -> seccomp/Landlock rules |
 | [CLI reference](../usage/cli-reference.md) | every subcommand |
-| [configuration](../CONFIGURATION_GUIDE.md) | `phantom.toml` and profiles |
+| [configuration](../CONFIGURATION_GUIDE.md) | `phantom.toml` profiles and `[services.*]` |
 | [migration](../migration/from-docker.md) | coming from Docker/Podman |
-| [testing](../testing/README.md) | how to run the suites |
+| [CHANGELOG](../CHANGELOG.md) | version history |
+| [AGENTS.md](../../AGENTS.md) | build/test commands, conventions, workspace layout (incl. the testing guide) |
 
 ## What is not built
 
 Stated here so no other page has to imply otherwise:
 
-- `create` / `run -d` / `exec` / `attach` are not real containers yet.
+- There is no top-level `phantom exec`/`attach`; exec/attach exist as session operations (`phantom session attach`, daemon SessionExec sibling fork).
 - Warm serves one command per fragment at a time; interactive runs use a client-owned pty.
 - The cold path creates no cgroup, so profile memory/CPU limits are unenforced.
 - BPF-LSM is not attached to image runs.
 - Pulled images carry no `ENTRYPOINT`/`CMD`/`USER`; only `phantom build` images do.
-- No volumes, no checkpoint/restore, no image export/import.
+- Volumes (`-v/--volume`, not with `--warm`/`--zygote`) and rootless zero-CRIU checkpoint/restore (`phantom session checkpoint|restore`, Linux x86_64, kernel 5.6+) exist; no image export/import, and no compose up/down command for `[services.*]` (validation + `depends_on` ordering only).
+
+Future directions (planned, not built — formerly `roadmap/README.md`): io_uring/Zig
+proactor I/O (today: `std::fs`/`tokio::fs`), a KVM backend (today: process
+isolation), semi-mother warm pools (today: full mother per pool/image), and pool
+memory trimming (`trim_idle_memory` exists in the pre-fork pool; no measured
+~5 MB idle target).

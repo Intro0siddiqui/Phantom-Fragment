@@ -101,6 +101,9 @@ phantom session attach <name>
 phantom session pause <name>
 phantom session unpause <name>
 phantom session kill <name>
+phantom session checkpoint <name> [--leave-running] [--parent <bundle>] [--tree]
+phantom session restore <name> [--user-pid-ns] [--preserve-pid <pid>] [--tree]
+phantom session compact <name>
 ```
 
 | Subcommand | Purpose |
@@ -111,9 +114,15 @@ phantom session kill <name>
 | `pause` | Pause a detached session by freezing its cgroup (`cgroup.freeze = 1`). Refused if the session is currently attached; idempotent if already paused |
 | `unpause` | Unpause a frozen session by thawing its cgroup (`cgroup.freeze = 0`). Idempotent if already thawed |
 | `kill` | Terminate the session command, release the pool slot, and delete the session record |
+| `checkpoint` | Dump process state (tree, memory, FDs, session upper layer) to `~/.phantom/checkpoints/<name>/` — rootless, zero-CRIU. `--leave-running` keeps the original alive; `--parent <bundle>` writes an incremental delta; `--tree` checkpoints the descendant fork tree. Refused while attached |
+| `restore` | Restore a checkpointed session from its bundle into a re-confined sandbox, then `session attach` reconnects. `--user-pid-ns`/`--preserve-pid` restore into a fresh rootless PID namespace; `--tree` restores a `--tree` checkpoint |
+| `compact` | Compact an incremental checkpoint delta chain into a standalone bundle |
 
-*Note*: Sessions are live processes (or frozen address spaces) in memory. They die with
-their supervising daemon or host reboot; checkpoint/restore to disk is not implemented.
+*Note*: Live sessions are processes (or frozen address spaces) in memory and die with
+their supervising daemon or host reboot. `session checkpoint` writes a bundle to disk
+that survives both; restore re-applies sandbox confinement. Bundles are trusted input,
+checkpoint/restore is Linux x86_64 + kernel 5.6+ (`pidfd_getfd`), and restore latency is
+unmeasured on this host. See `docs/architecture/components/checkpoint-restore-v1.md`.
 Each session writes through its own on-disk layer, visible while alive at
 `~/.phantom/layers/session-<name>/upper`; it is removed on `session kill` or when the
 command exits, and the image is untouched.

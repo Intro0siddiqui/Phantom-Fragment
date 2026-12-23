@@ -1,8 +1,8 @@
 # Memory Discipline
 
-Status: implemented, thinly wired in. Last verified against `8b51686`.
+Status: implemented, thinly wired in. Last verified against `885a3bb` (2026-12-24 re-check).
 
-Allocation in this subsystem is **Zig**. `memory-rs` is a 136-line safe wrapper: it
+Allocation in this subsystem is **Zig**. `memory-rs` is a 324-line safe wrapper: it
 contains no allocation, no `mmap`, and no pointer arithmetic. Its `unsafe` blocks are the
 FFI boundary only.
 

@@ -1,6 +1,6 @@
 # Adaptive Execution Modes
 
-Status: implemented. Last verified against `8b51686`.
+Status: implemented. Last verified against `885a3bb` (2026-12-24 re-check).
 
 `execution-rs` answers two questions: **which mode** a workload should run in, and
 **how to spawn it** once the mode is chosen. It is not the confinement layer — that
@@ -32,11 +32,11 @@ native sandbox with a different `ChildPolicy`; `Wasm` is a different runtime ent
 
 ```rust
 pub fn select_mode(&self, risk: &RiskProfile, _perf: &PerformanceProfile) -> ExecutionMode {
-    if risk.untrusted_source || (risk.privileged_ops && risk.network_access) {
-        return ExecutionMode::Hardened;
-    }
     if risk.untrusted_source && !risk.privileged_ops {
         return ExecutionMode::Wasm;
+    }
+    if risk.untrusted_source || (risk.privileged_ops && risk.network_access) {
+        return ExecutionMode::Hardened;
     }
     self.default_mode
 }
@@ -45,11 +45,10 @@ pub fn select_mode(&self, risk: &RiskProfile, _perf: &PerformanceProfile) -> Exe
 `RiskProfile` carries `network_access`, `file_write`, `privileged_ops` and
 `untrusted_source`.
 
-**Known defect:** the second branch is unreachable. Anything with `untrusted_source`
-already returned `Hardened` on the first line, so `Wasm` can never be selected
-automatically. In practice `Wasm` is only reachable by asking for it — a `wasm` profile or
-a `.wasm` command. Either the first condition should exclude `untrusted_source` alone, or
-the Wasm branch should go; this is a decision, not an oversight to paper over.
+Untrusted-but-unprivileged workloads select `Wasm`; untrusted workloads that also
+request privileged ops (or privileged + network) select `Hardened`. (An earlier
+revision had the branches reversed, making `Wasm` unreachable; fixed.) `Wasm` is also
+reachable by asking directly — a `wasm` profile or a `.wasm` command.
 
 `PerformanceProfile` is accepted but unused (note the `_perf`). Mode is decided by risk
 only.
@@ -63,7 +62,7 @@ pub fn spawn(
     command: &str,
     hardware: Option<&HardwareProfile>,
     security_policy: Option<&SecurityPolicy>,
-) -> Result<i32, PhantomError>
+) -> Result<SpawnOutcome, PhantomError>
 ```
 
 - `Sandbox | Hardened` → `spawn_sandboxed`.
@@ -93,11 +92,10 @@ only where the host delegates a cgroup.
 | `phantom run <image>` (default) | `engine/native.rs` in the command child, just before `execve` |
 | `phantom run --warm` | the mother, once at pool fill; each request is a plain `fork` + `exec` |
 | `phantom run <command>` (no image) | `execution-rs::spawn_sandboxed` in the forked child |
-| `--zygote` with a policy | not applied — the CLI warns and takes the normal path |
+| `--zygote` with a policy | refused — the CLI bails, listing everything the zygote path cannot enforce (fail closed) |
 
 ## Gaps
 
-- `Wasm` is unreachable through automatic selection (above).
 - `Wasm` gets no Landlock and no seccomp; it relies on WASI capabilities.
 - The host fork-exec path has no namespaces, so it isolates syscalls and files but not
   what the process can see.

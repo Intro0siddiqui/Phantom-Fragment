@@ -1,6 +1,8 @@
 # Native Cold Executor
 
-Status: implemented (Phases A1–A3). Owner: CLI + security stack.
+Status: implemented (Phases A1–A3). Owner: CLI + security stack. Re-checked against
+code at `885a3bb` (2026-12-24); the Verified behaviour table below is the historical
+measurement record from kernel 6.12 / alpine 3.24.
 
 ## Why
 
@@ -36,8 +38,10 @@ remains a classified fallback until the native engine reaches parity.
   cgroup, so `memory_mb`/`cpu_count` from a profile are still not enforced on
   the cold path; `run.rs` only logs whether BPF-LSM is supported, it does not
   attach a program.
-- Volumes, `create`/`exec`/`attach` and output streaming. Those are the
-  lifecycle track and build on this engine later.
+- The lifecycle surface itself: detached sessions, `exec`/`attach` and output
+  streaming live in the warm daemon/session layer, which builds on this engine
+  (volumes landed later: `-v/--volume` bind mounts apply in this path before the
+  rootfs is sealed read-only; unsupported with `--warm`/`--zygote`).
 
 ## Process layout
 
@@ -161,8 +165,9 @@ checking `RestrictionStatus::all_threads`, not by inspecting the requested flags
 ## Code layout
 
 - `src/cli/phantom-cli/src/engine/sandbox.rs`: shared `ChildPolicy`, profile
-  resolution, Landlock, capability drop, seccomp. Moved out of `daemon/warm.rs`;
-  warm imports it unchanged.
+  resolution, Landlock, capability drop, seccomp. Moved out of the old
+  `daemon/warm.rs` (now the `daemon/warm/` module split: `client`, `handlers`,
+  `mother`, `protocol`, `relay_loop`, `state`); warm imports it unchanged.
 - `src/cli/phantom-cli/src/engine/native.rs`: the sequence above.
 - `src/cli/phantom-cli/src/engine/mod.rs`: `EngineChoice { auto, native, bwrap }`.
 - `commands/run.rs`: engine selection, uid/gid resolution, environment, fallback
@@ -194,7 +199,7 @@ Measured on Void Linux, kernel 6.12, unprivileged user, alpine 3.24 rootfs:
 1. **A1 — extract the shared security stack.** Done (`4066149`). `ChildPolicy`,
    `resolve_child_policy`, `seccomp_profile_for`, `apply_child_landlock`,
    `drop_child_capabilities`, `write_proc_file` and the Landlock constants live
-   in `engine/sandbox.rs`. Warm calls them; all 66 CLI tests pass.
+   in `engine/sandbox.rs`. Warm calls them; all 106 CLI tests pass (1 ignored).
 2. **A2 — native executor, opt-in.** Done. `--engine native` implements the
    sequence above.
 3. **A3 — default and fallback.** Done. Native is the default, `--engine
@@ -215,5 +220,6 @@ Measured on Void Linux, kernel 6.12, unprivileged user, alpine 3.24 rootfs:
 - BPF-LSM is not attached; `run.rs` no longer claims it is "active".
 - Image `USER` resolution is implemented but has not been exercised on a local
   image with a non-root `USER` (no such image available during development).
-- No volumes, no `create`/`exec`/`attach`, no output streaming beyond inheriting
-  the CLI's stdio.
+- Volumes exist on this path (`-v/--volume`, applied before sealing the rootfs);
+  `exec`/`attach` exist only as session operations in the warm daemon, and cold
+  output streaming is inheriting the CLI's stdio.

@@ -1,10 +1,13 @@
 # Configuration
 
-Status: current. Last verified against `8b51686`.
+Status: current. Last verified against `885a3bb` (2026-12-24 re-check).
 
-Profiles are the only thing the config file configures. A profile is a named bundle of
+The config file configures profiles and declarative services. A profile is a named bundle of
 isolation level, network, write access and hardware hints; `phantom run -p <name>` selects
-one.
+one. `[services.<name>]` definitions (image, command, profile, volumes, ports,
+healthcheck/restart) are validated and `depends_on`-ordered in `config.rs`, but there is
+no services up/down command yet; note they only take effect when the file is loaded via
+`--config <path>` — the default discovery merge currently drops `[services.*]`.
 
 ## File location
 

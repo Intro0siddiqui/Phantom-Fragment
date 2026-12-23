@@ -11,7 +11,7 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 ## [Unreleased]
 
 ### Added
-- **Named sandboxed sessions** (`phantom session create|list|attach|pause|unpause|kill`):
+- **Named sandboxed sessions** (`phantom session create|list|attach|pause|unpause|kill|checkpoint|restore|compact`):
   Persistent named fragment sessions that keep running after client disconnect.
   - Explicit session pause and unpause verbs (`phantom session pause <name>` / `unpause <name>`)
     using cgroups v2 `cgroup.freeze` with read-back verification (latency unmeasured on unprivileged host; requires cgroup v2 freezer delegation).
@@ -23,7 +23,18 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
   - Out-of-band PTY byte relay stream passed via SCM_RIGHTS.
   - Atomic per-session file registry in `<base>/sessions/<name>.json` with advisory file locking.
   - Idle freeze support via cgroups v2 `cgroup.freeze` (`--freeze-after <secs>`) when cgroup
-    delegation is available. Checkpoint / disk persistence is absent.
+    delegation is available.
+  - Rootless zero-CRIU checkpoint/restore (`phantom session checkpoint|restore|compact`,
+    `src/core/checkpoint-rs`): process tree, memory, FDs (incl. `TCP_REPAIR`) and the session
+    upper layer to `~/.phantom/checkpoints/<name>/`, with incremental deltas (`--parent`),
+    `--tree` support, and sandbox re-confinement on restore. Linux x86_64, kernel 5.6+;
+    bundles are trusted input; restore latency unmeasured on this host.
+- **Volumes, port publishing, healthchecks (Beta)**: `-v/--volume src:dst[:ro|:rw]` bind mounts
+  and named volumes (not supported with `--warm`/`--zygote`), `-p/--publish
+  host_port:guest_port[/tcp|/udp]` forwarding, healthcheck + restart policies
+  (`No`/`OnFailure`/`Always` with backoff) from profile/`[services.*]` config enforced in the
+  session loop, and `[services.*]` validation + `depends_on` ordering (no services up/down
+  command yet).
 - **Per-fragment isolated storage** (three tiers; see `docs/architecture/components/warm-exec-v2.md`):
   - Ephemeral cold-run tier: normal cold runs use a per-run upper (`layers/run-<ts>`,
     `LayerKind::Tmpfs`), capped by the new `--upper-size` flag (default `512` MiB,
@@ -98,7 +109,8 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
   - Attach while 15 other sessions run: ~0.2–0.5 ms (same runs).
 - **Execution taxonomy**: two start tiers, cold and warm (mother fragment), plus one
   persistence feature (sessions) that is not a tier. Sessions implement live execution +
-  `attach` (rung 1) and idle/manual `pause` (rung 1.5); checkpoint/restore (rung 2) remains absent.
+  `attach` (rung 1), idle/manual `pause` (rung 1.5), and rootless zero-CRIU checkpoint/restore
+  (rung 2; restore latency unmeasured).
   `--zygote` is described as what it is, a pre-fork spawn accelerator with a historical
   name: not frozen-state activation, not resume, and not a sandbox (no user/PID/net
   namespace, no seccomp, no Landlock, no capability drop; skipped when a policy is set).

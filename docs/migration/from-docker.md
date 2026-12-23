@@ -1,6 +1,6 @@
 # Migrating from Docker
 
-Status: current. Last verified against `8b51686`.
+Status: current. Last verified against `885a3bb` (2026-12-24 re-check).
 
 This guide covers what actually transfers. Several Docker features have **no equivalent
 yet** — they are listed explicitly at the end rather than papered over with a flag that
@@ -21,23 +21,23 @@ does not exist.
 | `docker ps` | `phantom list` | registry-backed, not a live process list |
 | `docker rm` | `phantom destroy` | |
 | `docker logs` | `phantom logs` | reads `~/.phantom/logs/<name>.log` |
+| `docker run -p host:guest` | `phantom run -p host_port:guest_port[/tcp\|/udp]` | TCP/UDP proxy into the fragment netns |
+| `docker run -v src:dst` | `phantom run -v src:dst[:ro\|:rw]` | bind mounts and named volumes (not with `--warm`/`--zygote`) |
+| `docker run -d` / `docker attach` | `phantom session create --detach` / `phantom session attach` | detached named sessions with 64 KiB pty replay |
+| `docker exec` | session exec (SessionExec sibling fork) | exec into a running *session*; no top-level `phantom exec` |
+| `--restart` / healthchecks | profile/`[services.*]` `healthcheck` + `restart` policy | `No`/`OnFailure`/`Always` with backoff, enforced in the session loop; image `HEALTHCHECK` instructions are not read |
 
 ## What does not transfer
 
 | Docker | Status here |
 |---|---|
 | `docker pull` | no `pull` subcommand; `phantom run` pulls on demand (`--no-pull` to disable) |
-| `-p` / `--expose` | no port publishing |
-| `-v` / `--mount` | no user volumes; `phantom volume` manages internal storage only |
-| `docker exec` | no exec into a running fragment |
-| `docker run -d` | no detached mode |
-| `docker attach` | no attach; warm runs stream to the caller's stdio but cannot be attached later |
-| `docker compose` | no Compose parser, no `up`/`down` |
-| `--restart` | no restart policy |
+| `docker compose` | no YAML compose `up`/`down`; `[services.*]` in `phantom.toml` validates specs + `depends_on` ordering only |
 | `docker commit` | no commit |
 | `docker save` / `load` | no image export/import |
 | `--privileged`, `--cap-add` | no capability *addition*; the runtime only drops |
-| healthchecks in the image | not read |
+| custom networks / DNS discovery | no bridge/ipvlan/macvlan lifecycle, no container-to-container name resolution |
+| GPU/device passthrough (`--gpus`, `--device`) | not supported |
 
 ## Dockerfile → Fragmentfile
 
@@ -81,8 +81,12 @@ end today; rebuild from the Dockerfile instead.
 
 ## Compose
 
-No equivalent. A Compose file has to be translated by hand into separate `phantom run`
-invocations plus profile definitions in `phantom.toml`.
+No `up`/`down` equivalent. `[services.*]` in `phantom.toml` declares image, command,
+profile, volumes, ports and healthcheck/restart per service, with validation and
+`depends_on` startup ordering — but no command brings services up, there is no YAML
+compose-file compatibility, and no DNS-based service discovery between fragments.
+Translate a Compose file by hand into `[services.*]` entries or separate
+`phantom run` invocations plus profile definitions.
 
 ## Benchmarks
 
@@ -93,8 +97,8 @@ time docker run --rm alpine true
 time phantom run alpine true
 ```
 
-On the development machine: `phantom run alpine true` ≈ 3.1 ms, of which 1.2 ms is CLI
-startup. Rootless podman is ~224 ms with a cached image, and much faster when its own
-cache is warm.
-Any "N× faster" figure depends on that cache state; the previously quoted "8–10× faster,
-39× lighter, 640× smaller" was never measured and has been removed.
+On the development machine (2026-12-23, release): `phantom run alpine true` median
+~9–11 ms; rootless podman `run --rm alpine true` median ~390 ms with a cached image.
+Pulled-image cold starts are dominated by registry auth/manifest round trips on both
+sides. Any "N× faster" figure depends on cache state; see `README.md` for the
+measured table with sample sizes.

@@ -1,6 +1,8 @@
 # Policy DSL
 
-Status: implemented for seccomp and Landlock. Last verified against `8b51686`.
+Status: implemented for seccomp and Landlock. Last verified against `885a3bb`
+(2026-12-24 re-check: `load_yaml`/`compile` API, temp-file `export_bpf` workaround,
+and no-cgroups-in-output all confirmed).
 
 `policy-dsl-rs` turns a YAML policy into enforcement: a libseccomp filter and a list of
 Landlock rules with access masks. There is no AOT cache and no BPF-LSM generation — the

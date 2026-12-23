@@ -27,13 +27,31 @@ A low-latency, rootless container runtime with measured cold starts and layered 
 | Metric | Phantom Fragment | Podman (rootless) | Notes |
 |--------|------------------|-------------------|-------|
 | **Cold Start** | **~9–11 ms (measured, this host, 2026-12-23)** | ~366 ms (single run, measured) | Kernel overlayfs native engine; a cold run with the fuse-overlayfs `--overlay` path measures ~24 ms |
-| **Warm Start (Beta/Experimental)** | **~7.1 ms (measured)** | — | Modestly faster than cold per run; burst wall is still dominated by cold fallbacks (see below) |
+| **Warm Start (Beta/Experimental)** | **~6.4–7.1 ms (measured)** | — | Modestly faster than cold per run; burst wall is still dominated by cold fallbacks (see below) |
 | **Overlay Mount+Umount** | **0.17 ms tmpfs upper / 0.11 ms disk upper (measured)** | — | Per-fragment overlay upper, this host, 100 iters in user+mount ns |
 | **Binary Size** | **~8 MB default (~22 MB with `--features wasm`)** | — | Stripped release (`7.9 MiB` default / `21.6 MiB` WASM); dynamically linked: glibc, OpenSSL, libseccomp |
 | **Daemon RSS** | **0 MB cold / ~16 MB RSS (~7.5 MB PSS) per idle warm pool** | — | Listener + supervisor + mother, 1 slot, measured |
 
 Docker was not measured on this machine; podman is the measured comparison. Numbers move
 with image cache state, so treat the ratios as the signal, not the milliseconds.
+
+**Peer runtimes, same host, same session (2026-12-24, n=40 medians, `true` on the
+cached alpine rootfs).** Podman is a full lifecycle stack, so the tighter peers are
+daemonless direct executors — bubblewrap (namespaces only) and kern 0.63.7 (daemonless
+rootless Rust runtime; static-pie musl, 7.6 MB):
+
+| Path | Median | Notes |
+|---|---|---|
+| `bwrap` direct | ~5.1 ms | namespaces + mounts; no seccomp/Landlock/caps |
+| `kern box --net none` | ~6.4–7.8 ms | rootfs direct; seccomp allowlist on |
+| Phantom warm (pool of 1) | ~6.4 ms | mother fork+exec via daemon socket |
+| Phantom cold | ~9.0 ms | Landlock + seccomp + caps + overlay upper |
+| `kern run alpine` | ~11.5 ms (p90 ~31 ms) | image path; spike-prone |
+
+Burst-16 wall is parity across all of them (~20–24 ms). Phantom's full security stack
+over bare `bwrap` namespace setup costs ~4 ms; against kern our image-run path is
+comparable, and warm ties kern's direct box. Kern pull of alpine measured ~5.9 s on
+this host — the same first-connection registry penalty Phantom pays.
 
 Warm is modestly faster than cold per run (~7.1 ms vs ~9–11 ms), but process startup still
 dominates both, and the warm path pays two extra process hops and a socket round trip instead
@@ -59,18 +77,20 @@ Phantom Fragment utilizes a tiered isolation model, selecting the optimal execut
 - **Rootless Execution**: Uses user namespaces and a native cold engine, with `bubblewrap` as a classified fallback, for non-privileged operation.
 - **Security Stack**: Seccomp, Landlock and capability dropping on both the native cold path and the warm path, with graceful degradation for older kernels. The `bubblewrap` fallback applies namespace isolation only.
 - **Hardware Isolation**: Native NUMA node binding and CPU affinity management.
-- **WASM Support (Opt-in)**: Native WebAssembly execution mode using Wasmtime/WASI, enabled at build time with `--features wasm` (off by default to keep the release binary at ~8 MB).
+- **WASM Support (Opt-in)**: Native WebAssembly execution mode using Wasmtime/WASI, enabled at build time with `--features wasm` (off by default to keep the release binary at ~9 MB).
+- **Volumes, Port Publishing & Healthchecks (Beta)**: `-v/--volume src:dst[:ro|:rw]` bind mounts and named volumes, `-p/--publish host_port:guest_port[/tcp|/udp]` forwarding, and healthcheck + restart policies (`No`/`OnFailure`/`Always` with backoff) from profile/`[services.*]` config, enforced in the session loop. `--volume` is not supported with `--warm` or `--zygote`.
 
 ## 🚧 Beta / Partial Features
 
 - **Warm Fragments (Beta)**: Pre-sandboxed mother fragment per pool, forked and exec'd per request, with caller stdio passed over the socket and Ctrl+C relayed to the command. The pool shares one upper layer per image; the image itself is never modified. Multi-session concurrency supported per daemon, bounded by `max_sessions` (default 16, set at `warm create`); each session runs a live mother process (~10 MB RSS; ~17 MB including its shell), so 16 sessions is not free. May fall back to cold start.
-- **Fragment Sessions (Beta / Partial)**: Named sandboxed fragment sessions (`phantom session create|list|attach|pause|unpause|kill`). Rung 1 (live execution + `attach` with 64 KiB pty replay) and Rung 1.5 (`pause` and `unpause` via cgroups v2 `cgroup.freeze`) are implemented. Sessions are isolated: each has its own on-disk layer (`~/.phantom/layers/session-<name>/upper`), removed on `session kill` or when the command exits. Sessions do not survive host reboot or daemon death; checkpoint/restore to disk is not implemented.
+- **Fragment Sessions (Beta / Partial)**: Named sandboxed fragment sessions (`phantom session create|list|attach|pause|unpause|kill|checkpoint|restore|compact`). Rung 1 (live execution + `attach` with 64 KiB pty replay), Rung 1.5 (`pause`/`unpause` via cgroups v2 `cgroup.freeze`), and Rung 2 checkpoint/restore are implemented. Sessions are isolated: each has its own on-disk layer (`~/.phantom/layers/session-<name>/upper`), removed on `session kill` or when the command exits. Checkpoint bundles (`~/.phantom/checkpoints/<name>/`) snapshot the process tree, memory, FDs (incl. `TCP_REPAIR` sockets) and the session upper layer, so a checkpointed session survives daemon death and host reboot; a bundle is trusted input — it carries the fragment's seccomp/Landlock state and is only restored into a re-confined sandbox. Checkpoint/restore is rootless and zero-CRIU (`src/core/checkpoint-rs`), Linux x86_64, kernel 5.6+ (`pidfd_getfd`); restore latency is unmeasured on this host. See `docs/architecture/components/checkpoint-restore-v1.md`.
 - **Pre-fork Spawn Pool (Beta)**: `phantom run --zygote` uses a pre-forked pool, but it cannot apply seccomp or Landlock and silently falls back to normal execution when a security policy is requested. This is a spawn accelerator with a historical name; it has nothing to do with saving or resuming a fragment.
 - **BPF-LSM (Partial)**: Optional and requires kernel 5.7+ plus `CAP_SYS_ADMIN` (root); it degrades to no BPF-LSM enforcement otherwise. The unified privilege prompt can re-run the CLI under `sudo`, preserving `HOME` so the elevated run still sees the user's images, pools and config; the password is read by `sudo`, never by phantom.
 
 ## ❌ Not Implemented
 
-- **Checkpoint / restore to disk**: Dumping process state (via CRIU or equivalent) to survive a daemon restart or host reboot is not implemented.
+- **Compose orchestration & networking fabric**: `[services.*]` in `phantom.toml` validates specs and computes `depends_on` startup order, but there is no services up/down command, no YAML compose compatibility, and no custom bridge networks or DNS-based service discovery between fragments.
+- **Semi-mother warm pools**: every warm pool builds a complete mother for one image; there is no image-less mother with the image applied per request.
 
 ## ⚡ Quick Start
 

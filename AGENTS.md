@@ -24,27 +24,42 @@ cd src/memory/discipline/memory-zig && zig build
 
 ## Test Commands
 
+**Never run `cargo test --workspace` locally** — `execution-rs` tests initialise the
+zygote pool and hang where the pool cannot be created. CI uses
+`cargo nextest run --locked --workspace --profile ci` instead. Run per-package:
+
 ```bash
-# Run all tests
-cargo test --workspace
+# CLI suite (106 tests, 1 ignored)
+cargo test -p phantom
 
-# Run tests for specific package
-cargo test --package execution-rs
-cargo test --package landlock-rs
+# Single test by name
+cargo test -p phantom test_pool_session_natural_exit
 
-# Run single test by name
-cargo test --package execution-rs test_mode_selection
-cargo test test_capability_detection
+# Other crates with tests
+cargo test -p oci-registry-rs   # 24 tests
+cargo test -p checkpoint-rs     # 35 tests
+cargo test -p integration-tests # ~27 tests
 
-# Run tests with output
-cargo test --workspace -- --nocapture
-
-# Run ignored tests
-cargo test -- --ignored
-
-# Run integration tests
-cargo test --package integration-tests
+# With output
+cargo test -p phantom -- --nocapture
 ```
+
+`--test-threads=2` is deliberate for the CLI suite: several tests fork and one
+manipulates the process's own namespaces.
+
+Requirements: `zig` on PATH (`memory-rs`/`zygote-rs` build Zig libs in `build.rs`);
+`libseccomp` headers or, on Void, `LIBRARY_PATH=/tmp/opencode/lib` pointing at a
+`libseccomp.so` symlink to the runtime `.so.2`; unprivileged userns for namespace
+tests (Landlock/BPF-LSM tests self-skip when unavailable).
+
+Covered: uid/gid maps, profile→seccomp, engine selection, chroot visibility,
+`/proc` PID 1 reaper, tmpfs `/tmp`, no-route with networking disabled, hardened
+write denied, signal forwarding, exit codes, warm daemon protocol + client-owned
+pty, checkpoint/restore round-trips, storage round-trips. Not covered: non-root
+image `USER`, BPF-LSM attachment (needs root), real password `sudo`. CI:
+nextest workspace (ci profile), doctests, `cargo fmt --check`, `zig fmt --check`,
+clippy `-D warnings` (warnings are errors; don't add `#[allow]` to get through).
+Kernel-dependent tests must self-skip, not fail, when the feature is unavailable.
 
 ## Lint & Format Commands
 
@@ -312,31 +327,14 @@ libseccomp = { version = "0.3", features = ["static"] }
 
 ## Fragment Profiles (phantom.toml)
 
-Custom execution profiles can be defined in `phantom.toml` or `~/.phantom/config.toml`:
-
-```toml
-[profiles.network_ghost]
-isolation = "sandbox"
-network = false
-file_write = true
-memory_mb = 1024
-cpu_affinity = []
-
-[profiles.vault]
-isolation = "hardened"
-network = false
-file_write = false
-memory_mb = 256
-cpu_count = 1
-```
-
-Profile options:
-- `isolation`: "sandbox", "hardened", "wasm"
-- `network`: bool (false = network isolated via --unshare-net)
-- `file_write`: bool (false = read-only rootfs)
-- `memory_mb`: integer memory limit
-- `cpu_count`: number of CPU cores
-- `cpu_affinity`: list of core IDs to pin to
+Canonical reference: `docs/CONFIGURATION_GUIDE.md`. Summary: config is discovered via
+`$PHANTOM_CONFIG`, else `~/.phantom/config.toml`, else `/etc/phantom/config.toml`
+(**no project-local `phantom.toml` lookup**); `--config <path>` overrides. Profiles
+(`[profiles.<name>]`) set `isolation` ("sandbox"/"hardened"/"wasm"), `network`,
+`file_write`, `memory_mb`, `cpu_count`, `cpu_affinity`, `numa_node`, `seccomp_rules`.
+Unknown keys are silently ignored (no `deny_unknown_fields`). `[services.<name>]`
+compose-style definitions also live in the same file (see the guide; note the
+discovered-config merge currently drops `[services.*]` — known gap).
 
 ## Execution Tiers
 
@@ -346,7 +344,7 @@ Two start tiers, plus one persistence feature that is not a tier:
 - **Warm (mother fragment)** — build the sandbox once at pool creation, then `fork` + `exec`
   per command.
 - **Fragment save/resume (sessions)** — keep a sandboxed fragment between commands so work
-  survives. Design only; see below.
+  survives; with rung-2 checkpoint, across daemon death and host reboot too. See below.
 
 ### What "warm" means (read this before touching warm)
 
@@ -367,10 +365,11 @@ Storage tiers (cold runs and sessions; see
 Rules that follow, and that docs and comments must not break:
 
 - **Resume is not a start tier.** It keeps a fragment so work survives; it does not make a
-  fresh command start faster. At ~6 ms cold there is little start latency left to sell.
-- **A saved fragment is a live sandbox, not a snapshot.** Until a checkpoint backend exists,
-  nothing survives the daemon or the host. A `SIGSTOP`ped or cgroup-frozen fragment is still
-  a task with an address space, not a stored image.
+  fresh command start faster. At ~9–11 ms cold there is little start latency left to sell.
+- **A saved fragment is a live sandbox, not a snapshot.** Live/frozen fragments do not
+  survive the daemon or the host; only an explicit `session checkpoint` bundle
+  (`~/.phantom/checkpoints/<name>/`) does. A `SIGSTOP`ped or cgroup-frozen fragment is
+  still a task with an address space, not a stored image — until checkpointed.
 - **`--zygote` is a pre-fork spawn accelerator, not resume.** `src/core/zygote-rs` keeps idle
   processes and forks a grandchild per request (`fork`/`clone` + `execve`), applying
   `CLONE_NEWNS`, a bind-mounted rootfs and `pivot_root`. It applies no user/PID/net
@@ -408,7 +407,7 @@ decisions D1-D16, and the resume design).
 
 ### Not a tier: fragment save / resume (sessions)
 
-- **Command**: `phantom session create|list|attach|pause|unpause|kill`
+- **Command**: `phantom session create|list|attach|pause|unpause|kill|checkpoint|restore|compact`
 - **Idea**: a named fragment that outlives the command. Open a sandbox, `attach`, work,
   detach, come back to the same processes — not a fresh sandbox.
 - **Three rungs, increasing cost and capability**:
@@ -418,18 +417,23 @@ decisions D1-D16, and the resume design).
   2. **Pause / Freeze** — `phantom session pause <name>` and `unpause <name>` via cgroups v2
      `cgroup.freeze` (read-back verified): 0% CPU, stopped address space. Pause latency unmeasured on unprivileged host (requires delegated cgroups v2 permissions).
      Requires delegated cgroups v2 permissions. Idle sessions can freeze automatically via `--freeze-after <secs>`.
-  3. **Checkpoint** — CRIU or equivalent writes process state to disk: survives reboot,
-     copyable, the only rung where "save" means what people think it means. Tens of ms to
-     restore, needs privileges, and the dump carries the fragment's seccomp and Landlock
-     state, so the blob is trusted input. Currently absent.
+  3. **Checkpoint** — Rootless zero-CRIU dump to disk (`src/core/checkpoint-rs`): process
+     tree, memory pages, FDs (pipes, memfd, TTY, `AF_UNIX`, `TCP_REPAIR` TCP/IPv6) and the
+     session upper layer, in `~/.phantom/checkpoints/<name>/`. Survives reboot, is
+     copyable, and restore re-applies sandbox confinement (no-new-privs, capability drop,
+     Landlock, seccomp) before resuming threads. Supports incremental deltas (`--parent`,
+     `session compact`) and process trees (`--tree`). Linux x86_64, kernel 5.6+
+     (`pidfd_getfd`); restore latency unmeasured on this host. The bundle carries the
+     fragment's seccomp and Landlock state, so it is trusted input. See
+     `docs/architecture/components/checkpoint-restore-v1.md`.
 - **Storage**: sessions are isolated — each has its own on-disk layer
   (`layers/session-<name>/upper`), removed on `session kill` or when the command exits;
   the image is untouched.
 - **Why it is worth doing**: persistence, not latency — a shell with history, a REPL with
   state, a debugger mid-breakpoint, a long build. Then density: stopped address spaces rather
   than active CPU consumers.
-- **Status**: 🚧 **Beta/Partial (Rung 1 + 1.5 implemented)**. Live execution, detach/attach,
-  PTY scrollback (64 KiB), and pause/unpause via cgroup v2 freezer are implemented. Checkpoint (CRIU / process state dump to disk) is absent. `--zygote` is unrelated.
+- **Status**: 🚧 **Beta/Partial (Rungs 1 + 1.5 + 2 implemented)**. Live execution, detach/attach,
+  PTY scrollback (64 KiB), pause/unpause via cgroup v2 freezer, and rootless zero-CRIU checkpoint/restore to disk are implemented. Checkpoint is Linux x86_64, kernel 5.6+; bundles are trusted input. `--zygote` is unrelated.
 
 ### Current Implementation Status
 
@@ -437,13 +441,13 @@ decisions D1-D16, and the resume design).
 |------|---------|--------|-------------|
 | **Cold** | `phantom run alpine` | ✅ Working | ~9–11 ms measured on this host (2026-12-23, release, 40 samples ×3) |
 | **Warm** | `phantom run --warm alpine` | 🚧 Beta/Experimental | ~7.1 ms measured on this host; burst wall samples: pool of 1 33/21 ms vs cold 20/20 ms; falls back to cold if no slot is free |
-| **Resume / sessions** | `phantom session <cmd>` | 🚧 Beta/Partial | Rung 1 (attach/detach) + Rung 1.5 (pause/unpause: latency unmeasured on unprivileged host; 16 sessions in ~30–40 ms on 1 daemon; up to `max_sessions` per daemon) |
+| **Resume / sessions** | `phantom session <cmd>` | 🚧 Beta/Partial | Rung 1 (attach/detach) + Rung 1.5 (pause/unpause: latency unmeasured on unprivileged host; 16 sessions in ~30–40 ms on 1 daemon; up to `max_sessions` per daemon) + Rung 2 checkpoint/restore (restore latency unmeasured) |
 | **`--zygote` spawn accelerator** | `phantom run --zygote alpine` | 🚧 Beta/Experimental | Sub-ms spawn in benchmarks; no security stack; falls back to cold |
 
 **Note**: `--zygote` is a pre-fork spawn accelerator wired into `phantom run --zygote`. It
 falls back to cold when the pool cannot be initialised, applies no security stack, and is
-skipped when a policy is requested. It has nothing to do with fragment save/resume, and
-nothing implements resume today. The warm fragment daemon (Tier 2) is in beta/experimental
+skipped when a policy is requested. It has nothing to do with fragment save/resume;
+resume is implemented as sessions (rungs 1, 1.5 and 2 — see above), not via `--zygote`. The warm fragment daemon (Tier 2) is in beta/experimental
 status: Phase 1 correctness (chroot, security stack, setsid, health probe, Landlock TSYNC)
 and Phase 3.4/3.5 (pre-sandboxed mother fragment, profile binding) have landed; stdio
 handoff (D2), a client-owned pty (D15), the cold namespace set plus procfs (D16), signal
@@ -541,7 +545,7 @@ See `docs/architecture/components/warm-exec-v2.md` for full implementation detai
 | Status | Count | Commands |
 |--------|-------|----------|
 | **Complete** | 25 | run, create, delete, list, logs, health, metrics, clean, search, images, network, profile, inspect, update, restart, monitor, benchmark, volume, debug, stop, status, explain, build, migrate, registry |
-| **Partial** | 3 | warm (Phase 1 + 3.4/3.5 mother landed; stdio/pty/namespaces/signals/lease reclaim done), session (create, list, attach, pause, unpause, kill; checkpoint absent), security scan (placeholder) |
+| **Partial** | 3 | warm (Phase 1 + 3.4/3.5 mother landed; stdio/pty/namespaces/signals/lease reclaim done), session (create, list, attach, pause, unpause, kill, checkpoint, restore, compact), security scan (placeholder) |
 | **Minimal** | 0 | — |
 
 ### Tools
@@ -558,7 +562,7 @@ See `docs/architecture/components/warm-exec-v2.md` for full implementation detai
 |------|---------|--------|-------------|
 | **Cold** | `phantom run alpine` | ✅ Working | ~9–11 ms measured on this host (2026-12-23) |
 | **Warm** | `phantom run --warm` | ⚠️ Beta | ~7.1 ms measured on this host; burst wall samples: pool of 1 33/21 ms vs cold 20/20 ms |
-| **Resume / sessions** | `phantom session` | 🚧 Beta/Partial | Rungs 1 + 1.5 implemented (attach + pause/unpause); checkpoint absent |
+| **Resume / sessions** | `phantom session` | 🚧 Beta/Partial | Rungs 1 + 1.5 + 2 implemented (attach + pause/unpause + checkpoint/restore); restore latency unmeasured |
 | **`--zygote` spawn accelerator** | `phantom run --zygote` | ⚠️ Beta | Sub-ms spawn (benchmarks); no security stack; falls back to cold |
 
 ### Known Issues
@@ -580,7 +584,7 @@ See `docs/architecture/components/warm-exec-v2.md` for full implementation detai
 | Fuse-overlayfs cold (`--overlay`) | — | ~24 ms | Measured on this host (2026-12-23, n=20, binary cached); ~2.4× slower than native kernel overlay |
 | Overlay write throughput (tmpfs upper) | — | ~1 GB/s | Measured on this host (2026-12-23): 100 MB `dd` to `/bigfile` in fragment ~92–107 ms, same as plain tmpfs in-fragment |
 | `--zygote` spawn | <1ms | <1ms | Spawn only; no sandbox applied, skipped when a policy is set |
-| Fragment resume (sessions) | — | 🚧 Beta/Partial | Rungs 1 + 1.5 (attach + pause) working; checkpoint absent |
+| Fragment resume (sessions) | — | 🚧 Beta/Partial | Rungs 1 + 1.5 + 2 (attach + pause + checkpoint/restore) working; restore latency unmeasured |
 
 
 ---
@@ -599,8 +603,8 @@ cd Phantom-Fragment
 # Build all components
 cargo build --release
 
-# Run tests
-cargo test --workspace
+# Run tests (per-package; never --workspace locally, see Test Commands above)
+cargo test -p phantom
 ```
 
 ## Development Setup
@@ -626,14 +630,15 @@ zig build
 ### Running Tests
 
 ```bash
-# All tests
-cargo test --workspace
+# Per-package (never --workspace locally; see Test Commands above)
+cargo test -p phantom
+cargo test -p checkpoint-rs
 
 # Specific package
 cargo test --package memory-rs
 
 # With output
-cargo test --workspace -- --nocapture
+cargo test -p phantom -- --nocapture
 ```
 
 ## Code Structure
@@ -679,14 +684,14 @@ refactor(security): consolidate policy loading
 1. **Fork** the repository
 2. **Create** a feature branch: `git checkout -b feat/my-feature`
 3. **Make** your changes
-4. **Test** thoroughly: `cargo test --workspace`
+4. **Test** thoroughly: `cargo test -p phantom` (per-package; never `--workspace` locally)
 5. **Format** code: `cargo fmt && zig fmt src/memory/**/*.zig`
 6. **Commit** with descriptive message
 7. **Push** and create Pull Request
 
 ### PR Checklist
 
-- [ ] Tests pass (`cargo test --workspace`)
+- [ ] Tests pass (`cargo test -p phantom`, per-package — never `--workspace` locally)
 - [ ] Code formatted (`cargo fmt`)
 - [ ] No clippy warnings (`cargo clippy`)
 - [ ] Documentation updated if needed
