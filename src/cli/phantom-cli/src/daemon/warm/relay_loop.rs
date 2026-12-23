@@ -237,9 +237,13 @@ pub(super) fn mother_waiter_loop(
     // The mother holds this session's overlay mount. Close the protocol
     // channel, then reap it: the layer below cannot be deleted while the
     // mount still pins its work directory.
+    // Shut down both directions before dropping so the mother sees EOF immediately
+    // even if a cloned writer FD is still being released on another thread.
+    let _ = mother_stream.shutdown(std::net::Shutdown::Both);
     drop(mother_stream);
-    if let Some(session) = session_opt {
-        if let Some(cgroup) = session.mother_cgroup {
+    if let Some(mut session) = session_opt {
+        session.mother_writer.take();
+        if let Some(cgroup) = session.mother_cgroup.take() {
             let _ = cgroup.destroy();
         }
         reap_mother(session.mother_pid);
