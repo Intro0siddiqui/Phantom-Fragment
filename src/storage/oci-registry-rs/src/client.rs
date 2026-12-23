@@ -3,7 +3,163 @@
 use crate::types::{ImageInfo, LayerInfo};
 use crate::{AuthConfig, CredentialHelper, ImageManifest, ImageReference, RegistryError, Result};
 use reqwest::Client;
-use std::path::PathBuf;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+/// Safety margin (seconds) subtracted from a cached token's lifetime: a
+/// cached token is only reused if it remains valid beyond this margin.
+const TOKEN_CACHE_MARGIN_SECS: u64 = 30;
+/// Token lifetime assumed when the registry response omits `expires_in`.
+const TOKEN_DEFAULT_EXPIRES_IN_SECS: u64 = 300;
+/// Tokens with `expires_in` at or below this are not cached (too short-lived
+/// to be worth persisting given the safety margin above).
+const TOKEN_MIN_CACHEABLE_EXPIRES_IN_SECS: u64 = 60;
+
+/// Token endpoint response (shared by the known-registry and custom paths).
+#[derive(Debug, Deserialize)]
+struct TokenResponse {
+    token: Option<String>,
+    access_token: Option<String>,
+    expires_in: Option<u64>,
+}
+
+/// On-disk cached bearer token (`<cache_dir>/tokens/<key>.json`).
+#[derive(Debug, Serialize, Deserialize)]
+struct CachedToken {
+    token: String,
+    expires_at_unix: u64,
+}
+
+/// Current time as seconds since the Unix epoch (0 if unavailable).
+fn now_unix() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+/// Cache key for a (registry, service, scope) triple.
+///
+/// The scope contains slashes/colons from user-controlled image refs, so it
+/// must never be used raw as a filename. Hashing the key material yields a
+/// fixed-size hex string, which is always a safe single path component.
+fn token_cache_key(registry: &str, service: &str, scope: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(format!("{registry}|{service}|{scope}").as_bytes());
+    format!("{:x}", hasher.finalize())
+}
+
+/// Path of the cache file for a (registry, service, scope) triple.
+fn token_cache_path(cache_dir: &Path, registry: &str, service: &str, scope: &str) -> PathBuf {
+    cache_dir
+        .join("tokens")
+        .join(format!("{}.json", token_cache_key(registry, service, scope)))
+}
+
+/// A cached token is reusable only if it outlives the safety margin.
+fn token_is_valid(expires_at_unix: u64, now_unix: u64) -> bool {
+    expires_at_unix > now_unix.saturating_add(TOKEN_CACHE_MARGIN_SECS)
+}
+
+/// Expiry instant for a freshly fetched token, or `None` if the token is too
+/// short-lived to cache. Absent `expires_in` defaults to 300s.
+fn cacheable_expires_at(expires_in: Option<u64>, now_unix: u64) -> Option<u64> {
+    let expires_in = expires_in.unwrap_or(TOKEN_DEFAULT_EXPIRES_IN_SECS);
+    if expires_in <= TOKEN_MIN_CACHEABLE_EXPIRES_IN_SECS {
+        None
+    } else {
+        Some(now_unix.saturating_add(expires_in))
+    }
+}
+
+/// Look up a cached token. Any failure (missing/corrupt/expired file) is a
+/// miss; this never returns an error so callers fall through to the network.
+fn cached_token(
+    cache_dir: &Path,
+    registry: &str,
+    service: &str,
+    scope: &str,
+    now_unix: u64,
+) -> Option<String> {
+    let path = token_cache_path(cache_dir, registry, service, scope);
+    let content = match std::fs::read_to_string(&path) {
+        Ok(content) => content,
+        Err(e) => {
+            log::debug!("Token cache miss for {registry} {scope}: {e}");
+            return None;
+        }
+    };
+
+    match serde_json::from_str::<CachedToken>(&content) {
+        Ok(cached) if !cached.token.is_empty() && token_is_valid(cached.expires_at_unix, now_unix) => {
+            Some(cached.token)
+        }
+        Ok(_) => {
+            log::debug!("Token cache expired for {registry} {scope}");
+            None
+        }
+        Err(e) => {
+            log::debug!("Token cache corrupt for {registry} {scope}: {e}");
+            let _ = std::fs::remove_file(&path);
+            None
+        }
+    }
+}
+
+/// Best-effort store of a freshly fetched token. Failures are logged and
+/// swallowed: a cache write must never fail a pull. Written atomically via a
+/// temp file in the same directory followed by a rename.
+fn store_cached_token(
+    cache_dir: &Path,
+    registry: &str,
+    service: &str,
+    scope: &str,
+    token: &str,
+    expires_in: Option<u64>,
+    now_unix: u64,
+) {
+    if token.is_empty() {
+        return;
+    }
+    let Some(expires_at_unix) = cacheable_expires_at(expires_in, now_unix) else {
+        log::debug!("Token for {registry} {scope} too short-lived to cache");
+        return;
+    };
+
+    let dir = cache_dir.join("tokens");
+    if let Err(e) = std::fs::create_dir_all(&dir) {
+        log::warn!("Token cache: cannot create {}: {e}", dir.display());
+        return;
+    }
+
+    let key = token_cache_key(registry, service, scope);
+    let path = dir.join(format!("{key}.json"));
+    let tmp_path = dir.join(format!(".{key}.tmp-{}", std::process::id()));
+
+    let cached = CachedToken {
+        token: token.to_string(),
+        expires_at_unix,
+    };
+    let json = match serde_json::to_string(&cached) {
+        Ok(json) => json,
+        Err(e) => {
+            log::warn!("Token cache: cannot serialize token for {registry}: {e}");
+            return;
+        }
+    };
+
+    if let Err(e) = std::fs::write(&tmp_path, json) {
+        log::warn!("Token cache: cannot write temp file for {registry}: {e}");
+        let _ = std::fs::remove_file(&tmp_path);
+        return;
+    }
+    if let Err(e) = std::fs::rename(&tmp_path, &path) {
+        log::warn!("Token cache: cannot store token for {registry}: {e}");
+        let _ = std::fs::remove_file(&tmp_path);
+    }
+}
 
 /// OCI Registry Client
 pub struct RegistryClient {
@@ -79,6 +235,8 @@ impl RegistryClient {
 
     /// Authenticate with registry and get token
     async fn authenticate(&self, reference: &ImageReference, auth: &AuthConfig) -> Result<String> {
+        let scope = format!("repository:{}:pull", reference.repository);
+
         // Different registries have different auth endpoints
         let (auth_url, service) = match reference.registry.as_str() {
             "docker.io" => ("https://auth.docker.io/token", "registry.docker.io"),
@@ -91,13 +249,24 @@ impl RegistryClient {
             }
         };
 
-        let mut request = self.client.get(auth_url).query(&[
-            ("service", service),
-            (
-                "scope",
-                &format!("repository:{}:pull", reference.repository),
-            ),
-        ]);
+        // Reuse a disk-cached token if still valid: the token endpoint is
+        // often the slowest part of a pull (first-TLS-connection delays),
+        // and bearer tokens remain valid for minutes.
+        if let Some(token) = cached_token(
+            &self.cache_dir,
+            &reference.registry,
+            service,
+            &scope,
+            now_unix(),
+        ) {
+            log::debug!("Using cached registry token for {service} scope {scope}");
+            return Ok(token);
+        }
+
+        let mut request = self
+            .client
+            .get(auth_url)
+            .query(&[("service", service), ("scope", &scope)]);
 
         // Add auth header if we have credentials
         if let Some(basic_auth) = auth.basic_auth_header() {
@@ -113,12 +282,6 @@ impl RegistryClient {
             )));
         }
 
-        #[derive(serde::Deserialize)]
-        struct TokenResponse {
-            token: Option<String>,
-            access_token: Option<String>,
-        }
-
         let token_resp: TokenResponse = response
             .json()
             .await
@@ -131,6 +294,17 @@ impl RegistryClient {
                 RegistryError::AuthenticationFailed("No token in response".to_string())
             })?;
 
+        // Best-effort: cache for reuse by later pulls within validity.
+        store_cached_token(
+            &self.cache_dir,
+            &reference.registry,
+            service,
+            &scope,
+            &token,
+            token_resp.expires_in,
+            now_unix(),
+        );
+
         Ok(token)
     }
 
@@ -141,28 +315,32 @@ impl RegistryClient {
         reference: &ImageReference,
         auth: &AuthConfig,
     ) -> Result<String> {
+        let scope = format!("repository:{}:pull", reference.repository);
+
+        // Reuse a disk-cached token if still valid. Custom registries have
+        // no service parameter, so the token endpoint URL keys the cache.
+        if let Some(token) = cached_token(&self.cache_dir, url, "", &scope, now_unix()) {
+            log::debug!("Using cached registry token for {url} scope {scope}");
+            return Ok(token);
+        }
+
         // Try token endpoint first
-        let result = self
-            .client
-            .get(url)
-            .query(&[(
-                "scope",
-                &format!("repository:{}:pull", reference.repository),
-            )])
-            .send()
-            .await;
+        let result = self.client.get(url).query(&[("scope", &scope)]).send().await;
 
         match result {
             Ok(response) if response.status().is_success() => {
-                #[derive(serde::Deserialize)]
-                struct TokenResponse {
-                    token: Option<String>,
-                    access_token: Option<String>,
-                }
-
                 if let Ok(token_resp) = response.json::<TokenResponse>().await
                     && let Some(token) = token_resp.token.or(token_resp.access_token)
                 {
+                    store_cached_token(
+                        &self.cache_dir,
+                        url,
+                        "",
+                        &scope,
+                        &token,
+                        token_resp.expires_in,
+                        now_unix(),
+                    );
                     return Ok(token);
                 }
             }
@@ -365,5 +543,154 @@ mod tests {
         let ref_ = ImageReference::parse("myregistry.com:5000/app:latest").unwrap();
         assert_eq!(ref_.registry, "myregistry.com:5000");
         assert_eq!(ref_.registry_url(), "https://myregistry.com:5000");
+    }
+
+    #[test]
+    fn test_token_response_parses_expires_in() {
+        let resp: TokenResponse =
+            serde_json::from_str(r#"{"token":"abc","expires_in":300}"#).unwrap();
+        assert_eq!(resp.token.as_deref(), Some("abc"));
+        assert_eq!(resp.expires_in, Some(300));
+
+        let resp: TokenResponse =
+            serde_json::from_str(r#"{"access_token":"def","expires_in":600}"#).unwrap();
+        assert_eq!(resp.access_token.as_deref(), Some("def"));
+        assert_eq!(resp.expires_in, Some(600));
+
+        let resp: TokenResponse = serde_json::from_str(r#"{"token":"abc"}"#).unwrap();
+        assert_eq!(resp.expires_in, None);
+    }
+
+    #[test]
+    fn test_token_cache_key_stable_and_scoped() {
+        let key = token_cache_key("docker.io", "registry.docker.io", "repository:library/alpine:pull");
+        assert_eq!(
+            key,
+            token_cache_key("docker.io", "registry.docker.io", "repository:library/alpine:pull")
+        );
+        // Different scope / registry / service must give different keys.
+        assert_ne!(
+            key,
+            token_cache_key("docker.io", "registry.docker.io", "repository:library/ubuntu:pull")
+        );
+        assert_ne!(
+            key,
+            token_cache_key("ghcr.io", "registry.docker.io", "repository:library/alpine:pull")
+        );
+        assert_ne!(
+            key,
+            token_cache_key("docker.io", "other-service", "repository:library/alpine:pull")
+        );
+    }
+
+    #[test]
+    fn test_token_cache_filename_is_safe_hex() {
+        // A hostile scope (path traversal attempt) must still yield a
+        // single, safe path component: 64 lowercase hex chars + ".json".
+        let cache_dir = PathBuf::from("/tmp/cache");
+        let path = token_cache_path(&cache_dir, "docker.io", "registry.docker.io", "../../etc/passwd");
+        let file_name = path.file_name().unwrap().to_str().unwrap();
+        let hex = file_name.strip_suffix(".json").unwrap();
+        assert_eq!(hex.len(), 64);
+        assert!(hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(!file_name.contains('/') && !file_name.contains('\\'));
+        assert_eq!(path.parent().unwrap(), cache_dir.join("tokens").as_path());
+    }
+
+    #[test]
+    fn test_token_expiry_with_margin() {
+        let now = 1_000u64;
+        assert!(token_is_valid(2_000, now));
+        assert!(!token_is_valid(999, now)); // expired
+        assert!(!token_is_valid(now, now)); // expires exactly now
+        assert!(!token_is_valid(now + 30, now)); // within 30s margin: rejected
+        assert!(token_is_valid(now + 31, now)); // just outside margin: valid
+    }
+
+    #[test]
+    fn test_cacheable_expires_at() {
+        let now = 1_000u64;
+        // Absent expires_in defaults to 300s.
+        assert_eq!(cacheable_expires_at(None, now), Some(now + 300));
+        // Too short-lived to cache.
+        assert_eq!(cacheable_expires_at(Some(60), now), None);
+        assert_eq!(cacheable_expires_at(Some(0), now), None);
+        // Just above the threshold is cacheable.
+        assert_eq!(cacheable_expires_at(Some(61), now), Some(now + 61));
+        assert_eq!(cacheable_expires_at(Some(300), now), Some(now + 300));
+    }
+
+    /// Unique temp cache dir per test (tests run in parallel processes/threads).
+    fn temp_cache_dir(label: &str) -> PathBuf {
+        static COUNTER: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+        let n = COUNTER.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        std::env::temp_dir().join(format!(
+            "phantom-token-cache-test-{}-{label}-{n}",
+            std::process::id()
+        ))
+    }
+
+    #[test]
+    fn test_token_cache_roundtrip_and_expiry() {
+        let dir = temp_cache_dir("roundtrip");
+        let reg = "docker.io";
+        let svc = "registry.docker.io";
+        let scope = "repository:library/hello-world:pull";
+        let now = 1_700_000_000u64;
+
+        // Missing file is a miss.
+        assert_eq!(cached_token(&dir, reg, svc, scope, now), None);
+
+        store_cached_token(&dir, reg, svc, scope, "tok123", Some(300), now);
+        assert_eq!(
+            cached_token(&dir, reg, svc, scope, now).as_deref(),
+            Some("tok123")
+        );
+        // Still valid later within the window...
+        assert_eq!(
+            cached_token(&dir, reg, svc, scope, now + 60).as_deref(),
+            Some("tok123")
+        );
+        // ...but not once expiry (plus margin) has passed.
+        assert_eq!(cached_token(&dir, reg, svc, scope, now + 300), None);
+        // Different scope is a different cache entry.
+        assert_eq!(
+            cached_token(&dir, reg, svc, "repository:library/ubuntu:pull", now),
+            None
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_token_cache_corrupt_is_miss() {
+        let dir = temp_cache_dir("corrupt");
+        let reg = "docker.io";
+        let svc = "registry.docker.io";
+        let scope = "repository:library/hello-world:pull";
+        let path = token_cache_path(&dir, reg, svc, scope);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(&path, "this is not json{{{").unwrap();
+
+        assert_eq!(cached_token(&dir, reg, svc, scope, 1_700_000_000), None);
+        // Corrupt file is removed best-effort.
+        assert!(!path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_token_cache_short_lived_not_stored() {
+        let dir = temp_cache_dir("short");
+        let reg = "docker.io";
+        let svc = "registry.docker.io";
+        let scope = "repository:library/hello-world:pull";
+        let now = 1_700_000_000u64;
+
+        store_cached_token(&dir, reg, svc, scope, "tok123", Some(30), now);
+        assert!(!token_cache_path(&dir, reg, svc, scope).exists());
+        assert_eq!(cached_token(&dir, reg, svc, scope, now), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
