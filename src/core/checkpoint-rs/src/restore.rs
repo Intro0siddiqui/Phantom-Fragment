@@ -184,14 +184,24 @@ pub fn restore_bundle(bundle_dir: &Path) -> Result<i32> {
     restore_bundle_with_options(bundle_dir, &RestoreOptions::default())
 }
 
-/// Restores a checkpoint bundle with explicit [`RestoreOptions`] (e.g. PTY stdio binding).
-pub fn restore_bundle_with_options(bundle_dir: &Path, opts: &RestoreOptions) -> Result<i32> {
+/// Pre-loaded bundle state ready to be restored inside a forked child process.
+pub(crate) struct PreparedBundle {
+    pub(crate) snapshot: ProcessSnapshot,
+    pub(crate) resolved_pages: Option<Vec<u8>>,
+    pub(crate) pages_cstr: CString,
+    pub(crate) cwd_cstr: CString,
+    pub(crate) fd_blobs: BTreeMap<String, Vec<u8>>,
+    pub(crate) vdso_proxy_bytes: Option<Vec<u8>>,
+}
+
+/// Loads manifest, snapshot, delta pages, vDSO proxy, and special FD blobs
+/// before `SYS_fork` so post-fork child setup is minimal and deterministic.
+pub(crate) fn prepare_bundle_for_restore(
+    bundle_dir: &Path,
+    opts: &RestoreOptions,
+) -> Result<PreparedBundle> {
     let loaded = load_bundle_resolved(bundle_dir).context("load checkpoint bundle")?;
-    let resolved_pages_opt: Option<&[u8]> = if loaded.manifest.parent_bundle.is_some() {
-        Some(&loaded.pages)
-    } else {
-        None
-    };
+    let has_parent = loaded.manifest.parent_bundle.is_some();
 
     let mut vdso_proxy_bytes: Option<Vec<u8>> = None;
     if !loaded.manifest.kernel_release.is_empty() {
@@ -218,7 +228,6 @@ pub fn restore_bundle_with_options(bundle_dir: &Path, opts: &RestoreOptions) -> 
         CString::new(pages_path.to_string_lossy().as_bytes()).context("pages.img CString")?;
     let cwd_cstr = CString::new(loaded.snapshot.cwd.as_bytes()).context("cwd CString")?;
 
-    // Pre-load any special FD blobs before forking so child setup is minimal and deterministic.
     let fds_dir = bundle_dir.join(FDS_DIR);
     let mut fd_blobs = BTreeMap::<String, Vec<u8>>::new();
     for payload in loaded.snapshot.special_fds.values() {
@@ -262,6 +271,42 @@ pub fn restore_bundle_with_options(bundle_dir: &Path, opts: &RestoreOptions) -> 
             }
         }
     }
+
+    Ok(PreparedBundle {
+        snapshot: loaded.snapshot,
+        resolved_pages: if has_parent { Some(loaded.pages) } else { None },
+        pages_cstr,
+        cwd_cstr,
+        fd_blobs,
+        vdso_proxy_bytes,
+    })
+}
+
+/// Restores a pre-loaded bundle in the current (already-forked) child process.
+/// Never returns: jumps into `restorer.bin` on success or exits with code `99`.
+pub(crate) fn exec_prepared_restore(prep: &PreparedBundle, opts: &RestoreOptions) -> ! {
+    let res = restore_in_child(
+        &prep.snapshot,
+        &prep.pages_cstr,
+        prep.resolved_pages.as_deref(),
+        &prep.cwd_cstr,
+        &prep.fd_blobs,
+        prep.vdso_proxy_bytes.as_deref(),
+        opts,
+    );
+    if let Err(e) = res {
+        let msg = format!("checkpoint-rs restore_in_child failed: {e:#}\n");
+        unsafe {
+            libc::write(2, msg.as_ptr().cast(), msg.len());
+            libc::_exit(99);
+        }
+    }
+    unreachable!();
+}
+
+/// Restores a checkpoint bundle with explicit [`RestoreOptions`] (e.g. PTY stdio binding).
+pub fn restore_bundle_with_options(bundle_dir: &Path, opts: &RestoreOptions) -> Result<i32> {
+    let prep = prepare_bundle_for_restore(bundle_dir, opts)?;
 
     // Use raw SYS_fork so glibc's fork() wrapper does not re-register rseq in the child.
     let pid = unsafe { libc::syscall(libc::SYS_fork) as i32 };
@@ -336,23 +381,7 @@ pub fn restore_bundle_with_options(bundle_dir: &Path, opts: &RestoreOptions) -> 
         }
     }
 
-    let res = restore_in_child(
-        &loaded.snapshot,
-        &pages_cstr,
-        resolved_pages_opt,
-        &cwd_cstr,
-        &fd_blobs,
-        vdso_proxy_bytes.as_deref(),
-        opts,
-    );
-    if let Err(e) = res {
-        let msg = format!("checkpoint-rs restore_in_child failed: {e:#}\n");
-        unsafe {
-            libc::write(2, msg.as_ptr().cast(), msg.len());
-            libc::_exit(99);
-        }
-    }
-    unreachable!();
+    exec_prepared_restore(&prep, opts);
 }
 
 fn restore_in_child(

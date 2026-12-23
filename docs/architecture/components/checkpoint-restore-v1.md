@@ -86,16 +86,17 @@ Mapped into a non-colliding high virtual address range (`find_trampoline_addr`),
 
 ## 6. Completed Capabilities (Phase 1 + Phase 2 + Phase 3)
 
-**Verified live (31/31 tests in `checkpoint-rs`, 5/5 in `phantom daemon::warm::tests`, 4/4 in `phantom session::tests`):**
+**Verified live (33/33 tests in `checkpoint-rs`, 5/5 in `phantom daemon::warm::tests`, 4/4 in `phantom session::tests`):**
 - Single- and multi-threaded (`pthread_create`) rootless checkpoint -> `SIGKILL` -> disk restore -> synchronized `rt_sigreturn` (heap state, open regular files with seek offsets, RELRO GOT, custom `SIGUSR1` handlers, TLS `fs_base` + worker join).
 - Zero-patch `--leave-running` cure via `PTRACE_SINGLESTEP` fast path (both original and restored clone continue independently with zero `FOLL_FORCE` COW corruption).
 - Special FDs via `pidfd_getfd`: self-paired pipes with unread buffered bytes, unlinked `(deleted)` files with seek offsets, `memfd_create` descriptors, `eventfd`, `timerfd`, `epoll` (with exact `epoll_data.u64` watches), and TTY `termios`/`TIOCGWINSZ` state.
-- Network & IPC sockets (`net.rs`): `AF_UNIX` `SOCK_STREAM` and framed `SOCK_DGRAM` socketpairs with unread queue preservation, listening `AF_INET`/`AF_INET6` TCP sockets (`SO_REUSEADDR`/`SO_REUSEPORT` + `bind` + `listen`), and established TCP `TCP_REPAIR` capture (`capture_established_tcp`, using `TIOCOUTQ` for send-queue sizing and always resetting `TCP_REPAIR_QUEUE = 0` / `TCP_REPAIR = 0`), verified by `live_tcp_repair_capture_in_rootless_netns`.
+- Network & IPC sockets (`net.rs`): `AF_UNIX` `SOCK_STREAM` and framed `SOCK_DGRAM` socketpairs with unread queue preservation, listening `AF_INET`/`AF_INET6` TCP sockets (`SO_REUSEADDR`/`SO_REUSEPORT` + `bind` + `listen`), and established TCP `TCP_REPAIR` capture and restore (`capture_established_tcp` + `restore_tcp_repair_socket`: sets rewound `TCP_QUEUE_SEQ` before `bind`/`connect`, injects queue bytes after `connect` to avoid `EPIPE`/`EPERM`, and exits `TCP_REPAIR_QUEUE = 0` / `TCP_REPAIR = 0`), verified by `live_tcp_repair_capture_in_rootless_netns` and `live_tcp_repair_roundtrip_in_rootless_netns`.
 - Incremental dirty-page delta checkpoints (`checkpoint_pid_incremental` + `load_bundle_resolved` + `compact_bundle` + `--parent <bundle>`), writing only pages modified relative to the parent bundle and compacting delta chains into standalone bundles.
 - Rootless PID preservation (`--user-pid-ns` / `--preserve-pid <pid>`): unshares `CLONE_NEWUSER | CLONE_NEWPID`, writes `/proc/sys/kernel/ns_last_pid = target - 1` inside the new PID namespace's PID 1 helper, and forks the restored process at the exact target PID.
 - `phantom session checkpoint <name> [--leave-running] [--parent <bundle>]` and `phantom session restore <name> [--user-pid-ns] [--preserve-pid <pid>]` with `SessionState::Checkpointed`, overlay `upper` layer snapshotting, and detached `--internal-session-relay` (`daemon/relay.rs`) speaking the warm-daemon `Attach`/`Detach`/`Resize`/`Signal`/`ExecResponse` protocol for post-restore `phantom session attach`.
 - Sandbox re-confinement inside `restorer.zig` Step 7b via `RestoreOptions::sandbox` (plus `PR_SET_PDEATHSIG(SIGKILL)` on `ns_init` and closing unique `stdio_fds > 2` after `dup2`).
 
-**Future Extensions (Post-Phase 3):**
-- True `ppid` ownership and `setsid()` reconstruction inside a shared user+PID namespace (currently `tree.rs` discovers via `/proc/<pid>/task/<tid>/children` with `/proc` fallback, checkpoints `tree.json` + `proc_<pid>/`, and restores top-down with best-effort `setpgid` mapping).
-- Full established TCP `TCP_REPAIR` queue re-injection E2E round-trip on restore.
+- Multi-process tree restore (`tree.rs`) inside a single shared rootless `CLONE_NEWUSER | CLONE_NEWPID` namespace (`outer_wrapper` -> `ns_init` PID 1 reaper with `PR_SET_PDEATHSIG(SIGKILL)` -> recursive `root` -> `children`), reconstructing true `ppid` parent-child ownership, `setsid()`, and `setpgid()` before forking descendants, with ack-pipe-serialized `ns_last_pid` and explicit `report_wfd` closure prior to `exec_prepared_restore`; verified by `live_restore_process_tree_in_user_pid_ns`.
+
+**Remaining Optional Extensions (Post-Phase 3):**
+- `AF_INET6` `bind`/`connect` branch in `net::restore_tcp_repair_socket` and `TCP_REPAIR_OPTIONS` / `TCP_REPAIR_WINDOW` for non-loopback WAN connections with RFC 1323 options.

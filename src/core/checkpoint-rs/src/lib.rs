@@ -1400,4 +1400,187 @@ int main(int argc, char **argv) {
         unsafe { libc::waitpid(new_pid, &mut rst, 0) };
         let _ = std::fs::remove_dir_all(&bundle_dir);
     }
+
+    #[test]
+    fn live_tcp_repair_roundtrip_in_rootless_netns() {
+        if !ns::unprivileged_userns_available() {
+            return;
+        }
+        use nix::sched::{CloneFlags, unshare};
+        use nix::sys::socket::{
+            AddressFamily, Backlog, MsgFlags, SockFlag, SockProtocol, SockType, SockaddrIn, accept,
+            bind, connect, getsockname, listen, recv, send, setsockopt, socket, sockopt,
+        };
+        use nix::unistd::{Gid, Uid};
+        use std::collections::BTreeMap;
+        use std::net::{Ipv4Addr, SocketAddrV4};
+        use std::os::fd::AsRawFd;
+
+        let uid = Uid::current();
+        let gid = Gid::current();
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+
+        if pid == 0 {
+            let run = || -> anyhow::Result<()> {
+                unshare(CloneFlags::CLONE_NEWUSER | CloneFlags::CLONE_NEWNET)?;
+                fs::write("/proc/self/setgroups", "deny")?;
+                fs::write("/proc/self/uid_map", format!("0 {} 1\n", uid.as_raw()))?;
+                fs::write("/proc/self/gid_map", format!("0 {} 1\n", gid.as_raw()))?;
+
+                let ioctl_sock = socket(
+                    AddressFamily::Inet,
+                    SockType::Datagram,
+                    SockFlag::empty(),
+                    None,
+                )?;
+                let mut ifr: libc::ifreq = unsafe { std::mem::zeroed() };
+                ifr.ifr_name[0] = b'l' as libc::c_char;
+                ifr.ifr_name[1] = b'o' as libc::c_char;
+                assert_eq!(
+                    unsafe { libc::ioctl(ioctl_sock.as_raw_fd(), libc::SIOCGIFFLAGS, &mut ifr) },
+                    0
+                );
+                unsafe {
+                    ifr.ifr_ifru.ifru_flags |= (libc::IFF_UP | libc::IFF_RUNNING) as i16;
+                }
+                assert_eq!(
+                    unsafe { libc::ioctl(ioctl_sock.as_raw_fd(), libc::SIOCSIFFLAGS, &mut ifr) },
+                    0
+                );
+                drop(ioctl_sock);
+
+                let lfd = socket(
+                    AddressFamily::Inet,
+                    SockType::Stream,
+                    SockFlag::empty(),
+                    Some(SockProtocol::Tcp),
+                )?;
+                setsockopt(&lfd, sockopt::ReuseAddr, &true)?;
+                bind(
+                    lfd.as_raw_fd(),
+                    &SockaddrIn::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0)),
+                )?;
+                listen(&lfd, Backlog::new(4)?)?;
+                let port = getsockname::<nix::sys::socket::SockaddrStorage>(lfd.as_raw_fd())?
+                    .as_sockaddr_in()
+                    .unwrap()
+                    .port();
+
+                let cfd = socket(
+                    AddressFamily::Inet,
+                    SockType::Stream,
+                    SockFlag::empty(),
+                    Some(SockProtocol::Tcp),
+                )?;
+                connect(
+                    cfd.as_raw_fd(),
+                    &SockaddrIn::from(SocketAddrV4::new(Ipv4Addr::LOCALHOST, port)),
+                )?;
+                let sfd_raw = accept(lfd.as_raw_fd())?;
+
+                let payload = b"repair-roundtrip-ok-2026";
+                assert_eq!(send(sfd_raw, payload, MsgFlags::empty())?, payload.len());
+                std::thread::sleep(Duration::from_millis(20));
+
+                let my_pid = std::process::id() as i32;
+                let pidfd = fd_steal::PidFd::open(my_pid, 0)?;
+                let fds = vec![procfs::FdInfo {
+                    fd: cfd.as_raw_fd(),
+                    target: "socket:[0]".to_string(),
+                    pos: 0,
+                    flags: 0,
+                }];
+                let mut special_fds = BTreeMap::new();
+                let mut fd_blobs = BTreeMap::new();
+                net::capture_socket_fds(
+                    my_pid,
+                    &pidfd,
+                    &fds,
+                    true,
+                    &mut special_fds,
+                    &mut fd_blobs,
+                );
+
+                let saved = special_fds
+                    .get(&cfd.as_raw_fd())
+                    .expect("expected TcpRepairSocket capture");
+                let (
+                    domain,
+                    local_addr,
+                    local_port,
+                    remote_addr,
+                    remote_port,
+                    recv_seq,
+                    send_seq,
+                    recv_data,
+                    send_data,
+                ) = match saved {
+                    bundle::SavedFdPayload::TcpRepairSocket {
+                        domain,
+                        local_addr,
+                        local_port,
+                        remote_addr,
+                        remote_port,
+                        recv_seq,
+                        send_seq,
+                        recv_blob,
+                        send_blob,
+                    } => (
+                        *domain,
+                        local_addr.as_str(),
+                        *local_port,
+                        remote_addr.as_str(),
+                        *remote_port,
+                        *recv_seq,
+                        *send_seq,
+                        recv_blob
+                            .as_ref()
+                            .and_then(|n| fd_blobs.get(n).map(Vec::as_slice)),
+                        send_blob
+                            .as_ref()
+                            .and_then(|n| fd_blobs.get(n).map(Vec::as_slice)),
+                    ),
+                    other => panic!("unexpected payload: {other:?}"),
+                };
+
+                // Close originals so the exact 4-tuple can be restored cleanly.
+                drop(cfd);
+                unsafe { libc::close(sfd_raw) };
+                drop(lfd);
+
+                let restored = net::restore_tcp_repair_socket(
+                    domain,
+                    local_addr,
+                    local_port,
+                    remote_addr,
+                    remote_port,
+                    recv_seq,
+                    send_seq,
+                    recv_data,
+                    send_data,
+                )?;
+
+                let mut buf = [0u8; 64];
+                let n = recv(restored.as_raw_fd(), &mut buf, MsgFlags::MSG_DONTWAIT)?;
+                assert_eq!(&buf[..n], payload);
+                Ok(())
+            };
+            let code = match run() {
+                Ok(()) => 0,
+                Err(e) => {
+                    eprintln!("tcp_repair roundtrip netns test failed: {e:#}");
+                    1
+                }
+            };
+            unsafe { libc::_exit(code) };
+        }
+
+        let mut st = 0i32;
+        assert_eq!(unsafe { libc::waitpid(pid, &mut st, 0) }, pid);
+        assert!(
+            libc::WIFEXITED(st) && libc::WEXITSTATUS(st) == 0,
+            "child failed: wstatus={st:#x}"
+        );
+    }
 }
