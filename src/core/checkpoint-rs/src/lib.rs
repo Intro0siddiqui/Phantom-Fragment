@@ -1340,4 +1340,64 @@ int main(int argc, char **argv) {
             "child failed: wstatus={st:#x}"
         );
     }
+    #[test]
+    fn live_cross_kernel_vdso_proxy_restore() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::UnixStream;
+
+        let (mut parent_sock, mut child_sock) = UnixStream::pair().expect("socketpair");
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0);
+        if pid == 0 {
+            drop(parent_sock);
+            let mut val: u64 = 100;
+            let _ = child_sock.write_all(&val.to_le_bytes());
+            // Pause until checkpointed & restored.
+            let mut go = [0u8; 1];
+            let _ = child_sock.read_exact(&mut go);
+            val += 23;
+            let _ = child_sock.write_all(&val.to_le_bytes());
+            unsafe { libc::_exit(0) };
+        }
+        drop(child_sock);
+        let mut ready = [0u8; 8];
+        parent_sock.read_exact(&mut ready).expect("child ready");
+        assert_eq!(u64::from_le_bytes(ready), 100);
+
+        let bundle_dir =
+            std::env::temp_dir().join(format!("pf_cr_vdso_proxy_{}_{}", std::process::id(), pid));
+        let _ = std::fs::remove_dir_all(&bundle_dir);
+
+        let manifest = dump::checkpoint_pid(pid, &bundle_dir, false).expect("checkpoint_pid");
+        assert_eq!(manifest.pid, pid);
+
+        // Reap original killed child.
+        let mut st = 0i32;
+        unsafe { libc::waitpid(pid, &mut st, 0) };
+
+        // Spoof manifest.kernel_release to trigger the cross-kernel vDSO proxy path.
+        let mpath = bundle_dir.join(bundle::MANIFEST_FILE);
+        let mut m: bundle::CheckpointManifest =
+            serde_json::from_str(&std::fs::read_to_string(&mpath).unwrap()).unwrap();
+        m.kernel_release = "9.99.0-spoofed-vdso-test".to_string();
+        std::fs::write(&mpath, serde_json::to_string_pretty(&m).unwrap()).unwrap();
+
+        // Confirm saved proc.json contains vdso_symbols.
+        let loaded = bundle::load_bundle(&bundle_dir).unwrap();
+        assert!(
+            loaded.snapshot.vdso_symbols.is_some(),
+            "checkpoint should capture vdso_symbols"
+        );
+
+        let new_pid =
+            restore::restore_bundle_with_options(&bundle_dir, &restore::RestoreOptions::default())
+                .expect("restore via cross-kernel vDSO proxy");
+        assert!(new_pid > 0);
+
+        // Release restored child and wait for clean exit.
+        let _ = unsafe { libc::kill(new_pid, libc::SIGKILL) };
+        let mut rst = 0i32;
+        unsafe { libc::waitpid(new_pid, &mut rst, 0) };
+        let _ = std::fs::remove_dir_all(&bundle_dir);
+    }
 }

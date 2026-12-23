@@ -305,29 +305,50 @@ pub fn build_vdso_proxy_page(
     host_vdso_base: u64,
     host_symbols: &VdsoSymbolMap,
 ) -> Result<VdsoProxyPage> {
-    let mut bytes = vec![0xccu8; VDSO_PROXY_PAGE_SIZE];
-    let mut patched_count = 0usize;
-    let mut missing_on_host = Vec::new();
-
     // Sort by offset to detect overlapping stubs deterministically.
     let mut entries: Vec<(&String, &u64)> = saved_symbols.offsets.iter().collect();
     entries.sort_by_key(|(_, off)| **off);
 
+    // Linux 6.x [vdso] mappings are often 8 KiB+; size the proxy page to fit the highest stub.
+    let mut page_len = VDSO_PROXY_PAGE_SIZE;
+    for &(name, &saved_off) in &entries {
+        if host_symbols.offsets.contains_key(name) {
+            let end = usize::try_from(saved_off)
+                .context("saved vDSO offset overflow")?
+                .checked_add(VDSO_TRAMPOLINE_STUB_LEN)
+                .context("vDSO stub offset overflow")?;
+            if end > page_len {
+                page_len = end.next_multiple_of(VDSO_PROXY_PAGE_SIZE);
+            }
+        }
+    }
+
+    let mut bytes = vec![0xccu8; page_len];
+    let mut patched_count = 0usize;
+    let mut missing_on_host = Vec::new();
+
     let mut last_end = 0usize;
+    let mut last_stub: Option<(usize, u64)> = None;
     for (name, &saved_off) in entries {
         let Some(&host_off) = host_symbols.offsets.get(name) else {
             missing_on_host.push(name.clone());
             continue;
         };
         let off = usize::try_from(saved_off).context("saved vDSO offset overflow")?;
+        let target = host_vdso_base.wrapping_add(host_off);
+        // Linux vDSO exports weak/strong aliases (e.g. `gettimeofday` and `__vdso_gettimeofday`)
+        // at the exact same offset; emit the trampoline once per unique (offset, target).
+        if last_stub == Some((off, target)) {
+            continue;
+        }
         if off < last_end {
             bail!(
                 "overlapping vDSO proxy stub for '{name}' at {off:#x} (previous stub ended at {last_end:#x})"
             );
         }
-        let target = host_vdso_base.wrapping_add(host_off);
         write_abs_jmp_stub(&mut bytes, off, target)?;
         last_end = off + VDSO_TRAMPOLINE_STUB_LEN;
+        last_stub = Some((off, target));
         patched_count += 1;
     }
 

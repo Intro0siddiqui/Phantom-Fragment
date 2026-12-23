@@ -1,7 +1,7 @@
 # Rootless Checkpoint / Restore Architecture (Rung 2 — Zero-CRIU)
 
 **Crate:** `src/core/checkpoint-rs`  
-**CLI:** `phantom session checkpoint <name> [--leave-running] [--parent <bundle>]` / `phantom session restore <name> [--user-pid-ns] [--preserve-pid <pid>]`  
+**CLI:** `phantom session checkpoint <name> [--leave-running] [--parent <bundle>] [--tree]` / `phantom session restore <name> [--user-pid-ns] [--preserve-pid <pid>] [--tree]` / `phantom session compact <name>`  
 **Target:** Linux `x86_64` (kernel 5.6+ for `pidfd_getfd`, rootless, zero host `CAP_SYS_ADMIN`, zero CRIU dependency)
 
 ---
@@ -58,8 +58,8 @@ Six subtle `x86_64` Linux kernel behaviors had to be handled explicitly for reli
 
 Stored at `~/.phantom/checkpoints/<session_name>/`:
 
-- `manifest.json` — schema version, `pid`, `arch`, `kernel_release` (checked on restore for vDSO ABI safety), optional `parent_bundle` path for incremental delta chains, timestamps, and counts.
-- `proc.json` — main thread `RestorerRegs` (216 B `user_regs_struct`), `xstate`, `sigmask`, `ParasiteOutput`, per-thread `ThreadSnapshot` list (every TID's regs, `xstate`, `sigmask`, `fs_base`/`gs_base`, `clear_child_tid`), VMA table + backing file paths, sparse `RestorerPageRun` index, FD table + `SavedFdPayload` descriptors (`Regular`, `Memfd`, `DeletedFile`, `Pipe`, `EventFd`, `TimerFd`, `Epoll`, `UnixSocketPair`, `ListeningSocket`, `TcpRepairSocket`, `Tty`), and `cwd`.
+- `manifest.json` — schema version, `pid`, `arch`, `kernel_release` (used to trigger the cross-kernel vDSO proxy trampoline on mismatch), optional `parent_bundle` path for incremental delta chains, timestamps, and counts.
+- `proc.json` — main thread `RestorerRegs` (216 B `user_regs_struct`), `xstate`, `sigmask`, `ParasiteOutput`, per-thread `ThreadSnapshot` list (every TID's regs, `xstate`, `sigmask`, `fs_base`/`gs_base`, `clear_child_tid`), VMA table + backing file paths, sparse `RestorerPageRun` index, FD table + `SavedFdPayload` descriptors (`Regular`, `Memfd`, `DeletedFile`, `Pipe`, `EventFd`, `TimerFd`, `Epoll`, `UnixSocketPair`, `ListeningSocket`, `TcpRepairSocket`, `Tty`), optional `vdso_symbols` (`VdsoSymbolMap` for cross-kernel proxy restoration), and `cwd`.
 - `pages.img` — contiguous binary image of resident non-zero/dirty 4 KiB pages (or only pages modified relative to `parent_bundle` for incremental checkpoints).
 - `fds/` — captured payloads for `memfd`s (`memfd_<fd>.bin`), unlinked `(deleted)` files (`deleted_<fd>.bin`), unread pipe buffers (`pipe_<inode>.bin`), and unread `AF_UNIX` stream/datagram socket queues.
 - `upper/` — snapshot of the session's isolated overlay upper layer (`~/.phantom/layers/session-<name>/upper`).
@@ -86,7 +86,7 @@ Mapped into a non-colliding high virtual address range (`find_trampoline_addr`),
 
 ## 6. Completed Capabilities (Phase 1 + Phase 2 + Phase 3)
 
-**Verified live (26/26 tests in `checkpoint-rs`, 4/4 in `phantom session::tests`):**
+**Verified live (31/31 tests in `checkpoint-rs`, 5/5 in `phantom daemon::warm::tests`, 4/4 in `phantom session::tests`):**
 - Single- and multi-threaded (`pthread_create`) rootless checkpoint -> `SIGKILL` -> disk restore -> synchronized `rt_sigreturn` (heap state, open regular files with seek offsets, RELRO GOT, custom `SIGUSR1` handlers, TLS `fs_base` + worker join).
 - Zero-patch `--leave-running` cure via `PTRACE_SINGLESTEP` fast path (both original and restored clone continue independently with zero `FOLL_FORCE` COW corruption).
 - Special FDs via `pidfd_getfd`: self-paired pipes with unread buffered bytes, unlinked `(deleted)` files with seek offsets, `memfd_create` descriptors, `eventfd`, `timerfd`, `epoll` (with exact `epoll_data.u64` watches), and TTY `termios`/`TIOCGWINSZ` state.
@@ -97,5 +97,5 @@ Mapped into a non-colliding high virtual address range (`find_trampoline_addr`),
 - Sandbox re-confinement inside `restorer.zig` Step 7b via `RestoreOptions::sandbox` (plus `PR_SET_PDEATHSIG(SIGKILL)` on `ns_init` and closing unique `stdio_fds > 2` after `dup2`).
 
 **Future Extensions (Post-Phase 3):**
-- Multi-process tree dump & restore (`fork` children + shared PGID/SID reconstruction).
-- Cross-kernel vDSO proxy trampoline (currently guarded by `uname -r` equality check).
+- True `ppid` ownership and `setsid()` reconstruction inside a shared user+PID namespace (currently `tree.rs` discovers via `/proc/<pid>/task/<tid>/children` with `/proc` fallback, checkpoints `tree.json` + `proc_<pid>/`, and restores top-down with best-effort `setpgid` mapping).
+- Full established TCP `TCP_REPAIR` queue re-injection E2E round-trip on restore.

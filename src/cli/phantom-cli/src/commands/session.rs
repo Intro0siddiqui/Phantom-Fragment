@@ -60,6 +60,9 @@ pub enum SessionCommands {
         /// Parent checkpoint bundle directory for an incremental delta checkpoint
         #[arg(long)]
         parent: Option<std::path::PathBuf>,
+        /// Checkpoint the full descendant fork process tree (writes tree.json + proc_<pid>/)
+        #[arg(long)]
+        tree: bool,
     },
     /// Restore a checkpointed session from disk
     Restore {
@@ -71,6 +74,14 @@ pub enum SessionCommands {
         /// Preserve an exact target PID (> 1) inside a fresh rootless user+PID namespace
         #[arg(long)]
         preserve_pid: Option<i32>,
+        /// Restore a multi-process checkpoint tree saved with `--tree`
+        #[arg(long)]
+        tree: bool,
+    },
+    /// Compact an incremental checkpoint delta chain into a standalone bundle
+    Compact {
+        /// Name of the checkpointed session whose bundle should be compacted
+        name: String,
     },
 }
 
@@ -93,12 +104,15 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
             name,
             leave_running,
             parent,
-        } => checkpoint(&name, leave_running, parent.as_deref()),
+            tree,
+        } => checkpoint(&name, leave_running, parent.as_deref(), tree),
         SessionCommands::Restore {
             name,
             user_pid_ns,
             preserve_pid,
-        } => restore(&name, user_pid_ns, preserve_pid),
+            tree,
+        } => restore(&name, user_pid_ns, preserve_pid, tree),
+        SessionCommands::Compact { name } => compact(&name),
     }
 }
 
@@ -401,7 +415,12 @@ fn copy_dir_recursive(src: &std::path::Path, dst: &std::path::Path) -> Result<()
     Ok(())
 }
 
-pub fn checkpoint(name: &str, leave_running: bool, parent: Option<&std::path::Path>) -> Result<()> {
+pub fn checkpoint(
+    name: &str,
+    leave_running: bool,
+    parent: Option<&std::path::Path>,
+    tree: bool,
+) -> Result<()> {
     SessionStore::validate_name(name)?;
 
     let store = SessionStore::new();
@@ -443,6 +462,41 @@ pub fn checkpoint(name: &str, leave_running: bool, parent: Option<&std::path::Pa
             .context("snapshot session overlay upper layer")?;
     }
 
+    if tree {
+        if parent.is_some() {
+            anyhow::bail!("--parent cannot be combined with --tree");
+        }
+        let tree_manifest = checkpoint_rs::tree::checkpoint_process_tree(
+            meta.command_pid as i32,
+            &ckpt_dir,
+            leave_running,
+        )
+        .with_context(|| format!("checkpoint process tree for session '{}'", name))?;
+        if !leave_running {
+            let pool_path = pool_dir(&meta.image);
+            if let Ok(mut pool) = FragmentPool::load_from_path(&pool_path) {
+                let _ = pool.release_session_pid(meta.daemon_pid, name);
+            }
+        }
+        store
+            .update(name, |m| {
+                m.checkpoint_dir = Some(ckpt_dir.clone());
+                if !leave_running {
+                    m.state = SessionState::Checkpointed;
+                    m.command_pid = 0;
+                }
+            })
+            .context("save checkpointed session metadata")?;
+        println!(
+            "Session '{}' tree checkpointed to {} ({} processes{})",
+            name,
+            ckpt_dir.display(),
+            tree_manifest.process_count,
+            if leave_running { ", left running" } else { "" },
+        );
+        return Ok(());
+    }
+
     let manifest = checkpoint_rs::dump::checkpoint_pid_incremental(
         meta.command_pid as i32,
         &ckpt_dir,
@@ -479,7 +533,12 @@ pub fn checkpoint(name: &str, leave_running: bool, parent: Option<&std::path::Pa
     Ok(())
 }
 
-pub fn restore(name: &str, use_user_pid_ns: bool, preserve_pid: Option<i32>) -> Result<()> {
+pub fn restore(
+    name: &str,
+    use_user_pid_ns: bool,
+    preserve_pid: Option<i32>,
+    tree: bool,
+) -> Result<()> {
     SessionStore::validate_name(name)?;
 
     let paths = crate::config::PhantomPaths::new();
@@ -490,6 +549,33 @@ pub fn restore(name: &str, use_user_pid_ns: bool, preserve_pid: Option<i32>) -> 
         .as_ref()
         .and_then(|m| m.checkpoint_dir.clone())
         .unwrap_or_else(|| paths.checkpoints().join(name));
+
+    if tree {
+        let opts = checkpoint_rs::restore::RestoreOptions {
+            use_user_pid_ns: use_user_pid_ns || preserve_pid.is_some(),
+            preserve_pid,
+            ..Default::default()
+        };
+        let restored =
+            checkpoint_rs::tree::restore_process_tree(&ckpt_dir, &opts).with_context(|| {
+                format!(
+                    "restore process tree '{}' from {}",
+                    name,
+                    ckpt_dir.display()
+                )
+            })?;
+        for w in &restored.warnings {
+            crate::ui::warn(w);
+        }
+        println!(
+            "Session '{}' tree restored from {} (root pid {}, {} processes)",
+            name,
+            ckpt_dir.display(),
+            restored.root_pid,
+            restored.pid_map.len(),
+        );
+        return Ok(());
+    }
 
     if !ckpt_dir.join(checkpoint_rs::bundle::MANIFEST_FILE).exists() {
         anyhow::bail!(
@@ -535,6 +621,66 @@ pub fn restore(name: &str, use_user_pid_ns: bool, preserve_pid: Option<i32>) -> 
         name,
         ckpt_dir.display(),
         restored_pid
+    );
+    Ok(())
+}
+
+pub fn compact(name: &str) -> Result<()> {
+    SessionStore::validate_name(name)?;
+
+    let paths = crate::config::PhantomPaths::new();
+    let store = SessionStore::new();
+    let meta_opt = store.load(name)?;
+    let ckpt_dir = meta_opt
+        .as_ref()
+        .and_then(|m| m.checkpoint_dir.clone())
+        .unwrap_or_else(|| paths.checkpoints().join(name));
+
+    if !ckpt_dir.join(checkpoint_rs::bundle::MANIFEST_FILE).exists() {
+        anyhow::bail!(
+            "No checkpoint bundle found for session '{}' at {}",
+            name,
+            ckpt_dir.display()
+        );
+    }
+
+    let tmp_dir = ckpt_dir.with_extension("compacting");
+    if tmp_dir.exists() {
+        std::fs::remove_dir_all(&tmp_dir)
+            .with_context(|| format!("remove stale {}", tmp_dir.display()))?;
+    }
+
+    let manifest = checkpoint_rs::bundle::compact_bundle(&ckpt_dir, &tmp_dir)
+        .with_context(|| format!("compact checkpoint bundle {}", ckpt_dir.display()))?;
+
+    let saved_upper = ckpt_dir.join("upper");
+    if saved_upper.exists() {
+        copy_dir_recursive(&saved_upper, &tmp_dir.join("upper"))
+            .context("preserve overlay upper layer during compact")?;
+    }
+
+    let backup_dir = ckpt_dir.with_extension("old");
+    if backup_dir.exists() {
+        std::fs::remove_dir_all(&backup_dir)
+            .with_context(|| format!("remove stale {}", backup_dir.display()))?;
+    }
+    std::fs::rename(&ckpt_dir, &backup_dir)
+        .with_context(|| format!("move old bundle {} aside", ckpt_dir.display()))?;
+    if let Err(err) = std::fs::rename(&tmp_dir, &ckpt_dir) {
+        let _ = std::fs::rename(&backup_dir, &ckpt_dir);
+        return Err(err)
+            .with_context(|| format!("install compacted bundle at {}", ckpt_dir.display()));
+    }
+    std::fs::remove_dir_all(&backup_dir)
+        .with_context(|| format!("remove backup {}", backup_dir.display()))?;
+
+    println!(
+        "Session '{}' compacted at {} ({} VMAs, {:.1} KiB pages, {} FDs)",
+        name,
+        ckpt_dir.display(),
+        manifest.vma_count,
+        manifest.pages_len as f64 / 1024.0,
+        manifest.fd_count,
     );
     Ok(())
 }

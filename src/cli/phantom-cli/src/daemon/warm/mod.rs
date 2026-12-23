@@ -54,7 +54,9 @@ use libc;
 mod client;
 mod handlers;
 mod mother;
+#[deny(unsafe_code)]
 mod protocol;
+mod relay_loop;
 mod state;
 
 pub use client::*;

@@ -1,0 +1,334 @@
+//! Attached PTY drainer, mother waiter, and client relay loops.
+
+use super::*;
+
+pub(super) fn pty_drainer_loop(
+    state: Arc<DaemonState>,
+    session_name: String,
+    pty_master: Arc<OwnedFd>,
+    ring_buffer: Arc<Mutex<RingBuffer>>,
+) {
+    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+    use std::os::unix::io::AsFd;
+
+    let mut buf = [0u8; 4096];
+    loop {
+        if !state.running.load(Ordering::SeqCst) {
+            break;
+        }
+        let mut pfds = [PollFd::new(pty_master.as_fd(), PollFlags::POLLIN)];
+        let ret = match poll(&mut pfds, PollTimeout::from(100u16)) {
+            Ok(n) => n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+        };
+
+        {
+            let session_guard = state.active_sessions.lock().unwrap();
+            if !session_guard.contains_key(&session_name) {
+                break;
+            }
+        }
+
+        if ret > 0
+            && pfds[0]
+                .revents()
+                .is_some_and(|r| r.contains(PollFlags::POLLIN))
+        {
+            let mut eof = false;
+            loop {
+                match nix::unistd::read(pty_master.as_ref(), &mut buf) {
+                    Ok(0) => {
+                        eof = true;
+                        break;
+                    }
+                    Ok(n) => {
+                        let data = &buf[..n];
+                        ring_buffer.lock().unwrap().push(data);
+
+                        let mut session_guard = state.active_sessions.lock().unwrap();
+                        if let Some(session) = session_guard.get_mut(&session_name)
+                            && let Some(ref mut relay) = session.client_relay
+                        {
+                            let _ = relay.write_all(data);
+                        }
+                    }
+                    Err(nix::errno::Errno::EAGAIN) => break,
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(nix::errno::Errno::EIO) => {
+                        eof = true;
+                        break;
+                    }
+                    Err(_) => break,
+                }
+            }
+            if eof {
+                break;
+            }
+        }
+
+        if ret > 0
+            && pfds[0]
+                .revents()
+                .is_some_and(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
+        {
+            break;
+        }
+    }
+}
+
+/// Reap a session mother, killing it only if it ignores the closed channel.
+///
+/// The mother owns the session's mount namespace, so its exit is the point at
+/// which the overlay no longer pins the layer's work directory.
+pub(super) fn reap_mother(mother: Pid) {
+    for _ in 0..100 {
+        match nix::sys::wait::waitpid(mother, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
+            Ok(nix::sys::wait::WaitStatus::StillAlive) => {
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            // Reaped, or already gone (ECHILD).
+            _ => return,
+        }
+    }
+    let _ = kill(mother, Signal::SIGKILL);
+    let _ = nix::sys::wait::waitpid(mother, None);
+}
+
+pub(super) fn mother_waiter_loop(
+    state: Arc<DaemonState>,
+    session_name: String,
+    mut mother_stream: UnixStream,
+) {
+    let final_resp = match read_message(&mut mother_stream) {
+        Ok(msg) => parse_exec_response(&msg.payload).ok(),
+        Err(_) => None,
+    };
+
+    let exit_code = final_resp.map(|r| r.exit_code).unwrap_or(127);
+
+    let session_opt = {
+        let mut session_guard = state.active_sessions.lock().unwrap();
+        if let Some(session) = session_guard.get_mut(&session_name) {
+            session.exit_code = Some(exit_code);
+            if let Some(tx) = session.exit_tx.take() {
+                let _ = tx.try_send(exit_code);
+            }
+        }
+        session_guard.remove(&session_name)
+    };
+
+    // The mother holds this session's overlay mount. Close the protocol
+    // channel, then reap it: the layer below cannot be deleted while the
+    // mount still pins its work directory.
+    drop(mother_stream);
+    if let Some(session) = session_opt {
+        if let Some(cgroup) = session.mother_cgroup {
+            let _ = cgroup.destroy();
+        }
+        reap_mother(session.mother_pid);
+    }
+
+    let _ = SessionStore::set_dead(&session_name, exit_code);
+
+    // The command is gone, so is the reason to keep its writable layer. The
+    // namespace that held the mount died with the mother; only host files
+    // remain and they belong to nobody now.
+    crate::layer::remove(&crate::layer::session_layer_dir(
+        &state.config.layers_path,
+        &session_name,
+    ));
+
+    let pool_path = crate::fragment_pool::pool_dir(&state.config.image);
+    if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
+        let _ = pool.release_session_pid(std::process::id(), &session_name);
+    }
+}
+
+pub(super) fn run_attached_client_relay(
+    state: &Arc<DaemonState>,
+    stream: &mut UnixStream,
+    session_name: &str,
+) -> Result<()> {
+    let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel::<i32>(1);
+    let (pty_master, command_pid, command_pid_is_host, already_exited) = {
+        let mut session_guard = state.active_sessions.lock().unwrap();
+        let Some(s) = session_guard.get_mut(session_name) else {
+            if let Ok(Some(meta)) = SessionStore::load_meta(session_name)
+                && let Some(code) = meta.exit_code
+            {
+                send_response(
+                    stream,
+                    MessageType::ExecResponse,
+                    &ExecResponse {
+                        exit_code: code,
+                        pid: meta.command_pid,
+                        error: None,
+                    },
+                )?;
+                return Ok(());
+            }
+            anyhow::bail!("Session gone");
+        };
+        let exited = s.exit_code;
+        if exited.is_none() {
+            s.exit_tx = Some(exit_tx);
+        }
+        (
+            Arc::clone(&s.pty_master),
+            s.command_pid,
+            s.command_pid_is_host,
+            exited,
+        )
+    };
+    if let Some(code) = already_exited {
+        send_response(
+            stream,
+            MessageType::ExecResponse,
+            &ExecResponse {
+                exit_code: code,
+                pid: command_pid,
+                error: None,
+            },
+        )?;
+        return Ok(());
+    }
+    let master_fd = pty_master.as_raw_fd();
+
+    loop {
+        if !state.running.load(Ordering::SeqCst) {
+            break;
+        }
+        match exit_rx.try_recv() {
+            Ok(code) => {
+                send_response(
+                    stream,
+                    MessageType::ExecResponse,
+                    &ExecResponse {
+                        exit_code: code,
+                        pid: command_pid,
+                        error: None,
+                    },
+                )?;
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                let maybe_code = {
+                    let session_guard = state.active_sessions.lock().unwrap();
+                    session_guard.get(session_name).and_then(|s| s.exit_code)
+                }
+                .or_else(|| {
+                    SessionStore::load_meta(session_name)
+                        .ok()
+                        .flatten()
+                        .and_then(|m| m.exit_code)
+                });
+                if let Some(code) = maybe_code {
+                    send_response(
+                        stream,
+                        MessageType::ExecResponse,
+                        &ExecResponse {
+                            exit_code: code,
+                            pid: command_pid,
+                            error: None,
+                        },
+                    )?;
+                }
+                break;
+            }
+            Err(std::sync::mpsc::TryRecvError::Empty) => {}
+        }
+
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        use std::os::unix::io::AsFd;
+
+        let mut pfds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
+
+        let ret = match poll(&mut pfds, PollTimeout::from(100u16)) {
+            Ok(n) => n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+        };
+        let revents = pfds[0].revents().unwrap_or(PollFlags::empty());
+
+        if ret > 0 && revents.contains(PollFlags::POLLIN) {
+            let mut fds = Vec::new();
+            match read_message_with_fds(stream, &mut fds) {
+                Ok(msg) => match msg.msg_type {
+                    MessageType::Resize => {
+                        close_fds(&fds);
+                        if msg.payload.len() >= 4 {
+                            let rows = u16::from_le_bytes([msg.payload[0], msg.payload[1]]);
+                            let cols = u16::from_le_bytes([msg.payload[2], msg.payload[3]]);
+                            let _ = kernel_rs::tty_set_winsize(master_fd, rows, cols);
+                            if command_pid_is_host && command_pid > 0 {
+                                let _ = kill(Pid::from_raw(command_pid as i32), Signal::SIGWINCH);
+                            }
+                        }
+                    }
+                    MessageType::Signal => {
+                        close_fds(&fds);
+                        if let Some(&signo) = msg.payload.first()
+                            && command_pid_is_host
+                            && command_pid > 0
+                            && let Ok(sig) = Signal::try_from(signo as i32)
+                        {
+                            let _ = kill(Pid::from_raw(command_pid as i32), sig);
+                        }
+                    }
+                    MessageType::Detach => {
+                        close_fds(&fds);
+                        break;
+                    }
+                    _ => {
+                        close_fds(&fds);
+                    }
+                },
+                Err(_) => {
+                    close_fds(&fds);
+                    break;
+                }
+            }
+        }
+
+        // Check if relay stream has incoming data from client to master
+        {
+            let mut session_guard = state.active_sessions.lock().unwrap();
+            if let Some(session) = session_guard.get_mut(session_name)
+                && let Some(ref mut relay) = session.client_relay
+            {
+                let mut inbuf = [0u8; 1024];
+                match relay.read(&mut inbuf) {
+                    Ok(0) => break,
+                    Ok(n) => {
+                        let _ = nix::unistd::write(
+                            unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) },
+                            &inbuf[..n],
+                        );
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(_) => break,
+                }
+            }
+        }
+
+        if ret > 0 && revents.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+            break;
+        }
+    }
+
+    {
+        let mut session_guard = state.active_sessions.lock().unwrap();
+        if let Some(session) = session_guard.get_mut(session_name) {
+            session.is_attached = false;
+            session.client_relay = None;
+            session.exit_tx = None;
+            session.last_detached = Some(Instant::now());
+            if session.exit_code.is_none() {
+                let _ = SessionStore::update_state(session_name, SessionState::Detached);
+            }
+        }
+    }
+
+    Ok(())
+}

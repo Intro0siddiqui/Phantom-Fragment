@@ -407,4 +407,61 @@ mod tests {
         let _ = waitpid(Pid::from_raw(parent_pid), None);
         let _ = fs::remove_dir_all(&tree_dir);
     }
+    #[test]
+    fn live_restore_process_tree_and_pgid_map() {
+        let (rfd, wfd) = pipe().expect("pipe");
+        let parent_pid = match unsafe { fork() }.expect("fork parent") {
+            ForkResult::Child => {
+                drop(rfd);
+                let gpid = match unsafe { fork() }.expect("fork grandchild") {
+                    ForkResult::Child => {
+                        drop(wfd);
+                        loop {
+                            unsafe { libc::pause() };
+                        }
+                    }
+                    ForkResult::Parent { child } => child.as_raw(),
+                };
+                let _ = write(wfd.as_fd(), &gpid.to_ne_bytes());
+                drop(wfd);
+                loop {
+                    unsafe { libc::pause() };
+                }
+            }
+            ForkResult::Parent { child } => {
+                drop(wfd);
+                child.as_raw()
+            }
+        };
+
+        let mut buf = [0u8; 4];
+        assert_eq!(read(rfd.as_fd(), &mut buf).expect("read gpid"), 4);
+        let grandchild_pid = i32::from_ne_bytes(buf);
+        drop(rfd);
+
+        let tree_dir = std::env::temp_dir().join(format!(
+            "pf_cr_tree_restore_{}_{}",
+            std::process::id(),
+            parent_pid
+        ));
+        let _ = fs::remove_dir_all(&tree_dir);
+
+        let manifest =
+            checkpoint_process_tree(parent_pid, &tree_dir, false).expect("checkpoint tree");
+        let _ = kill(Pid::from_raw(grandchild_pid), Signal::SIGKILL);
+        let _ = waitpid(Pid::from_raw(parent_pid), None);
+
+        let restored = restore_process_tree(&tree_dir, &RestoreOptions::default())
+            .expect("restore_process_tree");
+        assert_eq!(restored.pid_map.len(), manifest.process_count);
+        assert!(restored.pid_map.contains_key(&parent_pid));
+        assert!(restored.pid_map.contains_key(&grandchild_pid));
+
+        for &new_pid in restored.pid_map.values() {
+            assert!(new_pid > 0);
+            let _ = kill(Pid::from_raw(new_pid), Signal::SIGKILL);
+            let _ = waitpid(Pid::from_raw(new_pid), None);
+        }
+        let _ = fs::remove_dir_all(&tree_dir);
+    }
 }
