@@ -95,15 +95,131 @@ pub(super) fn reap_mother(mother: Pid) {
     let _ = nix::sys::wait::waitpid(mother, None);
 }
 
+/// Pure decision helper for session restart policy evaluation.
+pub(super) fn should_restart_session(
+    policy: crate::healthcheck::RestartPolicy,
+    exit_code: i32,
+    daemon_running: bool,
+) -> Option<Duration> {
+    if policy.should_restart(exit_code, !daemon_running) {
+        Some(Duration::from_secs(1))
+    } else {
+        None
+    }
+}
+
+/// Active healthcheck supervisor thread for a running session.
+///
+/// Checks both host PID liveness (when available) and the configured probe
+/// command with a hard timeout. After `retries` consecutive failures, signals
+/// the session mother with SIGTERM so the restart policy can intervene.
+pub(super) fn session_healthcheck_loop(
+    state: Arc<DaemonState>,
+    session_name: String,
+    cfg: crate::healthcheck::HealthcheckConfig,
+) {
+    let interval = Duration::from_secs(cfg.interval_secs.max(1));
+    let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
+    let threshold = cfg.retries.max(1);
+    let mut consecutive_failures: u32 = 0;
+
+    loop {
+        let mut waited = Duration::ZERO;
+        let step = Duration::from_millis(250);
+        while waited < interval {
+            if !state.running.load(Ordering::SeqCst) {
+                return;
+            }
+            let alive = state
+                .active_sessions
+                .lock()
+                .unwrap()
+                .contains_key(&session_name);
+            if !alive {
+                return;
+            }
+            let sleep_for = (interval - waited).min(step);
+            std::thread::sleep(sleep_for);
+            waited += sleep_for;
+        }
+
+        let (command_pid, command_pid_is_host, mother_pid, is_frozen) = {
+            let guard = state.active_sessions.lock().unwrap();
+            let Some(session) = guard.get(&session_name) else {
+                return;
+            };
+            (
+                session.command_pid,
+                session.command_pid_is_host,
+                session.mother_pid,
+                session.is_frozen,
+            )
+        };
+        if is_frozen {
+            continue;
+        }
+
+        let pid_ok = !command_pid_is_host || crate::healthcheck::is_pid_alive(command_pid);
+        let probe_ok = pid_ok && crate::healthcheck::run_probe_with_timeout(&cfg.test, timeout);
+
+        if probe_ok {
+            consecutive_failures = 0;
+        } else {
+            consecutive_failures = consecutive_failures.saturating_add(1);
+            log::warn!(
+                "session '{}' healthcheck failed ({}/{})",
+                session_name,
+                consecutive_failures,
+                threshold
+            );
+            if consecutive_failures >= threshold {
+                log::warn!(
+                    "session '{}' exceeded healthcheck retry threshold; signaling mother {:?}",
+                    session_name,
+                    mother_pid
+                );
+                let _ = kill(mother_pid, Signal::SIGTERM);
+                return;
+            }
+        }
+    }
+}
+
 pub(super) fn mother_waiter_loop(
     state: Arc<DaemonState>,
     session_name: String,
     mut mother_stream: UnixStream,
 ) {
-    let final_resp = match read_message(&mut mother_stream) {
-        Ok(msg) => parse_exec_response(&msg.payload).ok(),
-        Err(_) => None,
+    let pending_map = state
+        .active_sessions
+        .lock()
+        .unwrap()
+        .get(&session_name)
+        .map(|s| Arc::clone(&s.session_exec_pending));
+
+    let final_resp = loop {
+        match read_message(&mut mother_stream) {
+            Ok(msg) => match parse_exec_response_with_id(&msg.payload) {
+                Ok((resp, Some(req_id))) => {
+                    if let Some(ref map) = pending_map
+                        && let Some(tx) = map.lock().unwrap().remove(&req_id)
+                    {
+                        let _ = tx.try_send(resp);
+                        continue;
+                    }
+                    break Some(resp);
+                }
+                Ok((resp, None)) => break Some(resp),
+                Err(_) => break None,
+            },
+            Err(_) => break None,
+        }
     };
+
+    // Fail any in-flight sibling SessionExec callers if the mother exited.
+    if let Some(ref map) = pending_map {
+        map.lock().unwrap().clear();
+    }
 
     let exit_code = final_resp.map(|r| r.exit_code).unwrap_or(127);
 
@@ -127,6 +243,29 @@ pub(super) fn mother_waiter_loop(
             let _ = cgroup.destroy();
         }
         reap_mother(session.mother_pid);
+    }
+
+    if let Ok(Some(meta)) = SessionStore::load_meta(&session_name)
+        && should_restart_session(
+            meta.restart_policy,
+            exit_code,
+            state.running.load(Ordering::SeqCst),
+        )
+        .is_some()
+    {
+        let backoff = crate::healthcheck::RestartPolicy::backoff_duration(meta.restart_count);
+        let next_count = meta.restart_count.saturating_add(1);
+        log::info!(
+            "session '{}' exited with {}; restart policy {:?} scheduled (attempt {}, backoff {:?})",
+            session_name,
+            exit_code,
+            meta.restart_policy,
+            next_count,
+            backoff
+        );
+        let _ = SessionStore::new().update(&session_name, |m| {
+            m.restart_count = m.restart_count.saturating_add(1);
+        });
     }
 
     let _ = SessionStore::set_dead(&session_name, exit_code);

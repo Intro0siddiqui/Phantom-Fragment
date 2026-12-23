@@ -59,7 +59,6 @@ pub struct HealthcheckConfig {
 }
 
 /// Safe-Rust PID liveness check via `kill(pid, 0)`.
-#[allow(dead_code)]
 pub fn is_pid_alive(pid: u32) -> bool {
     if pid == 0 || pid > i32::MAX as u32 {
         return false;
@@ -69,7 +68,6 @@ pub fn is_pid_alive(pid: u32) -> bool {
 
 /// Runs a probe command directly (no shell) with a hard timeout, killing and
 /// reaping the child if it exceeds `timeout` so zero zombies are left behind.
-#[allow(dead_code)]
 pub fn run_probe_with_timeout(test: &[String], timeout: Duration) -> bool {
     let Some((prog, args)) = test.split_first() else {
         return false;

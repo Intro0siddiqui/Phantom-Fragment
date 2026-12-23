@@ -76,6 +76,33 @@ pub struct Config {
     pub profiles: HashMap<String, Profile>,
     #[serde(default)]
     pub security: SecurityConfig,
+    /// Declarative multi-fragment services (compose-style subset in `phantom.toml`).
+    #[serde(default)]
+    pub services: HashMap<String, ServiceConfig>,
+}
+
+/// Declarative service definition inside `[services.<name>]` in `phantom.toml`.
+#[derive(Debug, Deserialize, Serialize, Clone, PartialEq, Eq)]
+pub struct ServiceConfig {
+    pub image: String,
+    #[serde(default)]
+    pub command: Vec<String>,
+    #[serde(default)]
+    pub network: bool,
+    #[serde(default)]
+    pub profile: Option<String>,
+    #[serde(default)]
+    pub volumes: Vec<String>,
+    #[serde(default)]
+    pub ports: Vec<String>,
+    #[serde(default)]
+    pub env: HashMap<String, String>,
+    #[serde(default)]
+    pub healthcheck: Option<crate::healthcheck::HealthcheckConfig>,
+    #[serde(default)]
+    pub restart: crate::healthcheck::RestartPolicy,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
@@ -169,6 +196,7 @@ impl Config {
         let mut config = Config {
             profiles: Self::built_in_defaults().clone(),
             security: SecurityConfig::default(),
+            services: HashMap::new(),
         };
 
         if let Ok(path) = std::env::var("PHANTOM_CONFIG") {
@@ -259,5 +287,168 @@ impl Profile {
             cpu_count: self.cpu_count.unwrap_or(1),
             memory_mb: self.memory_mb.unwrap_or(512),
         })
+    }
+}
+
+impl Config {
+    /// Returns a deterministic startup order for `[services.*]` respecting
+    /// `depends_on` edges, failing on missing dependencies or cycles.
+    #[allow(dead_code)]
+    pub fn resolve_service_order(&self) -> Result<Vec<String>> {
+        use std::collections::BTreeSet;
+
+        let mut names: Vec<String> = self.services.keys().cloned().collect();
+        names.sort();
+
+        for name in &names {
+            let svc = &self.services[name];
+            for dep in &svc.depends_on {
+                if !self.services.contains_key(dep) {
+                    anyhow::bail!("service '{}' depends on unknown service '{}'", name, dep);
+                }
+            }
+        }
+
+        let mut visiting: BTreeSet<String> = BTreeSet::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        let mut order: Vec<String> = Vec::with_capacity(names.len());
+
+        fn visit(
+            name: &str,
+            services: &HashMap<String, ServiceConfig>,
+            visiting: &mut BTreeSet<String>,
+            visited: &mut BTreeSet<String>,
+            order: &mut Vec<String>,
+        ) -> Result<()> {
+            if visited.contains(name) {
+                return Ok(());
+            }
+            if !visiting.insert(name.to_string()) {
+                anyhow::bail!("dependency cycle detected involving service '{}'", name);
+            }
+            let mut deps = services[name].depends_on.clone();
+            deps.sort();
+            for dep in deps {
+                visit(&dep, services, visiting, visited, order)?;
+            }
+            visiting.remove(name);
+            visited.insert(name.to_string());
+            order.push(name.to_string());
+            Ok(())
+        }
+
+        for name in &names {
+            visit(
+                name,
+                &self.services,
+                &mut visiting,
+                &mut visited,
+                &mut order,
+            )?;
+        }
+
+        Ok(order)
+    }
+
+    /// Validates all declared services' volume specs, port forward specs, and
+    /// dependency graph without starting any fragments.
+    #[allow(dead_code)]
+    pub fn validate_services(&self, volumes_dir: &std::path::Path) -> Result<Vec<String>> {
+        let order = self.resolve_service_order()?;
+        for name in &order {
+            let svc = &self.services[name];
+            if svc.image.trim().is_empty() {
+                anyhow::bail!("service '{}' must declare a non-empty image", name);
+            }
+            for raw in &svc.volumes {
+                crate::volume_spec::parse_volume_spec(raw, volumes_dir).with_context(|| {
+                    format!("service '{}' has invalid volume spec '{}'", name, raw)
+                })?;
+            }
+            for raw in &svc.ports {
+                if !svc.network {
+                    anyhow::bail!(
+                        "service '{}' publishes port '{}' but network = false",
+                        name,
+                        raw
+                    );
+                }
+                raw.parse::<network_rs::port_forward::PortForwardSpec>()
+                    .map_err(|e| {
+                        anyhow::anyhow!("service '{}' has invalid port spec '{}': {}", name, raw, e)
+                    })?;
+            }
+        }
+        Ok(order)
+    }
+}
+
+#[cfg(test)]
+mod compose_tests {
+    use super::*;
+
+    #[test]
+    fn parse_and_order_services() {
+        let toml_src = r#"
+[services.web]
+image = "nginx:alpine"
+network = true
+ports = ["8080:80/tcp"]
+depends_on = ["api"]
+restart = "on-failure"
+
+[services.api]
+image = "python:3.12-alpine"
+network = true
+volumes = ["app_data:/data:rw"]
+depends_on = ["db"]
+restart = "always"
+
+[services.api.healthcheck]
+test = ["true"]
+interval_secs = 15
+timeout_secs = 3
+retries = 2
+
+[services.db]
+image = "postgres:16-alpine"
+volumes = ["pg_data:/var/lib/postgresql/data"]
+"#;
+        let tmp = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(tmp.path().join("pg_data")).unwrap();
+        std::fs::create_dir_all(tmp.path().join("app_data")).unwrap();
+        let cfg: Config = toml::from_str(toml_src).unwrap();
+        let order = cfg.validate_services(tmp.path()).unwrap();
+        assert_eq!(order, vec!["db", "api", "web"]);
+        assert_eq!(
+            cfg.services["api"].restart,
+            crate::healthcheck::RestartPolicy::Always
+        );
+        assert_eq!(
+            cfg.services["web"].restart,
+            crate::healthcheck::RestartPolicy::OnFailure
+        );
+    }
+
+    #[test]
+    fn rejects_cycle_and_missing_dep() {
+        let cycle_toml = r#"
+[services.a]
+image = "alpine"
+depends_on = ["b"]
+[services.b]
+image = "alpine"
+depends_on = ["a"]
+"#;
+        let cfg: Config = toml::from_str(cycle_toml).unwrap();
+        assert!(cfg.resolve_service_order().is_err());
+
+        let missing_toml = r#"
+[services.a]
+image = "alpine"
+depends_on = ["ghost"]
+"#;
+        let cfg: Config = toml::from_str(missing_toml).unwrap();
+        assert!(cfg.resolve_service_order().is_err());
     }
 }

@@ -405,8 +405,10 @@ fn mother_loop(mother_fd: RawFd) -> ! {
     let mut stream = unsafe { UnixStream::from_raw_fd(mother_fd) };
     let mut pending_execs: VecDeque<(Message, Vec<RawFd>)> = VecDeque::new();
     let mut pending_signals: HashMap<u64, u8> = HashMap::new();
+    let mut siblings: Vec<(Pid, Option<u64>)> = Vec::new();
 
     loop {
+        reap_siblings(&stream, &mut siblings);
         let (msg, fds) = if let Some(queued) = pending_execs.pop_front() {
             queued
         } else {
@@ -443,6 +445,11 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                 pending_signals.insert(target_id, signo);
             }
             close_fds(&fds);
+            continue;
+        }
+
+        if msg.msg_type == MessageType::SessionExec {
+            spawn_session_sibling(&stream, &msg, fds, &mut siblings);
             continue;
         }
 
@@ -525,6 +532,7 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                     req_id,
                     &mut pending_execs,
                     &mut pending_signals,
+                    &mut siblings,
                 );
                 let response = ExecResponse {
                     exit_code,
@@ -630,12 +638,92 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
 /// daemon relays the caller's Ctrl+C as a frame, and this loop turns it into a
 /// real signal. Without this the client's terminal interrupt would kill the CLI
 /// and leave the command running.
+/// Fork a secondary sibling process inside the mother's existing namespaces,
+/// rootfs, and writable layer for `MessageType::SessionExec`.
+fn spawn_session_sibling(
+    mut stream: &UnixStream,
+    msg: &Message,
+    fds: Vec<RawFd>,
+    siblings: &mut Vec<(Pid, Option<u64>)>,
+) {
+    let (request, req_id) = match parse_exec_request_with_id(&msg.payload) {
+        Ok(parsed) => parsed,
+        Err(e) => {
+            close_fds(&fds);
+            let response = ExecResponse {
+                exit_code: 127,
+                pid: 0,
+                error: Some(format!("invalid SessionExec request: {}", e)),
+            };
+            if write_exec_response_with_id(&mut stream, &response, None).is_err() {
+                kernel_rs::exit_raw(127);
+            }
+            return;
+        }
+    };
+
+    // SAFETY: fork(2) from the single-threaded mother. The child only touches
+    // async-signal-safe setup and execs.
+    match unsafe { fork() } {
+        Ok(ForkResult::Child) => mother_exec_child(&request, &fds),
+        Ok(ForkResult::Parent { child }) => {
+            close_fds(&fds);
+            siblings.push((child, req_id));
+        }
+        Err(e) => {
+            close_fds(&fds);
+            let response = ExecResponse {
+                exit_code: 127,
+                pid: 0,
+                error: Some(format!("session sibling fork failed: {}", e)),
+            };
+            if write_exec_response_with_id(&mut stream, &response, req_id).is_err() {
+                kernel_rs::exit_raw(127);
+            }
+        }
+    }
+}
+
+/// Non-blockingly reap any exited `SessionExec` sibling children and send
+/// their `req_id`-tagged exit responses back to the daemon.
+fn reap_siblings(mut stream: &UnixStream, siblings: &mut Vec<(Pid, Option<u64>)>) {
+    let mut idx = 0;
+    while idx < siblings.len() {
+        let (pid, req_id) = siblings[idx];
+        let exit_code =
+            match nix::sys::wait::waitpid(pid, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
+                Ok(nix::sys::wait::WaitStatus::StillAlive) => {
+                    idx += 1;
+                    continue;
+                }
+                Ok(nix::sys::wait::WaitStatus::Exited(_, code)) => code,
+                Ok(nix::sys::wait::WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
+                Ok(_) => {
+                    idx += 1;
+                    continue;
+                }
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => 127,
+            };
+        siblings.swap_remove(idx);
+        let response = ExecResponse {
+            exit_code,
+            pid: pid.as_raw() as u32,
+            error: None,
+        };
+        if write_exec_response_with_id(&mut stream, &response, req_id).is_err() {
+            kernel_rs::exit_raw(127);
+        }
+    }
+}
+
 fn wait_for_child_interruptible(
     child: Pid,
     stream: &UnixStream,
     active_req_id: Option<u64>,
     pending_execs: &mut VecDeque<(Message, Vec<RawFd>)>,
     pending_signals: &mut HashMap<u64, u8>,
+    siblings: &mut Vec<(Pid, Option<u64>)>,
 ) -> i32 {
     // A 50 ms poll cadence made every warm run wait up to a full tick for its
     // exit status — the dominant cost of a short command. A pidfd becomes
@@ -650,6 +738,7 @@ fn wait_for_child_interruptible(
         active_req_id,
         pending_execs,
         pending_signals,
+        siblings,
     )
 }
 
@@ -660,11 +749,13 @@ fn wait_for_child_with_pidfd(
     active_req_id: Option<u64>,
     pending_execs: &mut VecDeque<(Message, Vec<RawFd>)>,
     pending_signals: &mut HashMap<u64, u8>,
+    siblings: &mut Vec<(Pid, Option<u64>)>,
 ) -> i32 {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use std::os::unix::io::AsFd;
 
     loop {
+        reap_siblings(stream, siblings);
         match nix::sys::wait::waitpid(child, Some(nix::sys::wait::WaitPidFlag::WNOHANG)) {
             Ok(nix::sys::wait::WaitStatus::Exited(_, code)) => {
                 return code;
@@ -686,7 +777,7 @@ fn wait_for_child_with_pidfd(
 
         // With a pidfd the wait is exact: block until the child exits or a
         // frame arrives. Without one, fall back to the reap cadence.
-        let timeout = if pidfd.is_some() {
+        let timeout = if pidfd.is_some() && siblings.is_empty() {
             PollTimeout::NONE
         } else {
             PollTimeout::from(50u16)
@@ -737,6 +828,9 @@ fn wait_for_child_with_pidfd(
             }
             // Buffer pipelined Exec frames (and their stdio fds) for FIFO
             // execution once the current child exits.
+            Ok(msg) if msg.msg_type == MessageType::SessionExec => {
+                spawn_session_sibling(stream, &msg, fds, siblings);
+            }
             Ok(msg) if msg.msg_type == MessageType::Exec => {
                 if pending_execs.len() >= MAX_PENDING_EXECS {
                     close_fds(&fds);

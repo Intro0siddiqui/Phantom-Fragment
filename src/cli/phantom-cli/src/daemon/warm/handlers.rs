@@ -64,8 +64,9 @@ pub(super) fn handle_client(state: &Arc<DaemonState>, stream: &mut UnixStream) -
             handle_get_metrics(state, stream)
         }
         MessageType::SessionExec => {
+            let res = handle_session_sibling_exec(state, stream, &msg.payload, &fds);
             close_fds(&fds);
-            send_error(stream, "SessionExec mother fork wiring is not yet enabled")
+            res
         }
         MessageType::Shutdown => {
             close_fds(&fds);
@@ -333,6 +334,14 @@ fn handle_session_exec(
         is_frozen: false,
         client_relay: client_relay_daemon,
         exit_tx: None,
+        mother_writer: mother_stream
+            .try_clone()
+            .ok()
+            .map(|s| Arc::new(Mutex::new(s))),
+        session_exec_pending: Arc::new(Mutex::new(HashMap::new())),
+        session_exec_next_id: Arc::new(AtomicU64::new(1)),
+        healthcheck: meta.healthcheck.clone(),
+        restart_policy: meta.restart_policy,
     };
 
     {
@@ -359,6 +368,7 @@ fn handle_session_exec(
         sessions.insert(session_name.to_string(), active);
     }
 
+    let hc_config = meta.healthcheck.clone();
     if let Err(e) = SessionStore::create(meta) {
         let removed = state.active_sessions.lock().unwrap().remove(session_name);
         if let Some(mut s) = removed {
@@ -384,6 +394,14 @@ fn handle_session_exec(
     std::thread::spawn(move || {
         pty_drainer_loop(state_drain, drain_name, drain_master, rb_drain);
     });
+
+    if let Some(hc) = hc_config {
+        let state_hc = Arc::clone(state);
+        let hc_name = session_name.to_string();
+        std::thread::spawn(move || {
+            relay_loop::session_healthcheck_loop(state_hc, hc_name, hc);
+        });
+    }
 
     let state_waiter = Arc::clone(state);
     let waiter_name = session_name.to_string();
@@ -920,4 +938,68 @@ pub fn send_v1_error(stream: &UnixStream, error: &str) -> Result<()> {
     buf.extend_from_slice(payload);
     (&*stream).write_all(&buf)?;
     Ok(())
+}
+
+fn handle_session_sibling_exec(
+    state: &Arc<DaemonState>,
+    stream: &mut UnixStream,
+    payload: &[u8],
+    fds: &[RawFd],
+) -> Result<()> {
+    let request = parse_exec_request(payload)?;
+    let Some(ref session_name) = request.session else {
+        return send_error(stream, "SessionExec request requires a target session name");
+    };
+    SessionStore::validate_name(session_name)?;
+    if !is_safe_command(&request.command) {
+        return send_error(stream, "Invalid command: contains unsafe characters");
+    }
+
+    let (writer, pending, req_id) = {
+        let sessions = state.active_sessions.lock().unwrap();
+        let Some(session) = sessions.get(session_name) else {
+            return send_error(stream, &format!("Session '{}' is not active", session_name));
+        };
+        let Some(ref writer) = session.mother_writer else {
+            return send_error(
+                stream,
+                &format!("Session '{}' mother writer is unavailable", session_name),
+            );
+        };
+        let req_id = session.session_exec_next_id.fetch_add(1, Ordering::Relaxed);
+        (
+            Arc::clone(writer),
+            Arc::clone(&session.session_exec_pending),
+            req_id,
+        )
+    };
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<ExecResponse>(1);
+    pending.lock().unwrap().insert(req_id, tx);
+
+    let mut tagged_payload = serialize_exec_request(&request)?;
+    tagged_payload.extend_from_slice(&req_id.to_le_bytes());
+    let send_res = {
+        let guard = writer.lock().unwrap();
+        write_message_with_fds(
+            &guard,
+            &Message::new(MessageType::SessionExec, tagged_payload),
+            fds,
+        )
+    };
+    if let Err(e) = send_res {
+        pending.lock().unwrap().remove(&req_id);
+        return send_error(stream, &format!("Failed to forward SessionExec: {}", e));
+    }
+
+    match rx.recv_timeout(Duration::from_secs(60)) {
+        Ok(resp) => send_response(stream, MessageType::ExecResponse, &resp),
+        Err(e) => {
+            pending.lock().unwrap().remove(&req_id);
+            send_error(
+                stream,
+                &format!("SessionExec timed out or disconnected: {}", e),
+            )
+        }
+    }
 }
