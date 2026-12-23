@@ -44,6 +44,18 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
     `--upper-size 1` verified to cap the run upper (`dd` stops at ~1 MB).
 
 ### Fixed
+- **Placeholder SHA256 constants for downloaded helpers**: `image-puller`'s
+  fuse-overlayfs and proot downloaders carried fabricated-looking hardcoded hashes, so
+  verification always failed and the `--overlay`/`--proot` paths could never run.
+  Replaced with the real SHA256 of the upstream binaries (fuse-overlayfs v1.13:
+  `0011ad82…a4a`; proot static: `8007ba1a…987`, both verified by download + execution).
+  The `--overlay` fuse path now works (~23.8 ms median cold vs ~10 ms native kernel
+  overlay). The upstream static proot binary itself segfaults on this host's kernel even
+  for host `/bin/true` — a separate upstream incompatibility, not a checksum issue.
+- **Re-measured performance after the 35-commit refactor pull** (2026-12-23, release,
+  `alpine` cached): cold `run alpine true` ~9–11 ms median (40×3; was 5.9 ms pre-refactor),
+  warm ~7.1 ms (pool 1, n=30), `--version` ~2.7–4.3 ms, overlay mount+umount 0.17 ms
+  (tmpfs upper) / 0.11 ms (disk upper), 100 MB write to tmpfs upper ~1 GB/s.
 - **Host PID translation**: mother translates namespace PID to host PID via `pidfd` / `/proc/self/fdinfo/<fd>`
   so `phantom session kill` and process liveliness checks target the real host command PID.
 - **Session image recording**: `DaemonConfig.image` preserves the actual container image (e.g. `alpine`)

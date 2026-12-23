@@ -285,7 +285,7 @@ io_uring is NOT implemented - uses standard tokio async I/O.
 **Compiled Binaries:**
 | Binary | Size | Location |
 |--------|------|----------|
-| `phantom` | 19MB | `target/release/phantom` |
+| `phantom` | 8.7MB | `target/release/phantom` |
 
 **Unified CLI**: `phantom` includes all subcommands: `run`, `create`, `list`, `logs`, `destroy`, `health`, `metrics`, `warm`, `clean`, `search`, `images`, `network`, `profile`, `inspect`, `update`, `restart`, `monitor`, `benchmark`, `volume`, `security`, `debug`, `stop`, `build`, `migrate`.
 
@@ -389,18 +389,20 @@ decisions D1-D16, and the resume design).
 ### Tier 1: Cold Start (Default)
 - **Command**: `phantom run alpine <cmd>`
 - **Mechanism**: Native engine (`engine/native.rs`): user/mount/PID/IPC/UTS namespaces, network ns when disabled, chroot, `/proc`, `/dev`, `/tmp`, then Landlock → capability drop → seccomp → `execve`. `--engine auto|native|bwrap` selects the backend; `bwrap` (`RootfsExecutor`) applies namespace isolation only and is never used for a profile that requires confinement.
-- **Performance**: ~5.9 ms measured on this host (release, 40 samples, median);
-  `--version` latency is unmeasured on this host
+- **Performance**: ~9–11 ms measured on this host (2026-12-23, release, 40 samples per
+  run, medians 9.2/9.8/10.8 ms; re-measured after the 35-commit refactor pull — the earlier
+  5.9 ms figure no longer holds); `--version` latency ~2.7–4.3 ms median (n=40)
 - **Use Case**: Default, works reliably on all systems
 - **Status**: ✅ **Production Ready**
 
 ### Tier 2: Warm Fragments / Mother Fragments
 - **Command**: `phantom warm create alpine 3` then `phantom run --warm alpine <cmd>`
 - **Mechanism**: The daemon forks one long-lived, pre-sandboxed "mother fragment" at startup. The mother applies cgroup, userns/mount ns, chroot, tmpfs, Landlock, caps and seccomp **once**, then serves each request by forking and `exec`ing the child over a daemon↔mother socketpair. The security profile is bound at pool creation (`warm create -p`), and a mismatched `PHANTOM_PROFILE` is refused.
-- **Performance**: ~6.1 ms measured on this host, the same as cold. Measured burst wall:
-  16 concurrent `run --warm alpine true` ~21 ms on a pool of 1, ~24 ms on a pool of 4
-  (samples 21/20 and 24/20); the wall is dominated by the cold fallbacks of the extra slots.
-  `warm create` 23.9 ms and self-heal 28.1 ms are unmeasured here.
+- **Performance**: ~7.1 ms measured on this host (2026-12-23, release, pool of 1, n=30,
+  medians 7.13/7.11 ms) — modestly faster than cold per run. Measured burst wall (16
+  concurrent): pool of 1 samples 33/21 ms; cold baseline samples 20/20 ms; the wall is
+  dominated by the cold fallbacks of the extra slots. `warm create` ~29 ms (single wall
+  measurement); self-heal after a killed slot is unmeasured here.
 - **Use Case**: Moving setup latency to pool-creation time, which only pays off when that setup is expensive (a large image or a heavy policy). For `alpine` it does not pay off today.
 - **Status**: 🚧 **Beta/Experimental** - Mother is pre-sandboxed (Phase 3.4/3.5) with the cold namespace set and procfs; stdio is passed over the socket (a client-owned pty when interactive), signals are relayed and dead-client slots are reclaimed. One command per fragment at a time (D5).
 
@@ -433,8 +435,8 @@ decisions D1-D16, and the resume design).
 
 | Tier | Command | Status | Performance |
 |------|---------|--------|-------------|
-| **Cold** | `phantom run alpine` | ✅ Working | ~5.9 ms measured on this host (release, 40 samples) |
-| **Warm** | `phantom run --warm alpine` | 🚧 Beta/Experimental | ~6.1 ms measured on this host; burst wall: ~21 ms pool of 1 / ~24 ms pool of 4; falls back to cold if no slot is free |
+| **Cold** | `phantom run alpine` | ✅ Working | ~9–11 ms measured on this host (2026-12-23, release, 40 samples ×3) |
+| **Warm** | `phantom run --warm alpine` | 🚧 Beta/Experimental | ~7.1 ms measured on this host; burst wall samples: pool of 1 33/21 ms vs cold 20/20 ms; falls back to cold if no slot is free |
 | **Resume / sessions** | `phantom session <cmd>` | 🚧 Beta/Partial | Rung 1 (attach/detach) + Rung 1.5 (pause/unpause: latency unmeasured on unprivileged host; 16 sessions in ~30–40 ms on 1 daemon; up to `max_sessions` per daemon) |
 | **`--zygote` spawn accelerator** | `phantom run --zygote alpine` | 🚧 Beta/Experimental | Sub-ms spawn in benchmarks; no security stack; falls back to cold |
 
@@ -554,8 +556,8 @@ See `docs/architecture/components/warm-exec-v2.md` for full implementation detai
 
 | Tier | Command | Status | Performance |
 |------|---------|--------|-------------|
-| **Cold** | `phantom run alpine` | ✅ Working | ~5.9 ms measured on this host |
-| **Warm** | `phantom run --warm` | ⚠️ Beta | ~6.1 ms measured on this host; burst wall: ~21 ms pool of 1 / ~24 ms pool of 4 |
+| **Cold** | `phantom run alpine` | ✅ Working | ~9–11 ms measured on this host (2026-12-23) |
+| **Warm** | `phantom run --warm` | ⚠️ Beta | ~7.1 ms measured on this host; burst wall samples: pool of 1 33/21 ms vs cold 20/20 ms |
 | **Resume / sessions** | `phantom session` | 🚧 Beta/Partial | Rungs 1 + 1.5 implemented (attach + pause/unpause); checkpoint absent |
 | **`--zygote` spawn accelerator** | `phantom run --zygote` | ⚠️ Beta | Sub-ms spawn (benchmarks); no security stack; falls back to cold |
 
@@ -570,10 +572,13 @@ See `docs/architecture/components/warm-exec-v2.md` for full implementation detai
 
 | Feature | Target | Actual | Notes |
 |---------|--------|--------|-------|
-| Cold start (Sandbox) | <25ms | ~5.9 ms | Measured on this host (release, 40 samples); Default mode |
-| Cold start (Hardened) | <60ms | ~6 ms | Same path as Sandbox; hardened not separately measured on this host |
-| Warm start | <1ms | ~6.1 ms | Measured on this host; same as cold; not a throughput win |
-| Overlay mount + umount | — | ~0.12 ms | Measured on this host (fragment user+mount ns, incl. mkdirs, 100 iters) |
+| Cold start (Sandbox) | <25ms | ~9–11 ms | Measured on this host (2026-12-23, release, 40 samples ×3, medians 9.2/9.8/10.8 ms); Default mode |
+| Cold start (Hardened) | <60ms | ~10 ms | Same path as Sandbox; hardened not separately measured on this host |
+| Warm start | <1ms | ~7.1 ms | Measured on this host (2026-12-23, pool of 1, n=30); modestly faster than cold per run, burst wall dominated by cold fallbacks |
+| Overlay mount + umount | — | 0.17 ms tmpfs / 0.11 ms disk | Measured on this host (2026-12-23, fragment user+mount ns, incl. mkdirs, 100 iters) |
+| `--version` | — | ~2.7–4.3 ms | Measured on this host (2026-12-23, n=40) |
+| Fuse-overlayfs cold (`--overlay`) | — | ~24 ms | Measured on this host (2026-12-23, n=20, binary cached); ~2.4× slower than native kernel overlay |
+| Overlay write throughput (tmpfs upper) | — | ~1 GB/s | Measured on this host (2026-12-23): 100 MB `dd` to `/bigfile` in fragment ~92–107 ms, same as plain tmpfs in-fragment |
 | `--zygote` spawn | <1ms | <1ms | Spawn only; no sandbox applied, skipped when a policy is set |
 | Fragment resume (sessions) | — | 🚧 Beta/Partial | Rungs 1 + 1.5 (attach + pause) working; checkpoint absent |
 

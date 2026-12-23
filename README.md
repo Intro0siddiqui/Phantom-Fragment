@@ -7,7 +7,7 @@ A low-latency, rootless container runtime with measured cold starts and layered 
 **Phantom Fragment** is a specialized execution engine designed to bridge the gap between native process performance and container isolation. It is written primarily in **Rust**, with **Zig** used for low-level process and memory components, and it avoids a long-running daemon for normal cold execution.
 
 ### Core Value Proposition:
-- **Measured Performance**: ~6 ms cold start on this host (release build, `alpine` cached), versus ~224 ms for rootless podman on the earlier host.
+- **Measured Performance**: ~10 ms cold start on this host (release build, `alpine` cached, median of 40; samples 9.2/9.8/10.8 ms), versus ~366 ms for a single rootless podman run on this host.
 - **Small Footprint**: ~8 MB stripped release binary (7.9 MiB default; ~22 MB / 21.6 MiB with opt-in `--features wasm`), dynamically linked against glibc, OpenSSL and libseccomp; no daemon memory when no warm daemon is running.
 - **Layered Security**: The native cold engine and the warm path both apply seccomp, Landlock and capability dropping; only the warm path adds cgroups v2. The bubblewrap fallback applies namespace isolation only and is never used for a profile that requires confinement. BPF-LSM is optional, requires root, and is not attached to image fragments yet.
 - **Rootless by Design**: Normal execution uses user namespaces and a native sandbox, with `bubblewrap` as a fallback, without elevated privileges.
@@ -26,24 +26,23 @@ A low-latency, rootless container runtime with measured cold starts and layered 
 
 | Metric | Phantom Fragment | Podman (rootless) | Notes |
 |--------|------------------|-------------------|-------|
-| **Cold Start** | **5.9 ms (measured, this host)** | 224 ms | Podman not measured on this host |
-| **Warm Start (Beta/Experimental)** | **6.1 ms (measured)** | — | Same as cold; see below |
-| **Overlay Mount+Umount** | **0.12 ms (measured)** | — | Per-fragment overlay upper, this host |
+| **Cold Start** | **~9–11 ms (measured, this host, 2026-12-23)** | ~366 ms (single run, measured) | Kernel overlayfs native engine; a cold run with the fuse-overlayfs `--overlay` path measures ~24 ms |
+| **Warm Start (Beta/Experimental)** | **~7.1 ms (measured)** | — | Modestly faster than cold per run; burst wall is still dominated by cold fallbacks (see below) |
+| **Overlay Mount+Umount** | **0.17 ms tmpfs upper / 0.11 ms disk upper (measured)** | — | Per-fragment overlay upper, this host, 100 iters in user+mount ns |
 | **Binary Size** | **~8 MB default (~22 MB with `--features wasm`)** | — | Stripped release (`7.9 MiB` default / `21.6 MiB` WASM); dynamically linked: glibc, OpenSSL, libseccomp |
 | **Daemon RSS** | **0 MB cold / ~16 MB RSS (~7.5 MB PSS) per idle warm pool** | — | Listener + supervisor + mother, 1 slot, measured |
 
 Docker was not measured on this machine; podman is the measured comparison. Numbers move
 with image cache state, so treat the ratios as the signal, not the milliseconds.
 
-Warm is no longer faster than cold in single-run latency in a way you can rely on. Cold is
-now cheap enough that process startup dominates it, and the warm path pays two extra process
-hops and a socket round trip instead of the sandbox setup cold performs. Measured burst on
-this host: 16 concurrent `true` take ~24 ms wall cold, ~21 ms on a one-slot warm pool and
-~24 ms on a four-slot pool (samples 24/20, 21/20, 24/20). The earlier host's warm/cold edge
-(11.8 ms pool 1 / 12.6 ms cold, 10.9 ms pool 4) is not reproduced here: the wall is dominated
-by cold fallbacks of the extra slots. Warm's one-time costs are `warm create` 23.9 ms and a
-self-heal after a killed slot 28.1 ms (unmeasured on this host). Treat warm as a feature that
-moves where the setup latency is paid.
+Warm is modestly faster than cold per run (~7.1 ms vs ~9–11 ms), but process startup still
+dominates both, and the warm path pays two extra process hops and a socket round trip instead
+of the sandbox setup cold performs. Measured burst on this host (2026-12-23): 16 concurrent
+`true` take ~20 ms wall cold and ~21–33 ms on a one-slot warm pool (samples 20/20 cold,
+33/21 warm pool 1); the wall is dominated by cold fallbacks of the extra slots, so it does not
+improve with pool size. Warm's one-time costs are `warm create` ~29 ms (single wall
+measurement) and a self-heal after a killed slot (unmeasured on this host). Treat warm as a
+feature that moves where the setup latency is paid.
 
 ## 🛠️ System Architecture
 

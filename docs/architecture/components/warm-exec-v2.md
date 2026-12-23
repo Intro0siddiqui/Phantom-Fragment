@@ -128,23 +128,29 @@ and it is skipped whenever a security policy is requested. The name is historica
 | No checkpoint persistence | Sessions die with their host daemon; nothing survives a host reboot or daemon termination (checkpoint/restore is absent) |
 | No artifact cache beyond images | Repeated cold runs redo work that a compiler-cache model would keep |
 
-### Measured today (2026-11-21)
+### Measured today (2026-12-23, after the 35-commit refactor pull)
 
-Release build, this host, `alpine` cached, command `true`, 40 samples, median
-(min in parentheses). Podman was not measured on this host; its 224 ms is historical.
+Release build (8.7 MB), this host, `alpine` cached, command `true`, median unless noted.
+These supersede the 2026-11-21 numbers (cold 5.9 ms / warm 6.1 ms / overlay 0.12 ms),
+which were measured before that refactor touched `native.rs`, `layer.rs` and `warm.rs`.
 
 | Path | Time |
 |---|---|
-| cold `run alpine true` | 5.9 ms (4.2); repeated medians ranged ~5–13 ms |
-| warm `run --warm alpine true` | 6.1 ms (3.9) |
-| overlay mount + umount (fragment user+mount ns, incl. mkdirs, 100 iters) | 0.12 ms (0.09) |
+| `phantom --version` (n=40) | 2.7–4.3 ms median (two samples) |
+| cold `run alpine true` (n=40 ×3) | 9.2 / 9.8 / 10.8 ms median |
+| warm `run --warm alpine true`, pool of 1 (n=30 ×2) | 7.13 / 7.11 ms median |
+| cold `run --overlay alpine true`, fuse-overlayfs cached (n=20) | ~23.8 ms median |
+| overlay mount + umount (fragment user+mount ns, incl. mkdirs, 100 iters) | 0.17 ms tmpfs upper / 0.11 ms disk upper, median |
+| write 100 MB to `/bigfile` on tmpfs overlay upper | ~92–107 ms (≈1 GB/s), same as plain tmpfs in-fragment |
 
-Cold and warm are indistinguishable from each other. Measured burst on this host: 16
-concurrent `phantom run alpine true` invocations — pool of 1: ~21 ms wall (samples 21, 20);
-pool of 4: ~24 ms wall (samples 24, 20); cold baseline: ~24 ms wall (samples 24, 20). The wall
-is dominated by the cold fallbacks of the extra slots. The cold median is the median of 40
-`phantom run alpine true` invocations timed around the whole process; the overlay number is
-the median of 100 mount+umount cycles inside the fragment user+mount namespace.
+Warm is now modestly faster than cold per run, but burst wall is unchanged in kind:
+16 concurrent invocations — pool of 1 samples 33/21 ms wall; cold baseline samples
+20/20 ms wall. The wall is dominated by the cold fallbacks of the extra slots. The cold
+median is the median of 40 `phantom run alpine true` invocations timed around the whole
+process; the overlay number is the median of 100 mount+umount cycles inside the fragment
+user+mount namespace. Overlay mount and bulk-write paths are not the cold bottleneck
+(~0.17 ms and ~1 GB/s respectively); the ~6 ms cold-vs-`--version` gap is sandbox setup
+plus `execve` and is the next profiling target.
 
 
 ## Storage tiers
@@ -174,13 +180,15 @@ on-disk layer.
 **Fail closed.** If the overlay cannot be mounted, the reaper fails the command instead
 of running it against the image: there is no silent fallback to shared-rootfs behavior.
 
-**Measured on this host** (release build, `alpine` cached): cold start 5.9 ms median,
-warm start 6.1 ms median, overlay mount + umount 0.12 ms median. Burst: 16 concurrent
-`run alpine true` ~24 ms wall (samples 24, 20); `run --warm alpine true` ~21 ms wall on a
-pool of 1 (samples 21, 20), ~24 ms on a pool of 4 (samples 24, 20). Rootless podman
-`run --rm alpine:latest true`: ~366 ms single run. `--upper-size 1` was verified to cap
-the run upper: a `dd` into it stops at ~1 MB. Unmeasured on this host: `phantom --version`
-latency.
+**Measured on this host** (2026-12-23, release build, `alpine` cached): cold start
+~9–11 ms median (40 samples ×3), warm start ~7.1 ms median (pool of 1, n=30), overlay
+mount + umount 0.17 ms (tmpfs upper) / 0.11 ms (disk upper) median (100 iters),
+`--version` ~2.7–4.3 ms median (n=40), fuse-overlayfs `--overlay` cold ~23.8 ms median
+(n=20). Burst: 16 concurrent `run alpine true` ~20 ms wall (samples 20, 20);
+`run --warm alpine true` on a pool of 1: wall samples 33/21 ms. Rootless podman
+`run --rm alpine:latest true`: ~366 ms single run (2026-11-21). `--upper-size 1` was
+verified to cap the run upper: a `dd` into it stops at ~1 MB. Unmeasured on this host:
+self-heal after a killed slot; pause success latency (no cgroup delegation).
 
 ### Key files
 
@@ -1055,9 +1063,9 @@ Phase 4 (depends on all)                              │
 - Daemon crash → restart + refill
 
 ### Benchmarking Targets
-- Cold start: ~5.9 ms measured on this host (release, 40 samples, median)
-- Warm start target: <1 ms (NOT YET ACHIEVED; current warm is ~6.1 ms, dominated by process spawn)
-- Pool initialization: `warm create` 23.9 ms; self-heal after a killed slot 28.1 ms (unmeasured on this host)
+- Cold start: ~9–11 ms measured on this host (2026-12-23, release, 40 samples ×3, median)
+- Warm start target: <1 ms (NOT YET ACHIEVED; current warm is ~7.1 ms, dominated by process spawn)
+- Pool initialization: `warm create` ~29 ms (single wall measurement, 2026-12-23); self-heal after a killed slot unmeasured on this host
 
 ---
 
