@@ -44,6 +44,14 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
     `--upper-size 1` verified to cap the run upper (`dd` stops at ~1 MB).
 
 ### Fixed
+- **Stamp-validated rootfs cache**: extracted rootfs trees now carry a
+  `.phantom-stamp` (image ref, manifest digest, layer digests) written into the
+  temp extraction dir before the atomic rename publishes the cache entry. A
+  present-but-invalid stamp (corrupt, wrong image, no layers) discards the cached
+  tree and re-pulls instead of silently trusting it; a missing stamp (pre-stamp
+  cache or manually extracted rootfs) is still accepted. Stale `temp-*`
+  extraction dirs from interrupted pulls are removed instead of extracted over.
+  Validation is one local file read, so cached cold runs stay network-free.
 - **Placeholder SHA256 constants for downloaded helpers**: `image-puller`'s
   fuse-overlayfs and proot downloaders carried fabricated-looking hardcoded hashes, so
   verification always failed and the `--overlay`/`--proot` paths could never run.

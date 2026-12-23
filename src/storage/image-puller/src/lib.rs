@@ -17,6 +17,7 @@ use anyhow::{Context, Result};
 use flate2::read::GzDecoder;
 use image_store_rs::{ImageStore, StorageConfig};
 use oci_registry_rs::RegistryClient;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::fs;
 use std::io::BufReader;
@@ -70,6 +71,99 @@ fn digest_hex(digest: &str) -> Result<&str> {
 /// Shorten a digest for logging without risking a non-char-boundary panic.
 fn short_digest(digest: &str) -> String {
     digest.chars().take(12).collect()
+}
+
+/// Completion stamp written into a cached rootfs before it is published.
+///
+/// Extraction happens in a `temp-<image>` directory and is renamed into place
+/// only after every layer succeeded; the stamp is written into the temp dir
+/// *before* that rename, so its presence proves the tree is complete and came
+/// from the recorded manifest/layers. A present-but-invalid stamp (corrupt,
+/// unsupported version, wrong image, no layers) means the cached tree cannot
+/// be trusted and is discarded. A *missing* stamp means a pre-stamp cache
+/// entry or a manually extracted rootfs (the documented fallback), which is
+/// accepted as-is rather than deleted under the user.
+const STAMP_FILE: &str = ".phantom-stamp";
+const STAMP_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct RootfsStamp {
+    version: u32,
+    image_ref: String,
+    manifest_digest: String,
+    layers: Vec<String>,
+    created_unix: u64,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CacheState {
+    Valid,
+    LegacyUnstamped,
+    Invalid(String),
+}
+
+fn stamp_state(rootfs: &Path, simple_name: &str) -> CacheState {
+    let stamp_path = rootfs.join(STAMP_FILE);
+    let raw = match fs::read_to_string(&stamp_path) {
+        Ok(raw) => raw,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return CacheState::LegacyUnstamped;
+        }
+        Err(e) => return CacheState::Invalid(format!("unreadable stamp: {e}")),
+    };
+    let stamp: RootfsStamp = match serde_json::from_str(&raw) {
+        Ok(stamp) => stamp,
+        Err(e) => return CacheState::Invalid(format!("corrupt stamp: {e}")),
+    };
+    if stamp.version != STAMP_VERSION {
+        return CacheState::Invalid(format!("unsupported stamp version {}", stamp.version));
+    }
+    if stamp.layers.is_empty() {
+        return CacheState::Invalid("stamp records no layers".to_string());
+    }
+    if stamp.manifest_digest.is_empty() {
+        return CacheState::Invalid("stamp records no manifest digest".to_string());
+    }
+    match image_dir_name(&stamp.image_ref) {
+        Ok(name) if name == simple_name => {}
+        Ok(name) => {
+            return CacheState::Invalid(format!(
+                "stamp is for image '{name}', not '{simple_name}'"
+            ));
+        }
+        Err(e) => return CacheState::Invalid(format!("stamp image ref invalid: {e}")),
+    }
+    for layer in &stamp.layers {
+        if let Err(e) = digest_hex(layer) {
+            return CacheState::Invalid(format!("stamp layer digest invalid: {e}"));
+        }
+    }
+    CacheState::Valid
+}
+
+/// Write the completion stamp atomically (temp file + rename in the same dir).
+fn write_stamp(
+    rootfs: &Path,
+    image_ref: &str,
+    manifest_digest: &str,
+    layers: &[String],
+) -> Result<()> {
+    let stamp = RootfsStamp {
+        version: STAMP_VERSION,
+        image_ref: image_ref.to_string(),
+        manifest_digest: manifest_digest.to_string(),
+        layers: layers.to_vec(),
+        created_unix: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+    };
+    let json = serde_json::to_string_pretty(&stamp).context("Failed to serialize rootfs stamp")?;
+    let tmp_path = rootfs.join(format!(".phantom-stamp.tmp.{}", std::process::id()));
+    fs::write(&tmp_path, json)
+        .with_context(|| format!("Failed to write rootfs stamp in {}", rootfs.display()))?;
+    fs::rename(&tmp_path, rootfs.join(STAMP_FILE)).context("Failed to publish rootfs stamp")?;
+    Ok(())
 }
 
 /// Lexically normalize `target` relative to `base` (or `root` for absolute
@@ -161,7 +255,7 @@ impl ImagePuller {
         let simple_name = image_dir_name(image_ref)?;
         let rootfs_path = self.rootfs_base.join(&simple_name);
 
-        if rootfs_path.exists() {
+        if rootfs_path.exists() && self.usable_cached_rootfs(&rootfs_path, &simple_name) {
             log::info!("Using cached rootfs: {}", rootfs_path.display());
             return Ok(rootfs_path);
         }
@@ -191,8 +285,13 @@ impl ImagePuller {
             image_info.size
         );
 
-        // Create temporary extraction directory
+        // Create temporary extraction directory. A leftover from an interrupted
+        // pull holds partial files; never extract on top of it.
         let temp_dir = self.rootfs_base.join(format!("temp-{}", simple_name));
+        if temp_dir.exists() {
+            fs::remove_dir_all(&temp_dir)
+                .context("Failed to remove stale temp extraction directory")?;
+        }
         fs::create_dir_all(&temp_dir).context("Failed to create temp directory")?;
 
         // Track layer digests for storage
@@ -249,6 +348,10 @@ impl ImagePuller {
                 reused_layers
             );
         }
+
+        // Stamp before publishing: the rename then atomically exposes a
+        // complete rootfs together with its provenance record.
+        write_stamp(&temp_dir, image_ref, &image_info.digest, &layer_digests)?;
 
         // Move to final location
         fs::rename(&temp_dir, &rootfs_path).context("Failed to move extracted rootfs")?;
@@ -357,12 +460,35 @@ impl ImagePuller {
         Ok(())
     }
 
+    /// Whether an existing rootfs directory may be used as-is.
+    ///
+    /// Stamp-valid and legacy unstamped (pre-stamp cache or manually
+    /// extracted) rootfs trees are accepted. A present-but-invalid stamp
+    /// means the cached tree is corrupt or partly extracted: it is removed
+    /// so the caller falls through to a fresh pull instead of silently
+    /// running an untrusted filesystem. Validation is local only — one
+    /// small file read and parse — so the cached path stays network-free.
+    fn usable_cached_rootfs(&self, rootfs_path: &Path, simple_name: &str) -> bool {
+        match stamp_state(rootfs_path, simple_name) {
+            CacheState::Valid | CacheState::LegacyUnstamped => true,
+            CacheState::Invalid(reason) => {
+                log::warn!(
+                    "Discarding cached rootfs {}: {}",
+                    rootfs_path.display(),
+                    reason
+                );
+                let _ = fs::remove_dir_all(rootfs_path);
+                false
+            }
+        }
+    }
+
     /// Get path to a rootfs for an image (manual or automatic)
     pub async fn get_rootfs(&self, image_ref: &str, auto_pull: bool) -> Result<PathBuf> {
         let simple_name = image_dir_name(image_ref)?;
         let rootfs_path = self.rootfs_base.join(&simple_name);
 
-        if rootfs_path.exists() {
+        if rootfs_path.exists() && self.usable_cached_rootfs(&rootfs_path, &simple_name) {
             log::info!("Using cached rootfs: {}", rootfs_path.display());
             return Ok(rootfs_path);
         }
@@ -617,6 +743,64 @@ mod tests {
                 digest
             );
         }
+    }
+
+    fn stamp_test_rootfs(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("phantom-stamp-test-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn test_stamp_roundtrip_validates() {
+        let rootfs = stamp_test_rootfs("roundtrip");
+        let layers = vec!["sha256:abcdef0123".to_string()];
+        write_stamp(&rootfs, "alpine", "sha256:manifest", &layers).unwrap();
+        assert_eq!(stamp_state(&rootfs, "alpine"), CacheState::Valid);
+        let _ = fs::remove_dir_all(&rootfs);
+    }
+
+    #[test]
+    fn test_missing_stamp_is_legacy_unstamped() {
+        let rootfs = stamp_test_rootfs("unstamped");
+        assert_eq!(stamp_state(&rootfs, "alpine"), CacheState::LegacyUnstamped);
+        let _ = fs::remove_dir_all(&rootfs);
+    }
+
+    #[test]
+    fn test_corrupt_stamp_is_invalid() {
+        let rootfs = stamp_test_rootfs("corrupt");
+        fs::write(rootfs.join(STAMP_FILE), "{not json").unwrap();
+        assert!(matches!(
+            stamp_state(&rootfs, "alpine"),
+            CacheState::Invalid(_)
+        ));
+        let _ = fs::remove_dir_all(&rootfs);
+    }
+
+    #[test]
+    fn test_stamp_for_other_image_is_invalid() {
+        let rootfs = stamp_test_rootfs("wrongimage");
+        let layers = vec!["sha256:abcdef0123".to_string()];
+        write_stamp(&rootfs, "busybox", "sha256:manifest", &layers).unwrap();
+        assert!(matches!(
+            stamp_state(&rootfs, "alpine"),
+            CacheState::Invalid(_)
+        ));
+        let _ = fs::remove_dir_all(&rootfs);
+    }
+
+    #[test]
+    fn test_stamp_without_layers_is_invalid() {
+        let rootfs = stamp_test_rootfs("nolayers");
+        write_stamp(&rootfs, "alpine", "sha256:manifest", &[]).unwrap();
+        assert!(matches!(
+            stamp_state(&rootfs, "alpine"),
+            CacheState::Invalid(_)
+        ));
+        let _ = fs::remove_dir_all(&rootfs);
     }
 
     #[test]
