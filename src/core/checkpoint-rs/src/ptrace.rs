@@ -9,7 +9,8 @@ use std::mem::{MaybeUninit, size_of};
 const NT_PRSTATUS: libc::c_long = 1;
 const NT_X86_XSTATE: libc::c_long = 0x202;
 const PTRACE_EVENT_STOP: i32 = 128;
-const MAX_XSTATE_LEN: usize = 4096;
+const INITIAL_XSTATE_LEN: usize = 4096;
+const MAX_XSTATE_LEN: usize = 65536;
 const PAGE_SIZE: usize = 4096;
 
 /// x86_64 `syscall; int3` stub (3 bytes; 4 bytes saved/restored around `rip`).
@@ -188,31 +189,40 @@ impl SeizedProcess {
         Ok(())
     }
 
-    /// Reads extended floating-point/SIMD state via `PTRACE_GETREGSET(NT_X86_XSTATE)`
-    /// (up to 4096 bytes).
+    /// Reads extended floating-point/SIMD state via `PTRACE_GETREGSET(NT_X86_XSTATE)`.
+    ///
+    /// Dynamically grows the buffer up to `MAX_XSTATE_LEN` so CPUs with large
+    /// XSAVE areas (e.g. AVX-512, AMX) are never truncated — passing a
+    /// truncated XSAVE buffer back to `PTRACE_SETREGSET` fails with `EFAULT`.
     pub fn get_xstate(&self) -> Result<Vec<u8>> {
-        let mut buf = vec![0u8; MAX_XSTATE_LEN];
-        let mut iov = libc::iovec {
-            iov_base: buf.as_mut_ptr() as *mut libc::c_void,
-            iov_len: buf.len(),
-        };
-        let rc = unsafe {
-            libc::ptrace(
-                libc::PTRACE_GETREGSET,
-                self.pid,
-                NT_X86_XSTATE as usize,
-                &mut iov as *mut libc::iovec,
-            )
-        };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            bail!(
-                "PTRACE_GETREGSET(NT_X86_XSTATE, {}) failed: {err}",
-                self.pid
-            );
+        let mut cap = INITIAL_XSTATE_LEN;
+        loop {
+            let mut buf = vec![0u8; cap];
+            let mut iov = libc::iovec {
+                iov_base: buf.as_mut_ptr() as *mut libc::c_void,
+                iov_len: buf.len(),
+            };
+            let rc = unsafe {
+                libc::ptrace(
+                    libc::PTRACE_GETREGSET,
+                    self.pid,
+                    NT_X86_XSTATE as usize,
+                    &mut iov as *mut libc::iovec,
+                )
+            };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                bail!(
+                    "PTRACE_GETREGSET(NT_X86_XSTATE, {}) failed: {err}",
+                    self.pid
+                );
+            }
+            if iov.iov_len < cap || cap >= MAX_XSTATE_LEN {
+                buf.truncate(iov.iov_len);
+                return Ok(buf);
+            }
+            cap = (cap * 2).min(MAX_XSTATE_LEN);
         }
-        buf.truncate(iov.iov_len);
-        Ok(buf)
     }
 
     /// Writes extended floating-point/SIMD state via `PTRACE_SETREGSET(NT_X86_XSTATE)`.
@@ -220,7 +230,9 @@ impl SeizedProcess {
         if xstate.is_empty() {
             return Ok(());
         }
-        let iov = libc::iovec {
+        // `PTRACE_SETREGSET` writes the consumed length back into `iov.iov_len`,
+        // so `iov` must be passed as a mutable pointer.
+        let mut iov = libc::iovec {
             iov_base: xstate.as_ptr() as *mut libc::c_void,
             iov_len: xstate.len(),
         };
@@ -229,7 +241,7 @@ impl SeizedProcess {
                 libc::PTRACE_SETREGSET,
                 self.pid,
                 NT_X86_XSTATE as usize,
-                &iov as *const libc::iovec,
+                &mut iov as *mut libc::iovec,
             )
         };
         if rc < 0 {

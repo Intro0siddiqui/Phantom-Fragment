@@ -3145,10 +3145,18 @@ read dummy
         )
         .expect("session 1 create must succeed");
 
-        // Wait for s1 to exit naturally
-        thread::sleep(Duration::from_millis(300));
-
-        let pool_check = FragmentPool::load(&unique_image).unwrap();
+        // Wait for s1 to exit naturally and its mother/layer cleanup to release the pool slot.
+        // Polling avoids timing flakes on loaded CI runners where a fixed 300ms sleep is too tight.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let pool_check = loop {
+            let check = FragmentPool::load(&unique_image).unwrap();
+            if check.get_pool().sessions.get(&daemon_pid) == Some(&vec![s2.clone()])
+                || std::time::Instant::now() >= deadline
+            {
+                break check;
+            }
+            thread::sleep(Duration::from_millis(25));
+        };
         // s1 should disappear from sessions map, s2 should remain
         assert_eq!(
             pool_check.get_pool().sessions.get(&daemon_pid),

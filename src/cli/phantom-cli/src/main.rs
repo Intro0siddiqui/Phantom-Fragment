@@ -161,17 +161,39 @@ enum Commands {
     Explain(commands::explain::ExplainArgs),
 }
 
-// The CLI is sequential: every command awaits one thing at a time, and the only
-// concurrency it needs (the warm daemon's listener) builds its own multi-thread
-// runtime. A multi-thread runtime here spawned one worker per core before the
-// command was even parsed, which measured ~1.4 ms of the process start.
-#[tokio::main(flavor = "current_thread")]
-async fn main() -> anyhow::Result<()> {
-    // Initialize structured logging with tracing
+// Keep `main()` synchronous so `--version`, `--help`, internal daemon/relay
+// entrypoints, and the synchronous subcommands never spin up a Tokio reactor.
+// Async commands build a single-threaded `current_thread` runtime on demand.
+fn block_on<F: std::future::Future>(fut: F) -> anyhow::Result<F::Output> {
+    let rt = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .map_err(|e| anyhow::anyhow!("Failed to build Tokio runtime: {}", e))?;
+    Ok(rt.block_on(fut))
+}
+
+fn load_config_and_registry() -> anyhow::Result<(config::Config, FragmentRegistry)> {
+    let app_config = config::Config::load().unwrap_or_else(|e| {
+        eprintln!("Warning: Failed to load config: {}", e);
+        config::Config::default()
+    });
+    let registry = FragmentRegistry::new()?;
+    Ok((app_config, registry))
+}
+
+fn main() -> anyhow::Result<()> {
+    let args: Vec<String> = std::env::args().collect();
+
+    // Fast path for `phantom --version` / `-V`: skip logger, clap tree, config, and Tokio.
+    if args.len() == 2 && (args[1] == "--version" || args[1] == "-V") {
+        println!("phantom {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    // Initialize structured logging
     init_logging();
 
     // Check for internal daemon mode BEFORE CLI parsing
-    let args: Vec<String> = std::env::args().collect();
     if args.iter().any(|a| a == "--internal-warm-daemon") {
         return daemon::run_daemon_mode(&args);
     }
@@ -180,7 +202,7 @@ async fn main() -> anyhow::Result<()> {
     }
 
     // Try to run the main logic, handling NeedSudo errors
-    match run_cli().await {
+    match run_cli() {
         Ok(()) => Ok(()),
         Err(e) => {
             // Check if this is a NeedSudo error by checking the error message
@@ -215,60 +237,12 @@ fn reexec_with_sudo() -> anyhow::Result<()> {
     }
 }
 
-async fn run_cli() -> anyhow::Result<()> {
+fn run_cli() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    let app_config = config::Config::load().unwrap_or_else(|e| {
-        eprintln!("Warning: Failed to load config: {}", e);
-        config::Config::default()
-    });
-
-    let mut registry = FragmentRegistry::new()?;
-
+    // Commands that need neither Config nor FragmentRegistry.
     match cli.command {
-        Commands::Create(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::create::exec(ctx, args).await?;
-        }
-        Commands::Run(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::run::exec(ctx, args).await?;
-        }
-        Commands::List(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::list::exec(ctx, args)?;
-        }
-        Commands::Logs(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::logs::exec(ctx, args).await?;
-        }
-        Commands::Destroy(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::delete::exec(ctx, args)?;
-        }
-        Commands::Health(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::health::exec(ctx, args)?;
-        }
-        Commands::Session { command } => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::session::exec(ctx, command)?;
-        }
-        Commands::Warm { command } => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::warm::exec(ctx, command).await?;
-        }
-        Commands::Metrics { command } => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::metrics::exec(ctx, command)?;
-        }
-        Commands::Clean(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::clean::exec(ctx, args)?;
-        }
-        Commands::Migrate(args) => {
-            phantom_migrate::run(args)?;
-        }
+        Commands::Migrate(args) => return phantom_migrate::run(args),
         Commands::Build(args) => {
             if args.verbose {
                 let _ = env_logger::Builder::from_env(
@@ -276,70 +250,45 @@ async fn run_cli() -> anyhow::Result<()> {
                 )
                 .try_init();
             }
-            phantom_build::run(args).await?;
+            return block_on(phantom_build::run(args))?;
         }
-        Commands::Search(args) => {
+        Commands::Explain(args) => return commands::explain::exec(args),
+        other => {
+            let (app_config, mut registry) = load_config_and_registry()?;
             let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::search::exec(ctx, args).await?;
-        }
-        Commands::Images(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::images::exec(ctx, args)?;
-        }
-        Commands::Network { command } => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::network::exec(ctx, command).await?;
-        }
-        Commands::Profile { command } => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::profile::exec(ctx, command)?;
-        }
-        Commands::Inspect(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::inspect::exec(ctx, args)?;
-        }
-        Commands::Update(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::update::exec(ctx, args)?;
-        }
-        Commands::Restart(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::restart::exec(ctx, args)?;
-        }
-        Commands::Monitor(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::monitor::exec(ctx, args)?;
-        }
-        Commands::Benchmark(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::benchmark::exec(ctx, args)?;
-        }
-        Commands::Volume { command } => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::volume::exec(ctx, command).await?;
-        }
-        Commands::Security { command } => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::security::exec(ctx, command).await?;
-        }
-        Commands::Registry { command } => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::registry::exec(ctx, command).await?;
-        }
-        Commands::Debug { command } => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::debug::exec(ctx, command)?;
-        }
-        Commands::Stop(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::stop::exec(ctx, args)?;
-        }
-        Commands::Status(args) => {
-            let ctx = CommandContext::new(&app_config, &mut registry);
-            commands::status::exec(ctx, args)?;
-        }
-        Commands::Explain(args) => {
-            commands::explain::exec(args)?;
+
+            match other {
+                Commands::Create(args) => block_on(commands::create::exec(ctx, args))??,
+                Commands::Run(args) => block_on(commands::run::exec(ctx, args))??,
+                Commands::List(args) => commands::list::exec(ctx, args)?,
+                Commands::Logs(args) => block_on(commands::logs::exec(ctx, args))??,
+                Commands::Destroy(args) => commands::delete::exec(ctx, args)?,
+                Commands::Health(args) => commands::health::exec(ctx, args)?,
+                Commands::Session { command } => commands::session::exec(ctx, command)?,
+                Commands::Warm { command } => block_on(commands::warm::exec(ctx, command))??,
+                Commands::Metrics { command } => commands::metrics::exec(ctx, command)?,
+                Commands::Clean(args) => commands::clean::exec(ctx, args)?,
+                Commands::Search(args) => block_on(commands::search::exec(ctx, args))??,
+                Commands::Images(args) => commands::images::exec(ctx, args)?,
+                Commands::Network { command } => block_on(commands::network::exec(ctx, command))??,
+                Commands::Profile { command } => commands::profile::exec(ctx, command)?,
+                Commands::Inspect(args) => commands::inspect::exec(ctx, args)?,
+                Commands::Update(args) => commands::update::exec(ctx, args)?,
+                Commands::Restart(args) => commands::restart::exec(ctx, args)?,
+                Commands::Monitor(args) => commands::monitor::exec(ctx, args)?,
+                Commands::Benchmark(args) => commands::benchmark::exec(ctx, args)?,
+                Commands::Volume { command } => block_on(commands::volume::exec(ctx, command))??,
+                Commands::Security { command } => {
+                    block_on(commands::security::exec(ctx, command))??
+                }
+                Commands::Registry { command } => {
+                    block_on(commands::registry::exec(ctx, command))??
+                }
+                Commands::Debug { command } => commands::debug::exec(ctx, command)?,
+                Commands::Stop(args) => commands::stop::exec(ctx, args)?,
+                Commands::Status(args) => commands::status::exec(ctx, args)?,
+                Commands::Migrate(_) | Commands::Build(_) | Commands::Explain(_) => unreachable!(),
+            }
         }
     }
 

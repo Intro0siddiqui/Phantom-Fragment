@@ -53,9 +53,10 @@ fn token_cache_key(registry: &str, service: &str, scope: &str) -> String {
 
 /// Path of the cache file for a (registry, service, scope) triple.
 fn token_cache_path(cache_dir: &Path, registry: &str, service: &str, scope: &str) -> PathBuf {
-    cache_dir
-        .join("tokens")
-        .join(format!("{}.json", token_cache_key(registry, service, scope)))
+    cache_dir.join("tokens").join(format!(
+        "{}.json",
+        token_cache_key(registry, service, scope)
+    ))
 }
 
 /// A cached token is reusable only if it outlives the safety margin.
@@ -93,7 +94,9 @@ fn cached_token(
     };
 
     match serde_json::from_str::<CachedToken>(&content) {
-        Ok(cached) if !cached.token.is_empty() && token_is_valid(cached.expires_at_unix, now_unix) => {
+        Ok(cached)
+            if !cached.token.is_empty() && token_is_valid(cached.expires_at_unix, now_unix) =>
+        {
             Some(cached.token)
         }
         Ok(_) => {
@@ -325,7 +328,12 @@ impl RegistryClient {
         }
 
         // Try token endpoint first
-        let result = self.client.get(url).query(&[("scope", &scope)]).send().await;
+        let result = self
+            .client
+            .get(url)
+            .query(&[("scope", &scope)])
+            .send()
+            .await;
 
         match result {
             Ok(response) if response.status().is_success() => {
@@ -563,23 +571,43 @@ mod tests {
 
     #[test]
     fn test_token_cache_key_stable_and_scoped() {
-        let key = token_cache_key("docker.io", "registry.docker.io", "repository:library/alpine:pull");
+        let key = token_cache_key(
+            "docker.io",
+            "registry.docker.io",
+            "repository:library/alpine:pull",
+        );
         assert_eq!(
             key,
-            token_cache_key("docker.io", "registry.docker.io", "repository:library/alpine:pull")
+            token_cache_key(
+                "docker.io",
+                "registry.docker.io",
+                "repository:library/alpine:pull"
+            )
         );
         // Different scope / registry / service must give different keys.
         assert_ne!(
             key,
-            token_cache_key("docker.io", "registry.docker.io", "repository:library/ubuntu:pull")
+            token_cache_key(
+                "docker.io",
+                "registry.docker.io",
+                "repository:library/ubuntu:pull"
+            )
         );
         assert_ne!(
             key,
-            token_cache_key("ghcr.io", "registry.docker.io", "repository:library/alpine:pull")
+            token_cache_key(
+                "ghcr.io",
+                "registry.docker.io",
+                "repository:library/alpine:pull"
+            )
         );
         assert_ne!(
             key,
-            token_cache_key("docker.io", "other-service", "repository:library/alpine:pull")
+            token_cache_key(
+                "docker.io",
+                "other-service",
+                "repository:library/alpine:pull"
+            )
         );
     }
 
@@ -588,11 +616,19 @@ mod tests {
         // A hostile scope (path traversal attempt) must still yield a
         // single, safe path component: 64 lowercase hex chars + ".json".
         let cache_dir = PathBuf::from("/tmp/cache");
-        let path = token_cache_path(&cache_dir, "docker.io", "registry.docker.io", "../../etc/passwd");
+        let path = token_cache_path(
+            &cache_dir,
+            "docker.io",
+            "registry.docker.io",
+            "../../etc/passwd",
+        );
         let file_name = path.file_name().unwrap().to_str().unwrap();
         let hex = file_name.strip_suffix(".json").unwrap();
         assert_eq!(hex.len(), 64);
-        assert!(hex.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        assert!(
+            hex.chars()
+                .all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase())
+        );
         assert!(!file_name.contains('/') && !file_name.contains('\\'));
         assert_eq!(path.parent().unwrap(), cache_dir.join("tokens").as_path());
     }
