@@ -58,10 +58,6 @@ impl PhantomPaths {
     pub fn layers(&self) -> PathBuf {
         self.base.join("layers")
     }
-
-    pub fn bin(&self) -> PathBuf {
-        self.base.join("bin")
-    }
 }
 
 impl Default for PhantomPaths {

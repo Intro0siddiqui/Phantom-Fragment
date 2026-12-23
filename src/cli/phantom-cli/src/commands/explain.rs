@@ -78,7 +78,7 @@ pub fn exec(_args: ExplainArgs) -> Result<()> {
         println!("  - Kernel 5.7+ for BPF-LSM");
         println!("  - Kernel 5.13+ for Landlock");
         println!("  - Cgroups v2 support");
-        println!("  - bubblewrap or proot for rootless operation");
+        println!("  - Unprivileged user namespaces for rootless operation");
     } else {
         println!(
             "Run {} for more information.",

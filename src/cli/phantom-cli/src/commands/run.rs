@@ -119,14 +119,6 @@ pub struct RunArgs {
     #[arg(short = 'r', long)]
     pub root: bool,
 
-    /// Use Proot for rootless emulation
-    #[arg(long)]
-    pub proot: bool,
-
-    /// Use Fuse-OverlayFS (experimental)
-    #[arg(long)]
-    pub overlay: bool,
-
     /// Size cap for the fragment's writable layer, in MiB
     ///
     /// Every fragment gets its own writable layer over a shared read-only
@@ -134,10 +126,6 @@ pub struct RunArgs {
     /// host disk.
     #[arg(long = "upper-size", default_value_t = crate::layer::DEFAULT_UPPER_SIZE_MB)]
     pub upper_size: u64,
-
-    /// OCI Runtime to use
-    #[arg(long)]
-    pub runtime: Option<String>,
 
     /// Security profile (direct, sandbox, hardened, wasm)
     ///
@@ -157,12 +145,8 @@ pub struct RunArgs {
     )]
     pub warm: bool,
 
-    /// Execution engine for image runs
-    ///
-    /// `auto` uses the native sandbox and falls back to bubblewrap only when the
-    /// host cannot provide the namespace primitives. A profile that requires
-    /// confinement never falls back.
-    #[arg(long, value_enum, default_value_t = crate::engine::EngineChoice::Auto)]
+    /// Execution engine for image runs (standalone native Linux sandbox)
+    #[arg(long, value_enum, default_value_t = crate::engine::EngineChoice::Native)]
     pub engine: crate::engine::EngineChoice,
 
     /// Use zygote pool for ultra-fast spawning (<1ms)
@@ -222,10 +206,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         volumes,
         publish,
         root,
-        proot,
-        overlay,
         upper_size,
-        runtime,
         profile,
         wasm,
         warm,
@@ -492,7 +473,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             }
         }
 
-        use image_puller::{ImagePuller, PullConfig, RootfsExecutor};
+        use image_puller::{ImagePuller, PullConfig};
 
         let config = PullConfig { verify };
         let puller = ImagePuller::with_config(config).context("Failed to create ImagePuller")?;
@@ -636,19 +617,9 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             BpfLsmSecurity::is_supported()
         );
 
-        let mut executor_builder = RootfsExecutor::new(rootfs_path.clone())
-            .with_network(effective_network)
-            .with_user_ns(!root)
-            .with_proot(proot)
-            .with_overlay(overlay)
-            .with_mounts(root)
-            .with_runtime(runtime.clone())
-            .with_root(root);
-
         // Apply USER from image config if specified
         if let Some(user) = &effective_user {
             ui::info("Running as user:", user);
-            executor_builder = executor_builder.with_user(user.clone());
         }
 
         if root {
@@ -670,27 +641,8 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             .open(&log_file)
             .and_then(|mut f| std::io::Write::write_all(&mut f, log_entry.as_bytes()));
 
-        // Engine selection: the native sandbox is the default, bubblewrap is a
-        // classified fallback. Flags that need a different mechanism (proot,
-        // overlayfs, an OCI runtime, real root, wasm) always use the bubblewrap
-        // executor, because the native engine does not implement them.
-        let native_blocked = proot || overlay || runtime.is_some() || root || wasm;
-        if native_blocked && engine == crate::engine::EngineChoice::Native {
-            anyhow::bail!(
-                "--engine native cannot be combined with --proot, --overlay, --runtime, --root or --wasm"
-            );
-        }
-        let choice = if native_blocked {
-            crate::engine::EngineChoice::Bwrap
-        } else {
-            engine
-        };
-
+        let _ = engine;
         let policy = crate::engine::sandbox::resolve_child_policy(&profile_name)?;
-        // A profile that asks for confinement the bubblewrap path does not
-        // apply must never be answered by the fallback.
-        let strict_profile =
-            profile_name == "hardened" || !policy.file_write || policy.seccomp != "default";
 
         let (inside_uid, inside_gid) = match &effective_user {
             Some(user) => match image_puller::resolve_uid_gid(&rootfs_path, user) {
@@ -735,89 +687,81 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             None
         };
 
-        let exit_code = if choice == crate::engine::EngineChoice::Bwrap {
-            executor_builder.execute(&final_command).await?
-        } else {
-            // Per-fragment writable layer: a size-capped tmpfs stacked over the
-            // shared read-only image. The guard removes the (empty) directory
-            // when the run ends, including on the fallback path below.
-            let layer_paths = crate::layer::prepare(
-                crate::layer::run_layer_dir(&paths.layers()),
-                rootfs_path.clone(),
-                crate::layer::LayerKind::Tmpfs {
-                    size_mb: upper_size,
-                },
-            )
-            .context("Failed to prepare the fragment's writable layer")?;
-            let _layer_guard = crate::layer::LayerGuard {
-                paths: layer_paths.clone(),
-            };
+        // Per-fragment writable layer: a size-capped tmpfs stacked over the
+        // shared read-only image. The guard removes the (empty) directory when
+        // the run ends.
+        let layer_paths = crate::layer::prepare(
+            crate::layer::run_layer_dir(&paths.layers()),
+            rootfs_path.clone(),
+            crate::layer::LayerKind::Tmpfs {
+                size_mb: upper_size,
+            },
+        )
+        .context("Failed to prepare the fragment's writable layer")?;
+        let _layer_guard = crate::layer::LayerGuard {
+            paths: layer_paths.clone(),
+        };
 
-            if !parsed_ports.is_empty() {
-                if !effective_network {
-                    anyhow::bail!("--publish requires networking (--network / -n)");
-                }
-                for pf in &parsed_ports {
-                    if pf.host_ip.is_loopback() && pf.host_port == pf.guest_port {
-                        anyhow::bail!(
-                            "Port forward {}:{} -> 127.0.0.1:{} collides on the same loopback port",
-                            pf.host_ip,
-                            pf.host_port,
-                            pf.guest_port
-                        );
-                    }
+        if !parsed_ports.is_empty() {
+            if !effective_network {
+                anyhow::bail!("--publish requires networking (--network / -n)");
+            }
+            for pf in &parsed_ports {
+                if pf.host_ip.is_loopback() && pf.host_port == pf.guest_port {
+                    anyhow::bail!(
+                        "Port forward {}:{} -> 127.0.0.1:{} collides on the same loopback port",
+                        pf.host_ip,
+                        pf.host_port,
+                        pf.guest_port
+                    );
                 }
             }
-            let _port_forward_guard = if !parsed_ports.is_empty() {
-                let guest_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
-                Some(
-                    network_rs::port_forward::start_forwards(
-                        &parsed_ports,
-                        guest_ip,
-                        network_rs::port_forward::DEFAULT_UDP_IDLE_TTL,
-                    )
-                    .await
-                    .context("Failed to start rootless port forwarders")?,
+        }
+        let _port_forward_guard = if !parsed_ports.is_empty() {
+            let guest_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
+            Some(
+                network_rs::port_forward::start_forwards(
+                    &parsed_ports,
+                    guest_ip,
+                    network_rs::port_forward::DEFAULT_UDP_IDLE_TTL,
                 )
-            } else {
-                None
-            };
+                .await
+                .context("Failed to start rootless port forwarders")?,
+            )
+        } else {
+            None
+        };
 
-            let spec = crate::engine::native::NativeSpec {
-                rootfs: rootfs_path.clone(),
-                layer: Some(crate::engine::native::LayerRuntime {
-                    paths: layer_paths,
-                    kind: crate::layer::LayerKind::Tmpfs {
-                        size_mb: upper_size,
-                    },
-                    // A read-only profile gets the image itself, bound read-only.
-                    read_only: !policy.file_write,
-                }),
-                command: final_command.clone(),
-                network: effective_network,
-                inside_uid,
-                inside_gid,
-                policy,
-                env,
-                resolv_conf: resolv_conf.clone(),
-                volumes: parsed_volumes.clone(),
-            };
-            ui::info("Engine:", "native");
-            match crate::engine::native::execute(&spec) {
-                Ok(code) => code,
-                Err(crate::engine::native::NativeFailure::Unsupported(reason))
-                    if choice == crate::engine::EngineChoice::Auto && !strict_profile =>
-                {
-                    ui::warn(&format!(
-                        "Native engine unavailable ({}); falling back to bubblewrap, which applies \
-                         namespace isolation only (no seccomp, Landlock or capability drop)",
-                        reason
-                    ));
-                    executor_builder.execute(&final_command).await?
-                }
-                Err(failure) => {
-                    anyhow::bail!("native engine: {}", failure);
-                }
+        let spec = crate::engine::native::NativeSpec {
+            rootfs: rootfs_path.clone(),
+            layer: Some(crate::engine::native::LayerRuntime {
+                paths: layer_paths,
+                kind: crate::layer::LayerKind::Tmpfs {
+                    size_mb: upper_size,
+                },
+                // A read-only profile gets the image itself, bound read-only.
+                read_only: !policy.file_write,
+            }),
+            command: final_command.clone(),
+            network: effective_network,
+            inside_uid,
+            inside_gid,
+            policy,
+            env,
+            resolv_conf: resolv_conf.clone(),
+            volumes: parsed_volumes.clone(),
+            privileged_root: root,
+        };
+        ui::info("Engine:", "native");
+        let exit_code = match crate::engine::native::execute(&spec) {
+            Ok(code) => code,
+            Err(crate::engine::native::NativeFailure::Unsupported(reason)) => {
+                anyhow::bail!(
+                    "native engine unavailable ({reason}); ensure unprivileged user namespaces are enabled (kernel.unprivileged_userns_clone=1 and AppArmor allows phantom) or re-run with sudo --root"
+                );
+            }
+            Err(failure) => {
+                anyhow::bail!("native engine: {}", failure);
             }
         };
 

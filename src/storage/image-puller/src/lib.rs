@@ -7,11 +7,8 @@
 //! - Content-addressable storage via image-store-rs
 //! - SHA256 verification of downloaded layers
 
-pub mod fuse_overlayfs;
-pub mod oci_config;
-pub mod proot;
-pub mod rootfs_executor;
-pub use rootfs_executor::{RootfsExecutor, resolve_uid_gid};
+pub mod user_resolve;
+pub use user_resolve::resolve_uid_gid;
 
 use anyhow::{Context, Result};
 use flate2::read::GzDecoder;

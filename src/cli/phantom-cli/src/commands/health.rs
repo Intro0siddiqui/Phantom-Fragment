@@ -10,22 +10,6 @@ pub struct HealthArgs {}
 
 use crate::commands::CommandContext;
 
-/// Check if a command/tool is available in PATH or a specific directory
-fn command_exists(cmd: &str, extra_dir: Option<&Path>) -> bool {
-    if which::which(cmd).is_ok() {
-        return true;
-    }
-
-    if let Some(dir) = extra_dir {
-        let path = dir.join(cmd);
-        if path.exists() {
-            return true;
-        }
-    }
-
-    false
-}
-
 /// Get kernel version as string
 fn get_kernel_version() -> String {
     if let Ok(content) = fs::read_to_string("/proc/sys/kernel/osrelease") {
@@ -118,7 +102,7 @@ fn check_seccomp_status() -> (&'static str, &'static str) {
 }
 
 pub fn exec(ctx: CommandContext, _args: HealthArgs) -> Result<()> {
-    let CommandContext { paths, .. } = ctx;
+    let _ = ctx;
     print_header("System Health");
     print_divider_full();
 
@@ -165,26 +149,13 @@ pub fn exec(ctx: CommandContext, _args: HealthArgs) -> Result<()> {
     };
     println!("  {} Cgroups: {}", cgroups_icon, cgroups);
 
-    // Bubblewrap status
-    let bwrap = if command_exists("bwrap", None) {
-        ("Available", "✓".green())
-    } else {
-        ("Unavailable", "✗".red())
+    // Native user-namespace readiness
+    let userns = match fs::read_to_string("/proc/sys/kernel/unprivileged_userns_clone") {
+        Ok(val) if val.trim() == "0" => ("Disabled (unprivileged_userns_clone=0)", "✗".red()),
+        _ if Path::new("/proc/self/ns/user").exists() => ("Available (native engine)", "✓".green()),
+        _ => ("Unavailable", "✗".red()),
     };
-    println!("  {} Bubblewrap: {}", bwrap.1, bwrap.0);
-
-    // Proot status (fallback)
-    let bin_dir = paths.bin();
-    let proot = if command_exists("proot", Some(&bin_dir)) {
-        if !command_exists("bwrap", None) {
-            ("Available (fallback)", "⚠".yellow())
-        } else {
-            ("Available", "✓".green())
-        }
-    } else {
-        ("Unavailable", "✗".red())
-    };
-    println!("  {} Proot: {}", proot.1, proot.0);
+    println!("  {} User namespaces: {}", userns.1, userns.0);
 
     Ok(())
 }

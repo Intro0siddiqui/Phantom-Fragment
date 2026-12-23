@@ -91,6 +91,8 @@ pub(crate) struct NativeSpec {
     pub(crate) resolv_conf: Option<PathBuf>,
     /// User-requested bind mounts and named volumes (`--volume src:dst[:ro|:rw]`).
     pub(crate) volumes: Vec<crate::volume_spec::VolumeMount>,
+    /// Run as real host root (`--root`) without `CLONE_NEWUSER`.
+    pub(crate) privileged_root: bool,
 }
 
 /// Why the native engine could not run the command.
@@ -254,6 +256,11 @@ impl Command {
 
 /// Run `spec` in a fresh sandbox and return the command's exit code.
 pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailure> {
+    if spec.privileged_root && nix::unistd::geteuid().as_raw() != 0 {
+        return Err(NativeFailure::Fatal(
+            "--root requires root privileges (re-run with sudo)".into(),
+        ));
+    }
     let host_uid = nix::unistd::getuid().as_raw();
     let host_gid = nix::unistd::getgid().as_raw();
 
@@ -432,11 +439,13 @@ fn run_sandbox(
 
     use nix::sched::{CloneFlags, unshare};
 
-    let mut flags = CloneFlags::CLONE_NEWUSER
-        | CloneFlags::CLONE_NEWNS
+    let mut flags = CloneFlags::CLONE_NEWNS
         | CloneFlags::CLONE_NEWPID
         | CloneFlags::CLONE_NEWIPC
         | CloneFlags::CLONE_NEWUTS;
+    if !ctx.spec.privileged_root {
+        flags |= CloneFlags::CLONE_NEWUSER;
+    }
     if !ctx.spec.network {
         flags |= CloneFlags::CLONE_NEWNET;
     }
@@ -445,22 +454,24 @@ fn run_sandbox(
         report(report_fd, b'U', "unshare");
     }
 
-    // Supplementary groups inherited from the host cannot be cleared here:
-    // `setgroups(2)` is only allowed once `gid_map` exists, and an unprivileged
-    // `gid_map` write requires `setgroups=deny`, which permanently blocks
-    // `setgroups(2)`. They stay in the group list but none of them is mapped in
-    // the new namespace, so they appear as the overflow gid (65534) and grant
-    // nothing on the host. This matches the warm mother's behaviour.
-    if let Err(e) = write_proc_file("/proc/self/setgroups", b"deny")
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        report(report_fd, b'U', "write /proc/self/setgroups");
-    }
-    if write_proc_file("/proc/self/uid_map", uid_map.as_bytes()).is_err() {
-        report(report_fd, b'U', "write /proc/self/uid_map");
-    }
-    if write_proc_file("/proc/self/gid_map", gid_map.as_bytes()).is_err() {
-        report(report_fd, b'U', "write /proc/self/gid_map");
+    if !ctx.spec.privileged_root {
+        // Supplementary groups inherited from the host cannot be cleared here:
+        // `setgroups(2)` is only allowed once `gid_map` exists, and an unprivileged
+        // `gid_map` write requires `setgroups=deny`, which permanently blocks
+        // `setgroups(2)`. They stay in the group list but none of them is mapped in
+        // the new namespace, so they appear as the overflow gid (65534) and grant
+        // nothing on the host. This matches the warm mother's behaviour.
+        if let Err(e) = write_proc_file("/proc/self/setgroups", b"deny")
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            report(report_fd, b'U', "write /proc/self/setgroups");
+        }
+        if write_proc_file("/proc/self/uid_map", uid_map.as_bytes()).is_err() {
+            report(report_fd, b'U', "write /proc/self/uid_map");
+        }
+        if write_proc_file("/proc/self/gid_map", gid_map.as_bytes()).is_err() {
+            report(report_fd, b'U', "write /proc/self/gid_map");
+        }
     }
 
     // Make all mounts private so they do not propagate to the host.
