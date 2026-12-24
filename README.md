@@ -175,7 +175,7 @@ Phantom Fragment ships an agent skill at [`.opencode/skills/phantom/SKILL.md`](.
 
 ## 📜 License
 
-Distributed under the MIT License. See `LICENSE` for more information.
+Distributed under the GNU General Public License v2.0 or later (`GPL-2.0-or-later`). See `LICENSE` for more information.
 
 
 ---

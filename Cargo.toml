@@ -55,6 +55,7 @@ members = [
 version = "3.1.0"
 edition = "2024"
 rust-version = "1.99.1"
+license = "GPL-2.0-or-later"
 
 [workspace.dependencies]
 # Common dependencies

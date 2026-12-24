@@ -2,6 +2,7 @@
 name = "oci-registry-rs"
 version.workspace = true
 edition.workspace = true
+license = "GPL-2.0-or-later"
 description = "OCI Registry client for Phantom Fragment - pull and push container images"
 
 [dependencies]

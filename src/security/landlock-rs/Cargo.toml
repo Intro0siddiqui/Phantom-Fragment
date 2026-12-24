@@ -2,6 +2,7 @@
 name = "landlock-rs"
 version.workspace = true
 edition.workspace = true
+license = "GPL-2.0-or-later"
 
 [dependencies]
 types-rs = { path = "../../core/types/types-rs" }

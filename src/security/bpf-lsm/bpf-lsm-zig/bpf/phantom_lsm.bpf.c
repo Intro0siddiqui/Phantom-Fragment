@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Phantom Fragment - Minimalist eBPF LSM Security Monitor
 //
 // Freestanding BPF C program (no libbpf / vmlinux.h dependency).

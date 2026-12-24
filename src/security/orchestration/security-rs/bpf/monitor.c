@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-2.0
+// SPDX-License-Identifier: GPL-2.0-or-later
 // Phantom Fragment - BPF-LSM Security Monitor
 //
 // Implements LSM hooks via eBPF for:

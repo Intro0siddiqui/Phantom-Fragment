@@ -2,6 +2,7 @@
 name = "cgroups-rs"
 version.workspace = true
 edition.workspace = true
+license = "GPL-2.0-or-later"
 
 [dependencies]
 colored = "2.0"

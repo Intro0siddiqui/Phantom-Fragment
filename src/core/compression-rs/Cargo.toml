@@ -2,6 +2,7 @@
 name = "compression-rs"
 version.workspace = true
 edition.workspace = true
+license = "GPL-2.0-or-later"
 
 [dependencies]
 anyhow = { workspace = true }

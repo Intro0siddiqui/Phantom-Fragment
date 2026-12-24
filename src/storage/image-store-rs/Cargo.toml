@@ -2,6 +2,7 @@
 name = "image-store-rs"
 version.workspace = true
 edition.workspace = true
+license = "GPL-2.0-or-later"
 
 [dependencies]
 anyhow = "1.0"

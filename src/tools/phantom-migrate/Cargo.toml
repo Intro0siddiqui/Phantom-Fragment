@@ -2,6 +2,7 @@
 name = "phantom-migrate"
 version.workspace = true
 edition.workspace = true
+license = "GPL-2.0-or-later"
 
 [lib]
 name = "phantom_migrate"

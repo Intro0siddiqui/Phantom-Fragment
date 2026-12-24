@@ -2,6 +2,7 @@
 name = "memory-rs"
 version.workspace = true
 edition.workspace = true
+license = "GPL-2.0-or-later"
 
 [features]
 default = ["numa"]

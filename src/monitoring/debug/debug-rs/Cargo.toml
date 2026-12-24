@@ -3,8 +3,7 @@ name = "phantom-debug"
 version.workspace = true
 edition.workspace = true
 description = "Debug and monitoring utilities for Phantom Fragment"
-license = "MIT OR Apache-2.0"
-
+license = "GPL-2.0-or-later"
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"

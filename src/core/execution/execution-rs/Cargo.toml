@@ -2,6 +2,7 @@
 name = "execution-rs"
 version.workspace = true
 edition.workspace = true
+license = "GPL-2.0-or-later"
 
 [dependencies]
 serde = { version = "1.0", features = ["derive"] }
