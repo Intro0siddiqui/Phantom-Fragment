@@ -434,8 +434,8 @@ impl BuildExecutor {
         Ok(())
     }
 
-    /// Helper method to construct bwrap command arguments safely
-    pub fn build_bwrap_args(&self, command: &[String]) -> Result<Vec<String>> {
+    /// Build the argv for a RUN instruction (shell form vs exec form).
+    pub fn build_run_argv(&self, command: &[String]) -> Result<Vec<String>> {
         if command.is_empty() {
             anyhow::bail!("RUN command cannot be empty");
         }
@@ -443,57 +443,17 @@ impl BuildExecutor {
         let substituted_command: Vec<String> =
             command.iter().map(|c| self.substitute_vars(c)).collect();
 
-        let build_rootfs = self
-            .context
-            .build_rootfs
-            .to_str()
-            .context("Build rootfs path is not valid UTF-8")?
-            .to_string();
-        let workdir = self
-            .context
-            .workdir
-            .to_str()
-            .context("Build workdir path is not valid UTF-8")?
-            .to_string();
-
-        let mut bwrap_args = vec![
-            "--bind".to_string(),
-            build_rootfs,
-            "/".to_string(),
-            // Essential mounts
-            "--dev".to_string(),
-            "/dev".to_string(),
-            "--proc".to_string(),
-            "/proc".to_string(),
-            "--tmpfs".to_string(),
-            "/tmp".to_string(),
-            "--chdir".to_string(),
-            workdir,
-            // Explicitly unshare everything EXCEPT network
-            "--unshare-user".to_string(),
-            "--unshare-ipc".to_string(),
-            "--unshare-pid".to_string(),
-            "--unshare-uts".to_string(),
-            // Share network
-            "--share-net".to_string(),
-            // Bind DNS (Host -> Container)
-            "--ro-bind".to_string(),
-            "/etc/resolv.conf".to_string(),
-            "/etc/resolv.conf".to_string(),
-            "--die-with-parent".to_string(),
-        ];
-
         if substituted_command.len() == 1 {
             // Shell form: RUN <command>
-            bwrap_args.push("/bin/sh".to_string());
-            bwrap_args.push("-c".to_string());
-            bwrap_args.push(substituted_command[0].clone());
+            Ok(vec![
+                "/bin/sh".to_string(),
+                "-c".to_string(),
+                substituted_command[0].clone(),
+            ])
         } else {
             // Exec form: RUN ["executable", "param1", "param2"]
-            bwrap_args.extend(substituted_command);
+            Ok(substituted_command)
         }
-
-        Ok(bwrap_args)
     }
 
     /// Execute RUN instruction
@@ -527,33 +487,28 @@ impl BuildExecutor {
             }
         }
 
-        let bwrap_args = self.build_bwrap_args(command)?;
+        let argv = self.build_run_argv(command)?;
+        log::debug!("      Executing in build sandbox: {:?}", argv);
 
-        log::debug!("      Executing with bwrap: {:?}", bwrap_args);
+        let code = crate::sandbox::run(
+            &self.context.build_rootfs,
+            &self.context.workdir,
+            &argv,
+            &self.context.environment,
+        )
+        .context("Failed to execute RUN command in build sandbox")?;
 
-        // Try to execute with bwrap
-        let result = Command::new("bwrap")
-            .args(&bwrap_args)
-            .envs(&self.context.environment)
-            .status();
-
-        match result {
-            Ok(status) if status.success() => {
-                log::info!("      ✓ Command completed successfully");
-                // Create a layer hash for this instruction
-                let layer_hash = self.calculate_cache_key(&Instruction::Run {
-                    command: command.to_vec(),
-                    mounts: mounts.to_vec(),
-                });
-                self.context.layers.push(layer_hash);
-            }
-            Ok(status) => {
-                anyhow::bail!("RUN command exited with non-zero status: {}", status);
-            }
-            Err(e) => {
-                anyhow::bail!("Failed to execute RUN command with bwrap: {}", e);
-            }
+        if code != 0 {
+            anyhow::bail!("RUN command exited with non-zero status: {}", code);
         }
+
+        log::info!("      ✓ Command completed successfully");
+        // Create a layer hash for this instruction
+        let layer_hash = self.calculate_cache_key(&Instruction::Run {
+            command: command.to_vec(),
+            mounts: mounts.to_vec(),
+        });
+        self.context.layers.push(layer_hash);
 
         Ok(())
     }
@@ -1033,21 +988,16 @@ mod tests {
 
         // Single element command -> shell form (/bin/sh -c)
         let shell_cmd = vec!["echo $MY_VAR".to_string()];
-        let shell_args = executor.build_bwrap_args(&shell_cmd).unwrap();
+        let shell_args = executor.build_run_argv(&shell_cmd).unwrap();
 
-        assert_eq!(shell_args.last().unwrap(), "echo world");
-        assert_eq!(shell_args[shell_args.len() - 3], "/bin/sh");
-        assert_eq!(shell_args[shell_args.len() - 2], "-c");
+        assert_eq!(shell_args, vec!["/bin/sh", "-c", "echo world"]);
 
         // Multi element command -> exec form (direct execution)
         let exec_cmd = vec!["echo".to_string(), "$MY_VAR; touch /tmp/pwned".to_string()];
-        let exec_args = executor.build_bwrap_args(&exec_cmd).unwrap();
+        let exec_args = executor.build_run_argv(&exec_cmd).unwrap();
 
-        // Should NOT contain /bin/sh or -c at the command position
-        assert_ne!(exec_args[exec_args.len() - 2], "/bin/sh");
-        assert_eq!(exec_args[exec_args.len() - 2], "echo");
-        // Argument passed directly without shell interpretation
-        assert_eq!(exec_args.last().unwrap(), "world; touch /tmp/pwned");
+        // Exec form is passed directly without shell wrapping or interpretation
+        assert_eq!(exec_args, vec!["echo", "world; touch /tmp/pwned"]);
     }
 
     #[test]
@@ -1056,7 +1006,7 @@ mod tests {
         let executor = BuildExecutor::new(ctx);
 
         let empty_cmd: Vec<String> = vec![];
-        let result = executor.build_bwrap_args(&empty_cmd);
+        let result = executor.build_run_argv(&empty_cmd);
         assert!(result.is_err());
         assert_eq!(
             result.unwrap_err().to_string(),

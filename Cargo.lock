@@ -2784,6 +2784,7 @@ dependencies = [
  "hex",
  "image-store-rs",
  "log",
+ "nix 0.31.3",
  "pest",
  "pest_derive",
  "reqwest",

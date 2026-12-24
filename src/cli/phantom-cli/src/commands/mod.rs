@@ -2,7 +2,6 @@ use crate::config::{Config, PhantomPaths};
 use crate::fragment_registry::FragmentRegistry;
 
 pub mod benchmark;
-pub mod build;
 pub mod clean;
 pub mod create;
 #[cfg(feature = "debug")]
