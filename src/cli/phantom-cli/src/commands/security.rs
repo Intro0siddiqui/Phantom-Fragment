@@ -1,5 +1,8 @@
-use anyhow::{Context, Result};
+#[cfg(feature = "scanner")]
+use anyhow::Context;
+use anyhow::Result;
 use colored::*;
+#[cfg(feature = "scanner")]
 use std::path::PathBuf;
 
 use crate::ui::print_header;
@@ -15,6 +18,7 @@ pub enum SecurityCommands {
         comprehensive: bool,
     },
     /// Scan for vulnerabilities
+    #[cfg(feature = "scanner")]
     Scan {
         /// Target (fragment name or image)
         target: String,
@@ -32,6 +36,7 @@ pub enum SecurityCommands {
         rootfs: Option<String>,
     },
     /// List known vulnerabilities in database
+    #[cfg(feature = "scanner")]
     ListVulns {
         /// Filter by package name
         #[arg(long)]
@@ -41,6 +46,7 @@ pub enum SecurityCommands {
         severity: Option<String>,
     },
     /// Update vulnerability database
+    #[cfg(feature = "scanner")]
     UpdateDb,
 }
 
@@ -99,6 +105,7 @@ pub async fn exec(ctx: CommandContext<'_>, command: SecurityCommands) -> Result<
             println!("    • Set appropriate resource limits");
         }
 
+        #[cfg(feature = "scanner")]
         SecurityCommands::Scan {
             target,
             depth,
@@ -208,6 +215,7 @@ pub async fn exec(ctx: CommandContext<'_>, command: SecurityCommands) -> Result<
             }
         }
 
+        #[cfg(feature = "scanner")]
         SecurityCommands::ListVulns { package, severity } => {
             print_header("Vulnerability Database");
 
@@ -256,6 +264,7 @@ pub async fn exec(ctx: CommandContext<'_>, command: SecurityCommands) -> Result<
             }
         }
 
+        #[cfg(feature = "scanner")]
         SecurityCommands::UpdateDb => {
             print_header("Update Vulnerability Database");
 
@@ -285,6 +294,7 @@ pub async fn exec(ctx: CommandContext<'_>, command: SecurityCommands) -> Result<
 }
 
 /// Parse severity string to Severity enum
+#[cfg(feature = "scanner")]
 fn parse_severity(s: &str) -> security_scanner::Severity {
     match s.to_lowercase().as_str() {
         "critical" => security_scanner::Severity::Critical,
@@ -296,6 +306,7 @@ fn parse_severity(s: &str) -> security_scanner::Severity {
 }
 
 /// Get emoji for severity
+#[cfg(feature = "scanner")]
 fn severity_emoji(severity: &security_scanner::Severity) -> &'static str {
     match severity {
         security_scanner::Severity::Critical => "🔴",

@@ -95,10 +95,24 @@ fn handle_exec(
     payload: &[u8],
     fds: &[RawFd],
 ) -> Result<()> {
+    struct BorrowedFdsGuard<'a> {
+        fds: &'a [RawFd],
+        armed: bool,
+    }
+    impl Drop for BorrowedFdsGuard<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                close_fds(self.fds);
+            }
+        }
+    }
+
+    let mut fds_guard = BorrowedFdsGuard { fds, armed: true };
     let start = Instant::now();
     let request = parse_exec_request(payload)?;
 
     if let Some(ref session_name) = request.session {
+        fds_guard.armed = false;
         close_fds(fds);
         handle_session_exec(state, stream, &request, session_name)
     } else {
@@ -116,6 +130,7 @@ fn handle_exec(
 
         let latency_ms = start.elapsed().as_millis() as u64;
         state.record_request(latency_ms, success);
+        fds_guard.armed = false;
         close_fds(fds);
         send_response(stream, MessageType::ExecResponse, &response)
     }
@@ -334,10 +349,10 @@ fn handle_session_exec(
         is_frozen: false,
         client_relay: client_relay_daemon,
         exit_tx: None,
-        mother_writer: mother_stream
-            .try_clone()
-            .ok()
-            .map(|s| Arc::new(Mutex::new(s))),
+        mother_writer: mother_stream.try_clone().ok().map(|s| {
+            let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+            Arc::new(Mutex::new(s))
+        }),
         session_exec_pending: Arc::new(Mutex::new(HashMap::new())),
         session_exec_next_id: Arc::new(AtomicU64::new(1)),
         healthcheck: meta.healthcheck.clone(),

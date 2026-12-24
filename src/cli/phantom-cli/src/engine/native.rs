@@ -298,7 +298,7 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
     impl Drop for CgroupGuard {
         fn drop(&mut self) {
             if let Some(cg) = self.0.take() {
-                let _ = cg.destroy();
+                destroy_cgroup_with_kill_retry(&cg);
             }
         }
     }
@@ -406,6 +406,35 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
     }
 
     Ok(code)
+}
+
+/// Destroy a cold fragment cgroup, falling back to `cgroup.kill` + a brief
+/// retry if destruction fails (e.g. `EBUSY` or lingering processes).
+fn destroy_cgroup_with_kill_retry(cg: &cgroups_rs::CgroupManager) {
+    if let Err(first_err) = cg.destroy() {
+        let kill_path = cg.path().join("cgroup.kill");
+        if kill_path.exists() {
+            if let Err(kill_err) = std::fs::write(&kill_path, "1") {
+                log::warn!(
+                    "cold cgroup '{}' destroy failed ({first_err}); cgroup.kill failed: {kill_err}",
+                    cg.path().display()
+                );
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+            if let Err(retry_err) = cg.destroy() {
+                log::warn!(
+                    "cold cgroup '{}' destroy failed after cgroup.kill ({retry_err}); initial error: {first_err}",
+                    cg.path().display()
+                );
+            }
+        } else {
+            log::warn!(
+                "cold cgroup '{}' destroy failed: {first_err}",
+                cg.path().display()
+            );
+        }
+    }
 }
 
 /// Wait for `pid` using `nix`, retrying on `EINTR`.

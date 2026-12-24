@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use types_rs::PhantomError;
 
 // BPF-LSM imports
+#[cfg(feature = "bpf-lsm")]
 use bpf_lsm_rs::BpfError;
 
 /// Security mode for handling security feature failures
@@ -54,6 +55,7 @@ pub struct HardwareProfile {
     pub memory_mb: usize,
 }
 
+#[cfg(feature = "bpf-lsm")]
 use bpf_lsm_rs::{BpfLsmConfig, BpfLsmSecurity};
 use capabilities_rs::drop_capabilities;
 use cgroups_rs::CgroupManager;
@@ -120,6 +122,7 @@ impl AdaptiveEngine {
         };
 
         // Initialize BPF-LSM (note: privilege prompts are handled at CLI layer)
+        #[cfg(feature = "bpf-lsm")]
         if BpfLsmSecurity::is_supported() {
             match BpfLsmSecurity::new(BpfLsmConfig::default()) {
                 Ok(_lsm) => {

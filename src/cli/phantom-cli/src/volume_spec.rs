@@ -34,6 +34,7 @@ pub struct ChildBindMount {
     pub target_components: Vec<CString>,
     pub target_is_dir: bool,
     pub read_only: bool,
+    pub is_named_volume: bool,
 }
 
 impl VolumeMount {
@@ -68,6 +69,7 @@ impl VolumeMount {
             target_components,
             target_is_dir,
             read_only: self.read_only,
+            is_named_volume: self.volume_name.is_some(),
         })
     }
 }
@@ -142,8 +144,29 @@ pub fn parse_volume_spec(raw: &str, volumes_dir: &Path) -> Result<VolumeMount> {
         if meta.file_type().is_symlink() {
             bail!("named volume '{src}' must not be a symlink");
         }
+        if !meta.file_type().is_dir() {
+            bail!("named volume '{src}' must be a directory");
+        }
+        let canon_volumes_dir = std::fs::canonicalize(volumes_dir).with_context(|| {
+            format!(
+                "volumes directory '{}' does not exist",
+                volumes_dir.display()
+            )
+        })?;
+        let canon_vol_path = std::fs::canonicalize(&vol_path).with_context(|| {
+            format!(
+                "named volume '{src}' not found at {} (create it with `phantom volume create {src}`)",
+                vol_path.display()
+            )
+        })?;
+        if !canon_vol_path.starts_with(&canon_volumes_dir) || canon_vol_path == canon_volumes_dir {
+            bail!(
+                "named volume '{src}' resolves outside volumes directory '{}'",
+                canon_volumes_dir.display()
+            );
+        }
         Ok(VolumeMount {
-            source: vol_path,
+            source: canon_vol_path,
             target,
             read_only,
             volume_name: Some(src.to_string()),
@@ -249,16 +272,36 @@ pub fn mount_and_seal_binds(binds: &[ChildBindMount]) -> Result<(), &'static str
             .map_err(|_| "open volume file target")?
         };
 
+        let source_fd = if b.is_named_volume {
+            Some(
+                open(
+                    b.source.as_c_str(),
+                    OFlag::O_RDONLY | OFlag::O_DIRECTORY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|_| "open named volume source (symlink or non-dir)")?,
+            )
+        } else {
+            None
+        };
+
+        let mut proc_src_buf = [0u8; 48];
+        let mount_source = match source_fd.as_ref() {
+            Some(fd) => format_proc_fd(fd.as_raw_fd(), &mut proc_src_buf)?,
+            None => b.source.as_c_str(),
+        };
+
         let mut proc_buf = [0u8; 48];
         let proc_target = format_proc_fd(target_fd.as_raw_fd(), &mut proc_buf)?;
         mount(
-            Some(b.source.as_c_str()),
+            Some(mount_source),
             proc_target,
             None::<&str>,
             MsFlags::MS_BIND | MsFlags::MS_REC,
             None::<&str>,
         )
         .map_err(|_| "bind mount volume")?;
+        drop(source_fd);
         drop(target_fd);
 
         if b.read_only {
@@ -312,7 +355,7 @@ mod tests {
         assert_eq!(m.volume_name, None);
 
         let nm = parse_volume_spec("appdata:/var/lib/app", &vols_dir).unwrap();
-        assert_eq!(nm.source, vols_dir.join("appdata"));
+        assert_eq!(nm.source, std::fs::canonicalize(vols_dir.join("appdata")).unwrap());
         assert_eq!(nm.target, PathBuf::from("/var/lib/app"));
         assert!(!nm.read_only);
         assert_eq!(nm.volume_name.as_deref(), Some("appdata"));
@@ -326,6 +369,34 @@ mod tests {
         assert!(parse_volume_spec("/tmp:/a/../b", tmp.path()).is_err());
         assert!(parse_volume_spec("/tmp:/data:exec", tmp.path()).is_err());
         assert!(parse_volume_spec("missing:/data", tmp.path()).is_err());
+    }
+
+    #[test]
+    fn rejects_symlink_named_volume_parse_and_mount() {
+        let tmp = tempfile::tempdir().unwrap();
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let vols_dir = tmp.path().join("volumes");
+        std::fs::create_dir(&vols_dir).unwrap();
+        let link_vol = vols_dir.join("evil");
+        std::os::unix::fs::symlink(&outside, &link_vol).unwrap();
+
+        assert!(parse_volume_spec("evil:/data", &vols_dir).is_err());
+
+        let merged = tmp.path().join("merged");
+        std::fs::create_dir(&merged).unwrap();
+        let m = VolumeMount {
+            source: link_vol,
+            target: PathBuf::from("/data"),
+            read_only: false,
+            volume_name: Some("evil".to_string()),
+        };
+        let bind = m.to_child_bind(&merged).unwrap();
+        assert!(bind.is_named_volume);
+        assert_eq!(
+            mount_and_seal_binds(&[bind]),
+            Err("open named volume source (symlink or non-dir)")
+        );
     }
 
     #[test]

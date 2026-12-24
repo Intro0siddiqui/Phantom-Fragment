@@ -119,6 +119,7 @@ impl CgroupManager {
     }
 
     pub fn set_cpu_limit(&self, cpu_count: u64) -> Result<(), CgroupError> {
+        self.ensure_valid()?;
         let path = self.full_path.join("cpu.max");
 
         if !path.exists() {
@@ -145,6 +146,7 @@ impl CgroupManager {
     }
 
     pub fn set_cpu_quota(&self, cpu_quota: f32) -> Result<(), CgroupError> {
+        self.ensure_valid()?;
         if !cpu_quota.is_finite() || cpu_quota < 0.0 {
             return Err(std::io::Error::new(
                 std::io::ErrorKind::InvalidInput,
@@ -339,6 +341,7 @@ impl CgroupManager {
         minor: u32,
         limits: IoLimits,
     ) -> Result<(), CgroupError> {
+        self.ensure_valid()?;
         let path = self.full_path.join("io.max");
 
         if !path.exists() {
@@ -442,7 +445,16 @@ impl CgroupManager {
             };
         }
 
-        let base = delegated_cgroup_base();
+        let Some(base) = delegated_cgroup_base() else {
+            log::warn!(
+                "No delegated cgroup v2 base available for '{}'; marking handle invalid",
+                leaf_name
+            );
+            return Self {
+                full_path: PathBuf::from("/sys/fs/cgroup"),
+                valid: false,
+            };
+        };
         let full_path = base.join(leaf_name);
         Self {
             full_path,
@@ -463,36 +475,38 @@ pub fn parse_cgroup_v2_path(proc_cgroup: &str) -> Option<String> {
     None
 }
 
+fn resolve_delegated_cgroup_base(root: &Path, proc_cgroup: &str) -> Option<PathBuf> {
+    let rel = parse_cgroup_v2_path(proc_cgroup)?;
+    if rel.is_empty() {
+        return None;
+    }
+    let mut candidate = root.to_path_buf();
+    for comp in Path::new(&rel).components() {
+        match comp {
+            Component::Normal(c) => candidate.push(c),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    if candidate.is_dir() && candidate.join("cgroup.controllers").exists() {
+        Some(candidate)
+    } else {
+        None
+    }
+}
+
 /// Resolve the writable cgroup v2 base directory for the current process.
 ///
-/// Root uses `/sys/fs/cgroup`; unprivileged users resolve their delegated
-/// subtree from `/proc/self/cgroup` when present.
-pub fn delegated_cgroup_base() -> PathBuf {
+/// Root uses `/sys/fs/cgroup` (when cgroup v2 is mounted); unprivileged users
+/// resolve their delegated subtree from `/proc/self/cgroup` and verify it is
+/// a cgroup v2 directory rather than falling back to `/sys/fs/cgroup`.
+pub fn delegated_cgroup_base() -> Option<PathBuf> {
     let root = PathBuf::from("/sys/fs/cgroup");
     if nix::unistd::geteuid().as_raw() == 0 {
-        return root;
+        return root.join("cgroup.controllers").exists().then_some(root);
     }
-    if let Ok(content) = fs::read_to_string("/proc/self/cgroup")
-        && let Some(rel) = parse_cgroup_v2_path(&content)
-        && !rel.is_empty()
-    {
-        let mut candidate = root.clone();
-        let mut safe = true;
-        for comp in Path::new(&rel).components() {
-            match comp {
-                Component::Normal(c) => candidate.push(c),
-                Component::CurDir => {}
-                _ => {
-                    safe = false;
-                    break;
-                }
-            }
-        }
-        if safe && candidate.is_dir() {
-            return candidate;
-        }
-    }
-    root
+    let content = fs::read_to_string("/proc/self/cgroup").ok()?;
+    resolve_delegated_cgroup_base(&root, &content)
 }
 
 // ============ Automatic Systemd User Slice Setup ============
@@ -925,8 +939,68 @@ mod delegated_tests {
         assert!(!CgroupManager::new_delegated("").valid);
 
         let mgr = CgroupManager::new_delegated("phantom_cold_test");
-        assert!(mgr.valid);
-        assert!(mgr.path().ends_with("phantom_cold_test"));
-        assert_eq!(mgr.procs_path(), mgr.path().join("cgroup.procs"));
+        if delegated_cgroup_base().is_some() {
+            assert!(mgr.valid);
+            assert!(mgr.path().ends_with("phantom_cold_test"));
+            assert_eq!(mgr.procs_path(), mgr.path().join("cgroup.procs"));
+        } else {
+            assert!(!mgr.valid);
+        }
+    }
+
+    #[test]
+    fn invalid_manager_rejects_limit_setters() {
+        let invalid = CgroupManager::new("../escape");
+        assert!(matches!(
+            invalid.set_cpu_limit(1),
+            Err(CgroupError::InvalidPath)
+        ));
+        assert!(matches!(
+            invalid.set_cpu_quota(0.5),
+            Err(CgroupError::InvalidPath)
+        ));
+        assert!(matches!(
+            invalid.set_pid_limit(64),
+            Err(CgroupError::InvalidPath)
+        ));
+        assert!(matches!(
+            invalid.set_io_limit(8, 0, IoLimits::default()),
+            Err(CgroupError::InvalidPath)
+        ));
+    }
+
+    #[test]
+    fn resolve_delegated_base_rejects_root_v1_and_missing_controllers() {
+        let tmp = std::env::temp_dir().join(format!("pf-cg-test-{}", std::process::id()));
+        let sub = tmp.join("user.slice/user-1000.slice");
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&sub).expect("create temp cgroup dir");
+
+        // Missing cgroup.controllers -> None
+        assert_eq!(
+            resolve_delegated_cgroup_base(&tmp, "0::/user.slice/user-1000.slice\n"),
+            None
+        );
+
+        // Present cgroup.controllers -> Some(sub)
+        fs::write(sub.join("cgroup.controllers"), "cpu memory pids\n")
+            .expect("write cgroup.controllers");
+        assert_eq!(
+            resolve_delegated_cgroup_base(&tmp, "0::/user.slice/user-1000.slice\n"),
+            Some(sub.clone())
+        );
+
+        // Root unified path, v1/hybrid without 0::, and traversal -> None
+        assert_eq!(resolve_delegated_cgroup_base(&tmp, "0::/\n"), None);
+        assert_eq!(
+            resolve_delegated_cgroup_base(&tmp, "1:name=systemd:/user.slice/user-1000.slice\n"),
+            None
+        );
+        assert_eq!(
+            resolve_delegated_cgroup_base(&tmp, "0::/../escape\n"),
+            None
+        );
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

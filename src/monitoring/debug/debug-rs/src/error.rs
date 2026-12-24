@@ -32,9 +32,6 @@ pub enum DebugError {
     #[error("Serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
 
-    #[error("Regex error: {0}")]
-    Regex(#[from] regex::Error),
-
     #[error("System call error: {0}")]
     SystemCall(String),
 

@@ -34,7 +34,7 @@ base64 = "0.21"
 # HTTP server for metrics
 
 # Debug library
-debug-rs = { path = "../../monitoring/debug/debug-rs", package = "phantom-debug" }
+phantom-debug = { path = "../../monitoring/debug/debug-rs", optional = true }
 
 # Password security
 rpassword = "7.0"
@@ -50,7 +50,6 @@ execution-rs = { path = "../../core/execution/execution-rs" }
 health-rs = { path = "../../monitoring/health/health-rs" }
 metrics-rs = { path = "../../monitoring/metrics/metrics-rs" }
 security-rs = { path = "../../security/orchestration/security-rs" }
-bpf-lsm-rs = { path = "../../security/bpf-lsm/bpf-lsm-rs", features = ["interactive"] }
 kernel-rs = { path = "../../core/kernel-rs" }
 checkpoint-rs = { path = "../../core/checkpoint-rs" }
 zygote-rs = { path = "../../core/zygote-rs" }
@@ -62,12 +61,16 @@ seccomp-rs = { path = "../../security/seccomp-rs" }
 image-puller = { path = "../../storage/image-puller" }
 image-store-rs = { path = "../../storage/image-store-rs" }
 oci-registry-rs = { path = "../../storage/oci-registry-rs" }
-security-scanner = { path = "../../storage/security-scanner" }
+security-scanner = { path = "../../storage/security-scanner", optional = true }
 phantom-build = { path = "../../tools/phantom-build" }
-phantom-migrate = { path = "../../tools/phantom-migrate" }
+phantom-migrate = { path = "../../tools/phantom-migrate", optional = true }
 
 [features]
 default = []
+debug = ["dep:phantom-debug"]
+migrate = ["dep:phantom-migrate"]
+scanner = ["dep:security-scanner"]
+full = ["debug", "migrate", "scanner"]
 wasm = ["execution-rs/wasm"]
 
 [dev-dependencies]

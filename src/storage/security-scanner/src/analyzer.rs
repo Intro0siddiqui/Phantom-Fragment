@@ -6,7 +6,6 @@
 //! - Security misconfigurations
 //! - Best practice violations
 
-use regex::Regex;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::fs;
@@ -444,15 +443,9 @@ impl ImageAnalyzer {
             "etc/httpd/conf/httpd.conf",
         ];
 
-        let port_regex = Regex::new(r"(?:listen|port)\s+(\d+)").unwrap();
-
         for file in &config_files {
             if let Ok(content) = self.read_file(file) {
-                for cap in port_regex.captures_iter(&content) {
-                    if let Ok(port) = cap[1].parse::<u16>() {
-                        ports.push(port);
-                    }
-                }
+                ports.extend(extract_ports_from_config(&content));
             }
         }
 
@@ -514,6 +507,25 @@ impl ImageAnalyzer {
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
+/// Extract port numbers following `listen` or `port` keywords separated by whitespace.
+fn extract_ports_from_config(content: &str) -> Vec<u16> {
+    let mut ports = Vec::new();
+    for line in content.lines() {
+        let mut tokens = line.split_whitespace();
+        while let Some(token) = tokens.next() {
+            if (token == "listen" || token == "port")
+                && let Some(next) = tokens.next()
+            {
+                let digits: String = next.chars().take_while(|c| c.is_ascii_digit()).collect();
+                if let Ok(port) = digits.parse::<u16>() {
+                    ports.push(port);
+                }
+            }
+        }
+    }
+    ports
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -524,5 +536,20 @@ mod tests {
         let temp_dir = TempDir::new().unwrap();
         let analyzer = ImageAnalyzer::new(temp_dir.path());
         assert_eq!(analyzer.rootfs_path, temp_dir.path());
+    }
+
+    #[test]
+    fn test_extract_ports_from_config() {
+        let conf = r#"
+            server {
+                listen 80;
+                listen   8080 ssl;
+                port 443
+                transport 9999
+                listen notaport;
+                port 70000
+            }
+        "#;
+        assert_eq!(extract_ports_from_config(conf), vec![80, 8080, 443]);
     }
 }

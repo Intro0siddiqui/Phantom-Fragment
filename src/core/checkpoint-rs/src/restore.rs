@@ -1056,7 +1056,7 @@ fn restore_in_child(
         let sanitize_erestart = |r: &mut crate::abi::RestorerRegs| {
             let orig_rax_i = r.orig_rax as i64;
             let rax_i = r.rax as i64;
-            if orig_rax_i >= 0 && (-516..=-512).contains(&rax_i) {
+            if orig_rax_i >= 0 && crate::ptrace::is_erestart(rax_i) {
                 r.orig_rax = u64::MAX;
                 r.rax = (-libc::EINTR as i64) as u64;
             }

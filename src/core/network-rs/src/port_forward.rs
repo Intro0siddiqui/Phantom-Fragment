@@ -195,17 +195,38 @@ pub async fn start_forwards(
     Ok(PortForwardHandle { shutdown_tx, tasks })
 }
 
+/// Hard cap on concurrent proxied TCP connections per forwarded port to prevent
+/// unbounded task and file-descriptor exhaustion.
+const MAX_TCP_CONNS: usize = 1024;
+/// Backoff duration after transient `accept()` / `recv_from()` errors (e.g. EMFILE/ENFILE)
+/// to prevent spinning at 100% CPU.
+const IO_ERROR_BACKOFF: Duration = Duration::from_millis(50);
+
 async fn run_tcp_proxy(
     listener: TcpListener,
     target: SocketAddr,
     shutdown: &mut watch::Receiver<bool>,
 ) {
+    let conn_limit = Arc::new(tokio::sync::Semaphore::new(MAX_TCP_CONNS));
     loop {
+        let permit = tokio::select! {
+            res = Arc::clone(&conn_limit).acquire_owned() => match res {
+                Ok(p) => p,
+                Err(_) => return,
+            },
+            _ = shutdown.changed() => return,
+        };
+
         let (mut inbound, peer) = tokio::select! {
             res = listener.accept() => match res {
                 Ok(pair) => pair,
                 Err(e) => {
                     log::warn!("TCP proxy accept error on {target}: {e}");
+                    drop(permit);
+                    tokio::select! {
+                        _ = tokio::time::sleep(IO_ERROR_BACKOFF) => {},
+                        _ = shutdown.changed() => return,
+                    }
                     continue;
                 }
             },
@@ -213,6 +234,7 @@ async fn run_tcp_proxy(
         };
 
         tokio::spawn(async move {
+            let _permit = permit;
             match TcpStream::connect(target).await {
                 Ok(mut outbound) => {
                     if let Err(e) = inbound.set_nodelay(true) {
@@ -292,6 +314,15 @@ async fn run_udp_proxy(
                     Ok(v) => v,
                     Err(e) => {
                         log::warn!("UDP proxy recv_from error: {e}");
+                        tokio::select! {
+                            _ = tokio::time::sleep(IO_ERROR_BACKOFF) => {},
+                            _ = shutdown.changed() => {
+                                for (_, entry) in peers.drain() {
+                                    entry.task.abort();
+                                }
+                                return;
+                            }
+                        }
                         continue;
                     }
                 };

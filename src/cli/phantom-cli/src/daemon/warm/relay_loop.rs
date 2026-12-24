@@ -108,6 +108,16 @@ pub(super) fn should_restart_session(
     }
 }
 
+/// Pure decision helper preventing stale healthcheck SIGTERM signals if the
+/// daemon is shutting down or the session entry was removed/replaced.
+pub(super) fn should_signal_mother_pid(
+    daemon_running: bool,
+    current_mother_pid: Option<Pid>,
+    expected_mother_pid: Pid,
+) -> bool {
+    daemon_running && current_mother_pid == Some(expected_mother_pid)
+}
+
 /// Dispatch a healthcheck probe inside the target session's sandboxed mother
 /// via `MessageType::SessionExec` (never executing on the host).
 fn run_sandboxed_session_probe(
@@ -243,12 +253,25 @@ pub(super) fn session_healthcheck_loop(
                 threshold
             );
             if consecutive_failures >= threshold {
-                log::warn!(
-                    "session '{}' exceeded healthcheck retry threshold; signaling mother {:?}",
-                    session_name,
-                    mother_pid
-                );
-                let _ = kill(mother_pid, Signal::SIGTERM);
+                let guard = state.active_sessions.lock().unwrap();
+                let current_mother_pid = guard.get(&session_name).map(|s| s.mother_pid);
+                let daemon_running = state.running.load(Ordering::SeqCst);
+                if should_signal_mother_pid(daemon_running, current_mother_pid, mother_pid) {
+                    log::warn!(
+                        "session '{}' exceeded healthcheck retry threshold; signaling mother {:?}",
+                        session_name,
+                        mother_pid
+                    );
+                    let _ = kill(mother_pid, Signal::SIGTERM);
+                } else {
+                    log::debug!(
+                        "session '{}' healthcheck skipped stale SIGTERM for mother {:?} (running={}, current={:?})",
+                        session_name,
+                        mother_pid,
+                        daemon_running,
+                        current_mother_pid
+                    );
+                }
                 return;
             }
         }
@@ -542,4 +565,20 @@ pub(super) fn run_attached_client_relay(
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn should_signal_mother_pid_checks_running_and_exact_pid() {
+        let p1 = Pid::from_raw(1234);
+        let p2 = Pid::from_raw(5678);
+
+        assert!(should_signal_mother_pid(true, Some(p1), p1));
+        assert!(!should_signal_mother_pid(false, Some(p1), p1));
+        assert!(!should_signal_mother_pid(true, None, p1));
+        assert!(!should_signal_mother_pid(true, Some(p2), p1));
+    }
 }

@@ -16,6 +16,14 @@ const PAGE_SIZE: usize = 4096;
 /// x86_64 `syscall; int3` stub (3 bytes; 4 bytes saved/restored around `rip`).
 const SYSCALL_INT3_STUB: [u8; 3] = [0x0f, 0x05, 0xcc];
 
+/// Returns `true` when `rax` is one of the Linux kernel's internal
+/// `ERESTART*` syscall-restart codes (`-ERESTARTSYS` = -512,
+/// `-ERESTARTNOINTR` = -513, `-ERESTARTNOHAND` = -514,
+/// `-ERESTART_RESTARTBLOCK` = -516). Excludes `-515` (`-ENOIOCTLCMD`).
+pub(crate) fn is_erestart(rax: i64) -> bool {
+    matches!(rax, -512 | -513 | -514 | -516)
+}
+
 /// RAII guard for a process seized via `PTRACE_SEIZE` + `PTRACE_INTERRUPT`.
 ///
 /// Detaches on drop unless the tracee has already been marked killed/exited.
@@ -217,9 +225,22 @@ impl SeizedProcess {
                     self.pid
                 );
             }
-            if iov.iov_len < cap || cap >= MAX_XSTATE_LEN {
+            if iov.iov_len < cap {
                 buf.truncate(iov.iov_len);
                 return Ok(buf);
+            }
+            if cap >= MAX_XSTATE_LEN && iov.iov_len == cap {
+                bail!(
+                    "PTRACE_GETREGSET(NT_X86_XSTATE, {}) filled max buffer ({MAX_XSTATE_LEN} bytes); XSAVE state may be truncated",
+                    self.pid
+                );
+            }
+            if cap >= MAX_XSTATE_LEN {
+                bail!(
+                    "PTRACE_GETREGSET(NT_X86_XSTATE, {}) returned {} bytes exceeding max buffer ({MAX_XSTATE_LEN} bytes)",
+                    self.pid,
+                    iov.iov_len
+                );
             }
             cap = (cap * 2).min(MAX_XSTATE_LEN);
         }
@@ -544,7 +565,7 @@ impl SeizedProcess {
         // have executed on the tracee: returning -EINTR lets libc cleanly retry or return.
         let orig_rax_i = orig_regs.orig_rax as i64;
         let rax_i = orig_regs.rax as i64;
-        if orig_rax_i >= 0 && (-516..=-512).contains(&rax_i) {
+        if orig_rax_i >= 0 && is_erestart(rax_i) {
             final_regs.orig_rax = u64::MAX;
             final_regs.rax = (-libc::EINTR as i64) as u64;
         }
@@ -673,5 +694,18 @@ mod tests {
 
         seized.detach().expect("detach");
         kill_and_reap(pid);
+    }
+
+    #[test]
+    fn erestart_codes_exclude_enoioctlcmd() {
+        for code in [-512, -513, -514, -516] {
+            assert!(is_erestart(code), "expected {code} to be treated as ERESTART*");
+        }
+        for code in [-515, -511, -517, 0, -libc::EINTR as i64] {
+            assert!(
+                !is_erestart(code),
+                "expected {code} NOT to be treated as ERESTART*"
+            );
+        }
     }
 }

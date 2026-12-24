@@ -215,6 +215,9 @@ mod tests {
             Some((1000, 1001))
         );
         assert_eq!(resolve_uid_gid(rootfs.path(), "+1000"), None);
+        assert_eq!(resolve_uid_gid(rootfs.path(), "+0"), None);
+        assert_eq!(resolve_uid_gid(rootfs.path(), "+1000:+1001"), None);
+        assert_eq!(resolve_uid_gid(rootfs.path(), "1000:+1001"), None);
     }
 
     #[test]

@@ -15,7 +15,6 @@ reqwest = { workspace = true }
 sha2 = "0.10"
 tar = "0.4"
 flate2 = "1.0"
-regex = "1.10"
 chrono = { version = "0.4", features = ["serde"] }
 image-store-rs = { path = "../image-store-rs" }
 oci-registry-rs = { path = "../oci-registry-rs" }

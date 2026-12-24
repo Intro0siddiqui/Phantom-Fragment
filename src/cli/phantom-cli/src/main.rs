@@ -98,6 +98,7 @@ enum Commands {
     #[command(visible_alias = "s")]
     Search(commands::search::SearchArgs),
     /// Migration tools
+    #[cfg(feature = "migrate")]
     Migrate(phantom_migrate::Args),
     /// Build images from Fragmentfiles
     Build(phantom_build::Args),
@@ -149,6 +150,7 @@ enum Commands {
         command: commands::registry::RegistryCommands,
     },
     /// Debug commands
+    #[cfg(feature = "debug")]
     Debug {
         #[command(subcommand)]
         command: commands::debug::DebugCommands,
@@ -242,6 +244,7 @@ fn run_cli() -> anyhow::Result<()> {
 
     // Commands that need neither Config nor FragmentRegistry.
     match cli.command {
+        #[cfg(feature = "migrate")]
         Commands::Migrate(args) => return phantom_migrate::run(args),
         Commands::Build(args) => {
             if args.verbose {
@@ -284,10 +287,13 @@ fn run_cli() -> anyhow::Result<()> {
                 Commands::Registry { command } => {
                     block_on(commands::registry::exec(ctx, command))??
                 }
+                #[cfg(feature = "debug")]
                 Commands::Debug { command } => commands::debug::exec(ctx, command)?,
                 Commands::Stop(args) => commands::stop::exec(ctx, args)?,
                 Commands::Status(args) => commands::status::exec(ctx, args)?,
-                Commands::Migrate(_) | Commands::Build(_) | Commands::Explain(_) => unreachable!(),
+                #[cfg(feature = "migrate")]
+                Commands::Migrate(_) => unreachable!(),
+                Commands::Build(_) | Commands::Explain(_) => unreachable!(),
             }
         }
     }

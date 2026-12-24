@@ -5,6 +5,7 @@ pub mod benchmark;
 pub mod build;
 pub mod clean;
 pub mod create;
+#[cfg(feature = "debug")]
 pub mod debug;
 pub mod delete;
 pub mod explain;

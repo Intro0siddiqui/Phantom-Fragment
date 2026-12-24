@@ -1,7 +1,6 @@
 //! Log analysis and filtering module
 
 use chrono::{DateTime, Utc};
-use regex::Regex;
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufRead, BufReader};
@@ -186,19 +185,11 @@ impl LogAnalyzer {
             return false;
         }
 
-        // Pattern filter
-        if let Some(pattern) = filter {
-            // Try to compile as regex first
-            if let Ok(regex) = Regex::new(pattern) {
-                if !regex.is_match(&entry.message) {
-                    return false;
-                }
-            } else {
-                // Fall back to literal string matching
-                if !entry.message.contains(pattern) {
-                    return false;
-                }
-            }
+        // Pattern filter (substring match)
+        if let Some(pattern) = filter
+            && !entry.message.contains(pattern)
+        {
+            return false;
         }
 
         true
@@ -335,30 +326,18 @@ impl FragmentLogSource {
 
         // Try to parse timestamp and level from common log formats
         // Format 1: [2023-12-01 10:30:45] [INFO] Message
-        if let Some(captures) =
-            Regex::new(r"^\[(\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2})\] \[(\w+)\] (.+)$")
-                .ok()
-                .and_then(|re| re.captures(line))
-        {
-            if let (Some(timestamp_str), Some(level_str), Some(message)) =
-                (captures.get(1), captures.get(2), captures.get(3))
-            {
-                if let Ok(timestamp) = DateTime::parse_from_str(
-                    &format!("{} +0000", timestamp_str.as_str()),
-                    "%Y-%m-%d %H:%M:%S %z",
-                ) {
-                    entry.timestamp = timestamp.with_timezone(&Utc);
-                }
-                entry.level = level_str.as_str().to_string();
-                entry.message = message.as_str().to_string();
+        if let Some((timestamp_str, level_str, message)) = parse_bracketed_log(line) {
+            if let Ok(timestamp) = DateTime::parse_from_str(
+                &format!("{} +0000", timestamp_str),
+                "%Y-%m-%d %H:%M:%S %z",
+            ) {
+                entry.timestamp = timestamp.with_timezone(&Utc);
             }
+            entry.level = level_str.to_string();
+            entry.message = message.to_string();
         } else {
             // Extract thread ID if present (format: [TID:123])
-            if let Some(tid_capture) = Regex::new(r"\[TID:(\d+)\]")
-                .ok()
-                .and_then(|re| re.captures(line).and_then(|c| c.get(1)))
-                && let Ok(tid) = tid_capture.as_str().parse::<i32>()
-            {
+            if let Some(tid) = parse_thread_id(line) {
                 entry.thread_id = tid;
             }
         }
@@ -529,5 +508,89 @@ impl LogAnalyzer {
             })
             .cloned()
             .collect()
+    }
+}
+
+/// Parse `[YYYY-MM-DD HH:MM:SS] [LEVEL] message` without regex.
+fn parse_bracketed_log(line: &str) -> Option<(&str, &str, &str)> {
+    let rest = line.strip_prefix('[')?;
+    let (ts, rest) = rest.split_once("] [")?;
+    let b = ts.as_bytes();
+    if b.len() != 19
+        || b[4] != b'-'
+        || b[7] != b'-'
+        || b[10] != b' '
+        || b[13] != b':'
+        || b[16] != b':'
+        || ![0, 1, 2, 3, 5, 6, 8, 9, 11, 12, 14, 15, 17, 18]
+            .iter()
+            .all(|&i| b[i].is_ascii_digit())
+    {
+        return None;
+    }
+    let (level, msg) = rest.split_once("] ")?;
+    if level.is_empty()
+        || !level.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        || msg.is_empty()
+    {
+        return None;
+    }
+    Some((ts, level, msg))
+}
+
+/// Extract numeric thread ID from `[TID:<digits>]` without regex.
+fn parse_thread_id(line: &str) -> Option<i32> {
+    let start = line.find("[TID:")?;
+    let after = &line[start + 5..];
+    let end = after.find(']')?;
+    let digits = &after[..end];
+    if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<i32>().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_parse_bracketed_log() {
+        assert_eq!(
+            parse_bracketed_log("[2023-12-01 10:30:45] [INFO] Server started"),
+            Some(("2023-12-01 10:30:45", "INFO", "Server started"))
+        );
+        assert_eq!(
+            parse_bracketed_log("[2023-12-01 10:30:45] [WARN_1] low disk"),
+            Some(("2023-12-01 10:30:45", "WARN_1", "low disk"))
+        );
+        assert_eq!(parse_bracketed_log("[bad] [INFO] msg"), None);
+        assert_eq!(parse_bracketed_log("[2023-12-01 10:30:45] [] msg"), None);
+        assert_eq!(parse_bracketed_log("[2023-12-01 10:30:45] [INFO] "), None);
+    }
+
+    #[test]
+    fn test_parse_thread_id() {
+        assert_eq!(parse_thread_id("worker started [TID:42] ok"), Some(42));
+        assert_eq!(parse_thread_id("no tid here"), None);
+        assert_eq!(parse_thread_id("[TID:]"), None);
+        assert_eq!(parse_thread_id("[TID:abc]"), None);
+    }
+
+    #[test]
+    fn test_matches_filter_substring() {
+        let entry = LogEntry {
+            timestamp: Utc::now(),
+            level: "INFO".to_string(),
+            message: "connected to 127.0.0.1:8080".to_string(),
+            source: "stdout".to_string(),
+            fragment_id: "frag-1".to_string(),
+            thread_id: 0,
+            file: String::new(),
+            line: 0,
+        };
+        assert!(LogAnalyzer::matches_filter(&entry, Some("127.0.0.1"), Some("info")));
+        assert!(!LogAnalyzer::matches_filter(&entry, Some("127.0.0.2"), None));
+        assert!(!LogAnalyzer::matches_filter(&entry, Some("connected"), Some("ERROR")));
     }
 }

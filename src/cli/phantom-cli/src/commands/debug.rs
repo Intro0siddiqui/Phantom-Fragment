@@ -1,6 +1,6 @@
 use anyhow::Result;
 use colored::*;
-use debug_rs::{DebugConfig, DebugInspector};
+use phantom_debug::{DebugConfig, DebugInspector};
 
 use crate::ui::print_header;
 

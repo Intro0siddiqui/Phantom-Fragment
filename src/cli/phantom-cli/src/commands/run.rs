@@ -5,7 +5,6 @@ use crate::io_utils::{chrono_lite_timestamp, parse_run_args};
 use crate::permission_prompt::{self, print_continue_without_info};
 use crate::ui;
 use anyhow::Context;
-use bpf_lsm_rs::BpfLsmSecurity;
 use colored::*;
 use security_rs::{CgroupPolicy, PrivilegeChoice, SeccompRule, SecurityPolicy};
 use std::path::{Path, PathBuf};
@@ -157,9 +156,9 @@ pub struct RunArgs {
     )]
     pub warm: bool,
 
-    /// Execution engine for image runs (standalone native Linux sandbox)
-    #[arg(long, value_enum, default_value_t = crate::engine::EngineChoice::Native)]
-    pub engine: crate::engine::EngineChoice,
+    /// [Deprecated: no-op] Execution engine for image runs (native is now the only engine)
+    #[arg(long, value_enum, hide = true)]
+    pub engine: Option<crate::engine::EngineChoice>,
 
     /// Use zygote pool for ultra-fast spawning (<1ms)
     #[arg(long, help = "Use zygote pool for ultra-fast spawning")]
@@ -292,6 +291,17 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
     } else {
         profile.unwrap_or_else(|| "sandbox".to_string())
     };
+
+    if engine.is_some() {
+        ui::warn("--engine is deprecated and has no effect; native is now the only image engine");
+    }
+
+    if profile_name == "wasm" && final_image.is_some() {
+        anyhow::bail!(
+            "--wasm and .wasm targets run via execution-rs, not the native Linux container engine; \
+             pass a local path (e.g. ./module.wasm) instead of an image reference"
+        );
+    }
 
     // Get hardware profile from profile settings for cgroup limits
     let hardware_profile = app_config
@@ -623,15 +633,6 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             }
         }
 
-        // BPF-LSM is not attached to image fragments yet. Creating the handle
-        // here only proves the kernel supports it; nothing would be enforced,
-        // so do not claim otherwise. Seccomp, Landlock and the capability drop
-        // in the execution engine are what actually confine the command.
-        log::debug!(
-            "BPF-LSM supported: {} (not attached to image fragments)",
-            BpfLsmSecurity::is_supported()
-        );
-
         // Apply USER from image config if specified
         if let Some(user) = &effective_user {
             ui::info("Running as user:", user);
@@ -656,7 +657,6 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             .open(&log_file)
             .and_then(|mut f| std::io::Write::write_all(&mut f, log_entry.as_bytes()));
 
-        let _ = engine;
         let policy = crate::engine::sandbox::resolve_child_policy(&profile_name)?;
 
         let (inside_uid, inside_gid) = match &effective_user {

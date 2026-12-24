@@ -10,7 +10,7 @@ security-rs = { path = "../../../security/orchestration/security-rs" }
 policy-dsl-rs = { path = "../../../security/policy-dsl-rs" }
 kernel-rs = { path = "../../kernel-rs" }
 zygote-rs = { path = "../../zygote-rs" }
-bpf-lsm-rs = { path = "../../../security/bpf-lsm/bpf-lsm-rs", features = ["interactive"] }
+bpf-lsm-rs = { path = "../../../security/bpf-lsm/bpf-lsm-rs", features = ["interactive"], optional = true }
 cgroups-rs = { path = "../../../security/cgroups-rs" }
 seccomp-rs = { path = "../../../security/seccomp-rs" }
 landlock-rs = { path = "../../../security/landlock-rs" }
@@ -26,5 +26,6 @@ wasm-rs = { path = "../../wasm-rs", optional = true }
 default = ["numa"]
 numa = []
 wasm = ["dep:wasm-rs"]
+bpf-lsm = ["dep:bpf-lsm-rs", "security-rs/bpf-lsm"]
 
 [dev-dependencies]
