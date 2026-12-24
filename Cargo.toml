@@ -61,7 +61,7 @@ rust-version = "1.99.1"
 anyhow = "1.0"
 thiserror = "2"
 toml = "1"
-reqwest = { version = "0.13", default-features = false, features = ["native-tls", "json", "query"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "query"] }
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 tokio = { version = "1", features = ["rt-multi-thread"] }
@@ -84,11 +84,19 @@ which = "8"
 serde_yaml_ng = "0.10"
 
 [profile.release]
-opt-level = 3
+opt-level = "z"
 lto = "fat"
 codegen-units = 1
 strip = true
 panic = "abort"
+
+# Keep CPU-bound decompression, hashing, and checkpoint page-diffing at full speed.
+[profile.release.package.flate2]
+opt-level = 3
+[profile.release.package.sha2]
+opt-level = 3
+[profile.release.package.checkpoint-rs]
+opt-level = 3
 
 [profile.dev]
 opt-level = 0
