@@ -699,7 +699,10 @@ mod tests {
     #[test]
     fn erestart_codes_exclude_enoioctlcmd() {
         for code in [-512, -513, -514, -516] {
-            assert!(is_erestart(code), "expected {code} to be treated as ERESTART*");
+            assert!(
+                is_erestart(code),
+                "expected {code} to be treated as ERESTART*"
+            );
         }
         for code in [-515, -511, -517, 0, -libc::EINTR as i64] {
             assert!(

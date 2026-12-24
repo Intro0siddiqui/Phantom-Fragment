@@ -1,37 +1,36 @@
 # CLI Reference
 
-Status: current for `phantom run`. `phantom <command> --help` is authoritative — this
-page documents the flags whose behaviour is not obvious, not every flag.
+Status: verified against `24ad3795`. `phantom <command> --help` is authoritative — this page documents the full command surface, feature gating, and non-obvious behavior.
 
 ## Commands
 
-| Command | Purpose |
-|---|---|
-| `run` | execute a command in a fragment (image or host command) |
-| `create` | register a fragment (not a container yet — see below) |
-| `list` | list registered fragments |
-| `logs` | read `~/.phantom/logs/<name>.log` |
-| `destroy` | remove a fragment (module: `commands/delete.rs`) |
-| `stop` | stop a running fragment |
-| `restart` | restart a fragment |
-| `inspect`, `status`, `monitor` | fragment detail, summary, live view |
-| `update` | change a fragment's configuration |
-| `health` | system health checks |
-| `metrics` | Prometheus metrics; optionally serve them |
-| `clean` | remove rootfs images and cached state |
-| `images`, `search` | local images; Docker Hub search |
-| `build` | build an image from a Fragmentfile |
-| `migrate` | import from Docker/Podman |
-| `network` | `list`, `up`, `add-ip`, `create-veth` |
-| `volume` | volume management |
-| `profile` | list and inspect profiles |
-| `warm` | warm pool: `create`, `list`, `remove`, benchmark mode |
-| `session` | named sandboxed fragment sessions (`create`, `list`, `attach`, `pause`, `unpause`, `kill`) |
-| `security` | `scan` an image; `explain` the model |
-| `registry` | registry credentials/endpoints |
-| `debug` | inspection helpers |
-| `benchmark` | run the performance suite |
-| `explain` | print the security model |
+| Command | Feature Gate | Purpose |
+|---|---|---|
+| `run` | default | execute a command in a fragment (image or host command) |
+| `create` | default | register a fragment (bookkeeping only — see below) |
+| `list` | default | list registered fragments |
+| `logs` | default | read `~/.phantom/logs/<name>.log` |
+| `destroy` | default | remove a fragment (module: `commands/delete.rs`) |
+| `stop` | default | stop a running fragment |
+| `restart` | default | restart a fragment |
+| `inspect`, `status`, `monitor` | default | fragment detail, summary, live view |
+| `update` | default | change a fragment's configuration |
+| `health` | default | system health checks |
+| `metrics` | default | `show` system metrics or `serve` Prometheus/JSON endpoint |
+| `clean` | default | remove rootfs images and cached state |
+| `images`, `search` (alias `s`) | default | local images; Docker Hub search |
+| `build` | default | build an image from a Fragmentfile |
+| `migrate` | `--features migrate` (or `full`) | import from Docker/Podman/disk images (`phantom-migrate`) |
+| `network` | default | `list`, `up`, `add-ip`, `create-veth` |
+| `volume` | default | `create`, `list`, `inspect`, `remove`, `prune` |
+| `profile` | default | `list` and `show` profiles |
+| `warm` | default | `create`, `list`, `remove`, `remove-all`, `benchmark`, `supervise`, `status` |
+| `session` | default | named sandboxed fragment sessions (`create`, `list`, `attach`, `pause`, `unpause`, `kill`, `checkpoint`, `restore`, `compact`) |
+| `security` | default (`audit`) / `--features scanner` (`scan`, `list-vulns`, `update-db`) | fragment security audit and optional vulnerability scanning |
+| `registry` | default | registry credentials/endpoints |
+| `debug` | `--features debug` (or `full`) | `attach`, `profile`, `info` |
+| `benchmark` | default | run the performance suite |
+| `explain` | default | print the security model (`--detailed` for extra info) |
 
 ## `phantom run`
 
@@ -42,57 +41,46 @@ phantom run [OPTIONS] COMMAND...          # no image: host fork-exec
 
 | Flag | Short | Meaning |
 |---|---|---|
-| `--profile <p>` | `-p` | `direct`, `sandbox`, `hardened`, `wasm`. Defaults to `sandbox` for cold runs; the warm path uses the pool's bound profile |
-| `--engine <e>` | | `auto` (default), `native`, `bwrap`. Image runs only |
-| `--network` | `-n` | keep the host network namespace and resolv.conf |
-| `--root` | `-r` | real uid 0 via bwrap (requires sudo) |
-| `--proot` | | proot emulation, no namespaces |
-| `--overlay` | | fuse-overlayfs + bwrap |
-| `--runtime <r>` | | hand the bundle to an OCI runtime |
-| `--wasm` | | run a `.wasm` module via Wasmtime |
-| `--warm` | | use a warm pool (beta; pty for interactive runs, one command per fragment); the pool shares one upper layer per image |
-| `--upper-size <mib>` | | per-run upper layer cap for cold runs; default `512` (`DEFAULT_UPPER_SIZE_MB`) |
-| `--zygote` | | use the pre-fork spawn pool (skipped if a policy is set; not a sandbox, and not fragment resume) |
-| `--no-pull` | | do not pull the image if it is missing (unused by `--warm`: a warm fragment already owns its rootfs) |
-| `--verify` | | verify layer SHA256 on pull (unused by `--warm`, which pulls nothing) |
-| `--config <path>` | | alternate config file |
+| `--profile <name>` | `-p`\* | Security profile (`direct`, `sandbox`, `hardened`, `wasm`, or custom from config). Defaults to `sandbox` for cold runs; warm path uses the pool's bound profile |
+| `--network` | `-n` | Keep the host network namespace and `resolv.conf` |
+| `--volume <spec>` | `-v` | Bind-mount a host path or named volume (`src:dst[:ro|:rw]`). Not supported with `--warm` or `--zygote` |
+| `--publish <spec>` | `-p`\* | Publish a host port (`host_port:guest_port[/tcp|/udp]` or `host_ip:host_port:guest_port[/tcp|/udp]`) |
+| `--root` | `-r` | Run as true root (requires sudo) |
+| `--upper-size <mib>` | | Per-run writable layer cap for cold runs; default `512` (`DEFAULT_UPPER_SIZE_MB`). Must be > 0 |
+| `--memory <mib>` | `-m` | Cgroup v2 memory limit in MiB (`0` disables the cap) |
+| `--cpus <count>` | | Cgroup v2 CPU count limit (`0` disables the cap) |
+| `--pids-limit <n>` | | Cgroup v2 max processes/threads (`0` disables the cap) |
+| `--wasm` | | Run a `.wasm` module via Wasmtime (requires `--features wasm`) |
+| `--warm` | | Use a warm pool (beta; PTY for interactive runs, one command per fragment; shares one upper layer per image) |
+| `--zygote` | | Use the pre-fork spawn pool (skipped if a policy is set; not a sandbox, and not fragment resume) |
+| `--no-pull` | | Do not pull the image if it is missing (unused by `--warm`) |
+| `--verify` | | Strict SHA256 verification of downloaded layers (unused by `--warm`) |
+| `--config <path>` | | Alternate config file |
 
-### Engine selection
+\* *Note*: In `src/cli/phantom-cli/src/commands/run.rs` at `24ad3795`, both `--publish` and `--profile` declare short flag `-p`. Use the long flags `--profile` and `--publish` to avoid ambiguity.
 
-`--engine auto` (default) uses the native sandbox and falls back to bubblewrap **only**
-when the host cannot provide a namespace or mount primitive. A Landlock, seccomp,
-capability or `execve` failure is fatal and never falls back, and a profile that requires
-confinement (`hardened`, `file_write = false`, non-default seccomp) never falls back
-either.
-
-`--engine native` cannot be combined with `--proot`, `--overlay`, `--runtime`, `--root`
-or `--wasm`; those are rejected rather than silently ignored.
+The hidden `--engine` flag is a deprecated no-op — the native Linux sandbox (namespaces, `pivot_root`/`chroot`, Seccomp, Landlock, capabilities, cgroups v2) is the only engine. There is no `bwrap`, `proot`, `fuse-overlayfs`, or external OCI `--runtime` path.
 
 ### Examples
 
 ```bash
-phantom run alpine sh                        # native engine, sandbox profile
-phantom run -p hardened alpine sh            # no writes, no network
-phantom run -n alpine apk update             # network enabled
-phantom run --engine bwrap alpine sh         # force the fallback engine
-phantom run --warm alpine true               # warm pool (exit code only)
-phantom run --wasm app.wasm                  # WASM module
+phantom run alpine sh                        # native sandbox, default profile
+phantom run --profile hardened alpine sh     # no writes, no network
+phantom run -n alpine apk update             # host network enabled
+phantom run --memory 256 --cpus 1 --pids-limit 64 alpine sh
+phantom run --volume ./data:/data:rw --network --publish 8080:80/tcp alpine sh
+phantom run --warm alpine true               # warm pool (beta)
+phantom run --wasm app.wasm                  # WASM module (requires --features wasm)
 phantom run sh -c 'uname -a'                 # no image: host fork-exec
 ```
 
-## `phantom create` — read this before using it
+## `phantom create`
 
-`create` is **not** a container yet. It fork-execs `sleep 999999999` on the host with
-seccomp, Landlock and capabilities applied to the child, but with no namespaces and no
-rootfs, then records that pid in `~/.phantom/registry.json`. There is no `exec` into it
-and no `-d`/`--name` on `run` to produce one. Treat `create`/`list`/`destroy` as registry
-bookkeeping until the lifecycle work lands.
+`create` is **not** a container yet. It fork-execs `sleep 999999999` on the host with seccomp, Landlock, and capabilities applied to the child, but with no namespaces and no rootfs, then records that PID in `~/.phantom/registry.json`. Treat `create`/`list`/`destroy` as registry bookkeeping until full lifecycle support lands.
 
 ## `phantom session`
 
-Named sandboxed fragment sessions keep running after the client disconnects and can be
-reattached or paused on demand. Sessions run inside a dedicated warm mother fragment with
-a daemon-owned PTY and a 64 KiB bounded ring buffer scrollback.
+Named sandboxed fragment sessions keep running after the client disconnects and can be reattached or paused on demand. Sessions run inside a dedicated warm mother fragment with a daemon-owned PTY and a 64 KiB bounded ring buffer scrollback.
 
 ```bash
 phantom session create <image> [cmd...] --name <name> [-p profile] [--freeze-after <secs>] [--detach]
@@ -108,53 +96,48 @@ phantom session compact <name>
 
 | Subcommand | Purpose |
 |---|---|
-| `create` | Start a named session inside a warm pool slot. `--detach` runs in the background. `--freeze-after <secs>` sets idle auto-freeze duration |
-| `list` | List active sessions, showing image, state (`running`, `detached`, `frozen`), command PID, and daemon PID. Reaps dead records |
+| `create` | Start a named session inside a warm pool slot. `--detach` runs in the background; `--freeze-after <secs>` sets idle auto-freeze duration (requires writable cgroup v2 freezer) |
+| `list` | List active sessions (`running`, `detached`, `frozen`), command PID, and daemon PID; reaps dead records |
 | `attach` | Connect to an active session, replaying up to 64 KiB of recent PTY output before streaming live stdio |
-| `pause` | Pause a detached session by freezing its cgroup (`cgroup.freeze = 1`). Refused if the session is currently attached; idempotent if already paused |
-| `unpause` | Unpause a frozen session by thawing its cgroup (`cgroup.freeze = 0`). Idempotent if already thawed |
+| `pause` | Freeze a detached session's cgroup (`cgroup.freeze = 1`). Refused if attached; idempotent if already paused |
+| `unpause` | Thaw a frozen session's cgroup (`cgroup.freeze = 0`). Idempotent if already thawed |
 | `kill` | Terminate the session command, release the pool slot, and delete the session record |
-| `checkpoint` | Dump process state (tree, memory, FDs, session upper layer) to `~/.phantom/checkpoints/<name>/` — rootless, zero-CRIU. `--leave-running` keeps the original alive; `--parent <bundle>` writes an incremental delta; `--tree` checkpoints the descendant fork tree. Refused while attached |
-| `restore` | Restore a checkpointed session from its bundle into a re-confined sandbox, then `session attach` reconnects. `--user-pid-ns`/`--preserve-pid` restore into a fresh rootless PID namespace; `--tree` restores a `--tree` checkpoint |
+| `checkpoint` | Dump process state (tree, memory, FDs, session upper layer) to `~/.phantom/checkpoints/<name>/` — rootless, zero-CRIU. `--leave-running` keeps the original alive; `--parent <bundle>` writes an incremental delta; `--tree` checkpoints the descendant fork tree |
+| `restore` | Restore a checkpointed session into a re-confined sandbox. `--user-pid-ns`/`--preserve-pid` restore into a fresh rootless PID namespace; `--tree` restores a `--tree` bundle |
 | `compact` | Compact an incremental checkpoint delta chain into a standalone bundle |
 
-*Note*: Live sessions are processes (or frozen address spaces) in memory and die with
-their supervising daemon or host reboot. `session checkpoint` writes a bundle to disk
-that survives both; restore re-applies sandbox confinement. Bundles are trusted input,
-checkpoint/restore is Linux x86_64 + kernel 5.6+ (`pidfd_getfd`), and restore latency is
-unmeasured on this host. See `docs/architecture/components/checkpoint-restore-v1.md`.
-Each session writes through its own on-disk layer, visible while alive at
-`~/.phantom/layers/session-<name>/upper`; it is removed on `session kill` or when the
-command exits, and the image is untouched.
+Each session writes through its own on-disk layer at `~/.phantom/layers/session-<name>/upper`, removed on `session kill` or when the command exits. Checkpoint bundles are trusted input (Linux x86_64, kernel 5.6+ `pidfd_getfd`). See [`docs/architecture/components/checkpoint-restore-v1.md`](../architecture/components/checkpoint-restore-v1.md).
 
 ## `phantom warm`
 
 ```bash
-phantom warm create <image> [size] [-p profile] [--max-sessions <n>]  # build a pool
-phantom warm list                                                     # pools and their state
-phantom warm remove <image>                                          # tear down (and kill the daemon)
-phantom warm                                                         # benchmark mode
+phantom warm create <image> [size] [-p profile] [--supervise <bool>] [--zygote] [--max-sessions <n>]
+phantom warm list
+phantom warm remove <image>
+phantom warm remove-all
+phantom warm benchmark [--iterations <n>] [--size <n>]
+phantom warm supervise <image>
+phantom warm status <image>
 ```
 
-`-p` binds the profile at pool creation. A later `phantom run --warm -p <other>` is a hard
-error, not a silent downgrade to cold.
+`-p` / `--profile` binds the profile at pool creation. A later `phantom run --warm --profile <other>` is a hard error. `--max-sessions` (default `16`) bounds concurrent sessions per daemon. Warm pools share `~/.phantom/layers/pool-<image>`; sessions use isolated `layers/session-<name>` layers.
 
-`--max-sessions` (default 16) configures the maximum concurrent sessions per daemon slot.
-When creating a session, it consumes a slot entry in pool metadata; several sessions can
-share one daemon slot up to `--max-sessions`. Normal `phantom run --warm` skips any slot
-currently hosting active sessions, falling back to cold execution if all slots are occupied.
+## Feature-Gated Commands
 
-Warm pools are shared sandboxes: every command in a pool writes through the pool's upper
-layer (`~/.phantom/layers/pool-<image>`); the image itself is never modified. Sessions are
-the exception — each gets an isolated `layers/session-<name>` layer.
+Rebuild with `--features full` (or the individual feature) to enable:
 
-## Exit codes
+- **`--features migrate`**: `phantom migrate docker|podman|analyze ...`
+- **`--features debug`**: `phantom debug attach|profile|info`
+- **`--features scanner`**: `phantom security scan|list-vulns|update-db` (`phantom security audit` is always compiled in)
+- **`--features wasm`**: `phantom run --wasm <file.wasm>`
 
-`run` propagates the command's exit status. A failure inside the sandbox setup reports
-`127` (the command was never executed). Signals are forwarded, so a `SIGTERM` to the CLI
-exits `143`.
+## Exit Codes
+
+`run` propagates the command's exit status. A failure inside sandbox setup reports `127` (the command was never executed). Signals are forwarded, so a `SIGTERM` to the CLI exits `143`.
 
 ## Environment
 
-`PHANTOM_PROFILE` carries the requested profile to the warm daemon, which strips it
-before exec. `HOME` is preserved across the sudo re-exec used for BPF-LSM.
+- `PHANTOM_PROFILE` — carries the requested profile to the warm daemon (stripped before exec).
+- `PHANTOM_CONFIG` — overrides default config file discovery.
+- `PHANTOM_LOG_JSON` — set to `1` or `true` for JSON-formatted log lines.
+- `HOME` — preserved across `sudo -E` re-exec when elevated privileges are requested.

@@ -530,7 +530,9 @@ fn parse_bracketed_log(line: &str) -> Option<(&str, &str, &str)> {
     }
     let (level, msg) = rest.split_once("] ")?;
     if level.is_empty()
-        || !level.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+        || !level
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'_')
         || msg.is_empty()
     {
         return None;
@@ -589,8 +591,20 @@ mod tests {
             file: String::new(),
             line: 0,
         };
-        assert!(LogAnalyzer::matches_filter(&entry, Some("127.0.0.1"), Some("info")));
-        assert!(!LogAnalyzer::matches_filter(&entry, Some("127.0.0.2"), None));
-        assert!(!LogAnalyzer::matches_filter(&entry, Some("connected"), Some("ERROR")));
+        assert!(LogAnalyzer::matches_filter(
+            &entry,
+            Some("127.0.0.1"),
+            Some("info")
+        ));
+        assert!(!LogAnalyzer::matches_filter(
+            &entry,
+            Some("127.0.0.2"),
+            None
+        ));
+        assert!(!LogAnalyzer::matches_filter(
+            &entry,
+            Some("connected"),
+            Some("ERROR")
+        ));
     }
 }

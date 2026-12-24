@@ -1,85 +1,62 @@
 # Memory Discipline
 
-Status: implemented, thinly wired in. Last verified against `885a3bb` (2026-12-24 re-check).
+Status: implemented (minimal Zig surface + safe Rust `BufferPool`). Last verified
+against `24ad3795` (2026-12-24).
 
-Allocation in this subsystem is **Zig**. `memory-rs` is a 324-line safe wrapper: it
-contains no allocation, no `mmap`, and no pointer arithmetic. Its `unsafe` blocks are the
-FFI boundary only.
+`memory-rs` (`src/memory/discipline/memory-rs/src/lib.rs`, 325 lines) combines a pure
+safe-Rust reusable byte buffer pool with thin FFI wrappers around `memory-zig`
+(`src/memory/discipline/memory-zig/src/main.zig`, 82 lines) for NUMA and KSM syscalls.
 
 ## What it provides
 
 | Concern | Where | Status |
 |---|---|---|
-| Buffer pool | `memory-zig/src/buffer_pool.zig` | working; 4096-aligned `posix_memalign`, mutex-guarded free list, grows on demand |
-| KSM dedup | `memory-zig/src/ksm_manager.zig` | working; `madvise(MADV_MERGEABLE)`, enabling KSM needs root |
-| NUMA | `memory-zig/src/main.zig` | working; `mbind` + sysfs `cpumap`, no libnuma dependency |
-| CPU affinity | `memory-zig/src/main.zig` | working; raw `sched_setaffinity` |
-| Rust wrapper | `memory-rs/src/lib.rs` | safe API, `NonNull` + RAII guard |
+| Buffer pool | `memory-rs/src/lib.rs` (`BufferPool`, `BufferGuard`) | working; safe Rust `Mutex<Vec<Vec<u8>>>` (no Zig allocation) |
+| CPU affinity | `memory-rs/src/lib.rs` (`set_cpu_affinity`) | working; `nix::sched::sched_setaffinity` |
+| KSM enable | `memory-rs/src/lib.rs` (`enable_ksm`) | working; writes `"1"` to `/sys/kernel/mm/ksm/run` (needs root) |
+| KSM advise | `memory-zig/src/main.zig` (`phantom_ksm_advise_mergeable`) | working; raw `madvise(MADV_MERGEABLE)` syscall |
+| NUMA (`numa` feature) | `memory-zig/src/main.zig` + `memory-rs/src/lib.rs` (`NumaManager`) | working; `set_mempolicy` / `mmap`+`mbind` / `munmap`, no libnuma dependency |
 
-## How allocation works
+## Feature gating
 
-`BufferPool::init` pre-allocates `capacity` buffers of `buffer_size` with
-`posix_memalign(&ptr, 4096, size)`. 4096 alignment is not for performance: it is the
-granularity KSM merges at. `get` pops from the free list (or allocates if it is empty);
-`put` pushes back, and frees instead of growing past `capacity`.
+In `src/memory/discipline/memory-rs/Cargo.toml`:
 
-The Rust side exposes that as an RAII guard, so a buffer cannot be leaked or double-put:
+- `default = ["numa"]`
+- `numa = []` — gates `NumaManager`, its sysfs parsers (`parse_node_list`, `parse_cpumap`,
+  `numa_info`), and the `phantom_numa_*` FFI declarations.
 
-```rust
-let pool = BufferPool::new(64 * 1024, 1000).expect("pool");
-let mut buf = pool.get().expect("buffer");   // BufferGuard<'_>
-buf[..4].copy_from_slice(b"data");           // DerefMut to [u8]
-// drop returns the buffer to the pool
-```
+## How `BufferPool` works
 
-`BufferGuard` holds `NonNull<u8>` + length + `&BufferPool`. `Deref`/`DerefMut` build a
-slice with `from_raw_parts`; `Drop` calls `phantom_buffer_pool_put`. That is the only
-pointer handling in Rust, and it is four lines long.
+`BufferPool::new(buffer_size, initial_capacity)` pre-allocates `initial_capacity`
+`Vec<u8>` buffers of `buffer_size` bytes guarded by a `parking_lot::Mutex`. `get()` pops
+from the pool (or allocates a fresh `Vec<u8>` if empty) and returns a `BufferGuard<'_>`
+(`Deref`/`DerefMut` to `[u8]`). On `Drop`, the buffer is pushed back if its length
+matches and the pool is below `capacity`; otherwise it is freed.
 
-The one genuinely unsafe call for the caller is `NumaManager::free(ptr, size)`, which is
-`pub unsafe fn` with the contract documented. Everything else is safe.
+## Zig FFI surface (`memory-zig/src/main.zig`)
 
-## Safety model
+`memory-rs/build.rs` compiles `../memory-zig/src/main.zig` with Zig 0.16+ into
+`libphantom_memory.a` (`-fPIC -target x86_64-linux-gnu -O ReleaseFast`) and links it
+statically. Exported symbols:
 
-| Layer | Responsibility |
-|---|---|
-| Zig | owns the allocation, alignment, free list, and the syscalls |
-| `memory-rs` | never lets a raw pointer escape; ties buffer lifetime to the pool |
-| Caller | must not use a `NumaManager` allocation after `free` (hence `unsafe fn`) |
+- `phantom_numa_bind_node(node: c_int) -> c_int` — `set_mempolicy(MPOL_BIND, ...)`
+- `phantom_numa_alloc_on_node(size: usize, node: c_int) -> ?*anyopaque` — page-aligned `mmap` + `mbind(MPOL_BIND, ...)`
+- `phantom_numa_free(start: ?*anyopaque, size: usize)` — page-aligned `munmap`
+- `phantom_ksm_advise_mergeable(addr: ?*anyopaque, len: usize) -> c_int` — `madvise(MADV_MERGEABLE)`
+
+Safety contract: `NumaManager::free(ptr, size)` and `advise_ksm_mergeable(addr, len)` are
+`pub unsafe fn`; callers must uphold pointer validity and matching sizes.
 
 ## Where it is actually used
 
-- `commands/benchmark.rs`: the only consumer of `BufferPool`.
-- `execution-rs`: `set_cpu_affinity` and `NumaManager::bind_node` from the hardware
-  profile.
+- `commands/benchmark.rs`: consumer of `BufferPool`.
+- `execution-rs`: `set_cpu_affinity` and (under `feature = "numa"`)
+  `NumaManager::bind_node` from `HardwareProfile`.
 
-**What is not in Zig:** image download, layer decompression, rootfs extraction and the
-rest of the I/O path use ordinary `Vec<u8>` / `Bytes` on the system allocator. That is
-safe Rust, but it is not this subsystem. The Zig allocator is not carrying the runtime's
-memory traffic yet.
-
-## Measured
-
-From `src/memory/discipline/memory-zig/stress_test` on the development machine. Not
-re-run since; treat as indicative, not as a guarantee.
-
-| Test | Result |
-|---|---|
-| Pool init (1000 × 64 KB) | 3.6 ms |
-| 100k get/put cycles | 361,760 ops/s (~22 GB/s) |
-| 4 threads | 470,983 ops/s (~28.75 GB/s) |
-| Pooled vs `malloc`/`free` | 26.7 ms vs 874.7 ms for the same cycle count |
-
-The last row is the honest headline: the win is avoiding allocator churn, not a faster
-`memcpy`.
+Image download, layer decompression, rootfs extraction, and the rest of the I/O path
+use ordinary `Vec<u8>` / `Bytes` on the system allocator.
 
 ## Building
 
-```bash
-cd src/memory/discipline/memory-zig
-zig build                      # builds libphantom_memory.a, linked by memory-rs build.rs
-zig build-exe test_numa.zig -lc && ./test_numa
-```
-
-Zig 0.16 is required; `build.rs` in `memory-rs` invokes the Zig build automatically, so
-`cargo build` needs `zig` on `PATH`.
+`cargo build` invokes `memory-rs/build.rs` automatically, which requires Zig 0.16+ on
+`PATH`.

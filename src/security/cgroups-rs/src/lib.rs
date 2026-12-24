@@ -996,10 +996,7 @@ mod delegated_tests {
             resolve_delegated_cgroup_base(&tmp, "1:name=systemd:/user.slice/user-1000.slice\n"),
             None
         );
-        assert_eq!(
-            resolve_delegated_cgroup_base(&tmp, "0::/../escape\n"),
-            None
-        );
+        assert_eq!(resolve_delegated_cgroup_base(&tmp, "0::/../escape\n"), None);
 
         let _ = fs::remove_dir_all(&tmp);
     }

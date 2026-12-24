@@ -1,12 +1,12 @@
 # Adaptive Execution Modes
 
-Status: implemented. Last verified against `885a3bb` (2026-12-24 re-check).
+Status: implemented. Last verified against `24ad3795` (2026-12-24).
 
 `execution-rs` answers two questions: **which mode** a workload should run in, and
-**how to spawn it** once the mode is chosen. It is not the confinement layer — that
-lives in `engine/sandbox.rs` and is shared with the native cold engine and the warm
-mother. `execution-rs` decides, then either hands off or applies the stack itself on the
-host fork-exec path.
+**how to spawn it** once the mode is chosen. It is not the container confinement layer —
+that lives in `engine/sandbox.rs` and is shared by the native cold engine and the warm
+mother. `execution-rs` decides, then either runs via the zygote pool, Wasmtime, or
+applies policies itself on the host fork-exec path.
 
 ## Modes
 
@@ -15,7 +15,7 @@ host fork-exec path.
 pub enum ExecutionMode {
     Sandbox,   // default
     Hardened,  // seccomp + no network + read-only rootfs
-    Wasm,      // Wasmtime/WASI
+    Wasm,      // Wasmtime/WASI (requires --features wasm)
 }
 ```
 
@@ -26,7 +26,16 @@ native sandbox with a different `ChildPolicy`; `Wasm` is a different runtime ent
 |---|---|---|---|---|---|
 | `Sandbox` | native namespaces | yes, write allowed where the profile permits | `default` | on unless `-n` | writable |
 | `Hardened` | native namespaces | yes, no write | `hardened` (denies `clone3` with `ENOSYS`) | off | read-only |
-| `Wasm` | Wasmtime | n/a (WASI capability model) | `strict` mapping exists, not applied to a process | n/a | n/a |
+| `Wasm` | Wasmtime (feature `wasm`) | n/a (WASI capability model) | `strict` mapping exists, not applied to a process | n/a | n/a |
+
+## Optional Cargo features
+
+In `src/core/execution/execution-rs/Cargo.toml`:
+
+- `default = ["numa"]`
+- `numa` — enables `NumaManager::bind_node` calls in `apply_hardware_isolation`
+- `wasm = ["dep:wasm-rs"]` — enables `spawn_wasm`; without it, `spawn_wasm` returns an error requiring `--features wasm`
+- `bpf-lsm = ["dep:bpf-lsm-rs", "security-rs/bpf-lsm"]` — optional; **not** enabled by default and **not** linked into `phantom-cli`
 
 ## Mode selection
 
@@ -43,15 +52,11 @@ pub fn select_mode(&self, risk: &RiskProfile, _perf: &PerformanceProfile) -> Exe
 ```
 
 `RiskProfile` carries `network_access`, `file_write`, `privileged_ops` and
-`untrusted_source`.
+`untrusted_source`. Untrusted-but-unprivileged workloads select `Wasm`; untrusted
+workloads that also request privileged ops (or privileged + network) select `Hardened`.
+`Wasm` is also reachable directly via a `wasm` profile or a `.wasm` command.
 
-Untrusted-but-unprivileged workloads select `Wasm`; untrusted workloads that also
-request privileged ops (or privileged + network) select `Hardened`. (An earlier
-revision had the branches reversed, making `Wasm` unreachable; fixed.) `Wasm` is also
-reachable by asking directly — a `wasm` profile or a `.wasm` command.
-
-`PerformanceProfile` is accepted but unused (note the `_perf`). Mode is decided by risk
-only.
+`PerformanceProfile` is accepted but unused (`_perf`). Mode is decided by risk only.
 
 ## Spawning
 
@@ -66,37 +71,33 @@ pub fn spawn(
 ```
 
 - `Sandbox | Hardened` → `spawn_sandboxed`.
-- `Wasm` → `spawn_wasm` (Wasmtime via `wasm-rs`; `max_memory_mb` from the hardware
-  profile).
+- `Wasm` → `spawn_wasm` (Wasmtime via `wasm-rs` when built with `--features wasm`; `max_memory_mb` from `HardwareProfile`).
 
 `spawn_sandboxed` has two paths:
 
-1. **Zygote fast path**, taken only when `security_policy` is `None`. The zygote child
-   applies namespace isolation only, so seccomp/Landlock/capabilities cannot be installed
-   there.
-2. **Fork-exec**, which applies the `SecurityPolicy` and the hardware profile in the child
-   immediately before `execve`.
+1. **Zygote fast path**, taken only when `mode == ExecutionMode::Sandbox && security_policy.is_none() && hardware.is_none()`. The zygote child applies namespace isolation only, so seccomp/Landlock/capabilities cannot be installed there.
+2. **Host fork-exec**, which blocks signals across `fork`, applies `apply_security_policies(mode)`, optional `SecurityManager::apply_container_security`, and optional `apply_hardware_isolation(hw)` in the child immediately before `execvp`.
 
-This is a **host** fork-exec: namespaces and a rootfs are *not* created here. For image
-runs the CLI takes the native engine instead. This path is what `phantom run <command>`
-(no image) uses.
+This is a **host** fork-exec: mount/PID namespaces and a rootfs are *not* created here.
+For image runs the CLI uses `engine/native.rs` instead. This path is what
+`phantom run <command>` (no image) uses.
 
-`apply_hardware_isolation` applies CPU affinity and the NUMA node binding, both through
-the Zig memory crate. Cgroup limits are applied separately, after the child exists, and
-only where the host delegates a cgroup.
+`apply_hardware_isolation` applies CPU affinity (`memory_rs::set_cpu_affinity`) and,
+under `#[cfg(feature = "numa")]`, NUMA node binding (`memory_rs::NumaManager::bind_node`).
+Cgroup limits are applied separately in the parent (`apply_cgroup_limits`) via
+`CgroupManager::new` (not `new_delegated` — unlike the cold native image path).
 
 ## Where the stack is actually applied
 
 | Path | Who applies Landlock / caps / seccomp |
 |---|---|
-| `phantom run <image>` (default) | `engine/native.rs` in the command child, just before `execve` |
+| `phantom run <image>` (default) | `engine/native.rs` in the command child, just before `execvpe` |
 | `phantom run --warm` | the mother, once at pool fill; each request is a plain `fork` + `exec` |
 | `phantom run <command>` (no image) | `execution-rs::spawn_sandboxed` in the forked child |
-| `--zygote` with a policy | refused — the CLI bails, listing everything the zygote path cannot enforce (fail closed) |
+| `--zygote` with a policy | refused — the CLI bails, listing what the zygote path cannot enforce (fail closed) |
 
 ## Gaps
 
 - `Wasm` gets no Landlock and no seccomp; it relies on WASI capabilities.
-- The host fork-exec path has no namespaces, so it isolates syscalls and files but not
-  what the process can see.
-- `PerformanceProfile` is dead weight today.
+- The host fork-exec path has no mount/PID namespaces or rootfs switch.
+- `PerformanceProfile` is unused today.

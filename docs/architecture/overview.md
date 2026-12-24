@@ -1,8 +1,6 @@
 # Technical Overview
 
-Status: index. Last verified against `885a3bb` (2026-12-24 merge: this page absorbed
-the `docs/README.md` index and the roadmap's status table; measured numbers below are
-pointers, not copies).
+Status: index. Last verified against `24ad3795` (2026-12-24). License: `GPL-2.0-or-later`.
 
 This page is a map, not a specification. Each claim below has a document behind it; if
 the two disagree, the component document is correct and this page is stale.
@@ -13,11 +11,12 @@ A rootless container runtime for Linux. It runs OCI images as process trees in p
 kernel namespaces, applies a security stack to the process that actually runs untrusted
 code, and needs no root, no image daemon and no per-container supervisor.
 
-The three primitives:
+The core isolation primitives:
 
-- **namespaces** — what the process can see,
+- **namespaces** — what the process can see (user, mount, PID, IPC, UTS, and network when disabled),
 - **Landlock** — which files it can touch,
 - **seccomp** — which syscalls it can make,
+- **cgroups v2** — delegated resource caps (`memory.max`, `cpu.max`, `pids.max`) when limits are configured,
 
 plus capability dropping and `no_new_privs` so those restrictions survive `execve`.
 
@@ -25,53 +24,64 @@ plus capability dropping and `no_new_privs` so those restrictions survive `execv
 
 Canonical numbers live in `README.md` (Performance) and
 [warm-exec-v2](components/warm-exec-v2.md) — this page intentionally does not copy
-them, since copied tables drift (an earlier copy here read 3.1 ms cold / 224 ms
-podman / ~19 MB binary; superseded). Current headline, 2026-12-23 release on this
-host: cold `run alpine true` ~9–11 ms median, warm ~7.1 ms, rootless podman
-`run --rm alpine true` ~390 ms, binary ~9 MB dynamically linked. Cold's remaining
-cost is process startup plus the sandbox itself (`unshare` with uid/gid maps,
-mounts, `chroot`, Landlock, capability drop, seccomp, `execve`); the image puller
-and store are now built only inside `pull()`, not on every cached run.
-
+them, since copied tables drift. Cold's remaining cost is process startup plus sandbox
+setup (`unshare` with uid/gid maps, mounts, `chroot`, Landlock, capability drop,
+seccomp, `execve`); the image puller and store are built only inside `pull()`.
 
 ## How a run is dispatched
 
 ```text
 phantom run <image> <cmd>
-├── --wasm / *.wasm   -> Wasmtime (wasm-rs)
-├── --warm            -> listener -> mother fragment -> fork + exec
-├── --zygote          -> pre-fork spawn pool, mount ns + pivot_root (no seccomp/Landlock/caps)
-├── --proot           -> proot emulation (no namespaces)
-├── --overlay         -> fuse-overlayfs + bwrap
-├── --runtime <r>     -> hand the bundle to an OCI runtime
-├── --root            -> bwrap as uid 0 (needs sudo)
-└── default           -> native engine (full stack)
-                         bwrap fallback (namespaces only, never for a confined profile)
+├── --wasm / *.wasm   -> Wasmtime via execution-rs (optional Cargo feature `wasm`)
+├── --warm            -> warm daemon -> mother fragment -> fork + exec
+├── --zygote          -> pre-fork spawn pool (namespace isolation only; refuses
+│                        policies/isolation it cannot enforce)
+├── --root            -> native engine as true host root (needs sudo; skips CLONE_NEWUSER)
+└── default           -> native engine (sole container engine: namespaces + overlayfs
+                         + Landlock + caps + seccomp + optional delegated cgroup v2)
+
+phantom build
+└── RUN instructions  -> native Linux namespaces via src/tools/phantom-build/src/sandbox.rs
 
 phantom session <subcommand>
 ├── create|attach|pause|unpause|kill -> warm daemon -> dedicated session mother (pty + cgroup)
-└── checkpoint|restore|compact -> rootless zero-CRIU bundle in ~/.phantom/checkpoints/<name>/
+└── checkpoint|restore|compact       -> rootless zero-CRIU bundle in ~/.phantom/checkpoints/<name>/
 ```
 
-`--engine auto|native|bwrap` selects the backend explicitly. `auto` falls back to bwrap
-only when the host cannot provide a namespace or mount primitive; a Landlock, seccomp,
-capability or exec failure is fatal and never falls back.
+`--engine` is a hidden deprecated no-op accepting only `native`. There is no external
+container-runtime fallback: if the host lacks unprivileged user namespaces or mount
+primitives, the native engine returns an error instructing the user to enable user
+namespaces or re-run with `sudo --root`.
+
+## Optional Cargo features
+
+In `src/cli/phantom-cli/Cargo.toml`, `default = []`:
+
+- `debug` — enables `phantom-debug` (`src/monitoring/debug/debug-rs`)
+- `migrate` — enables `phantom-migrate` (`src/tools/phantom-migrate`)
+- `scanner` — enables `security-scanner` (`src/storage/security-scanner`)
+- `full` — enables `debug`, `migrate`, and `scanner`
+- `wasm` — enables `execution-rs/wasm` (`src/core/wasm-rs`)
+
+`bpf-lsm` (`bpf-lsm-rs`/Aya) is optional in `execution-rs` and `security-rs` and is
+**not** linked into `phantom-cli`. The standalone optional Zig/C helper lives in
+`src/security/bpf-lsm/bpf-lsm-zig/` (`phantom-bpf-helper` + `phantom_lsm.bpf.o`).
 
 ## Documents
 
 | Document | Covers |
 |---|---|
-| [native-executor](components/native-executor.md) | the default cold engine: process layout, mounts, verified behaviour, gaps |
-| [warm-exec-v2](components/warm-exec-v2.md) | what warm is, the two methods, the session save/resume design (attach + pause + checkpoint), protocol, known limitations |
-| [checkpoint-restore-v1](components/checkpoint-restore-v1.md) | rootless zero-CRIU checkpoint/restore: bundle format, restorer trampoline, capabilities and limits |
-| [adaptive-execution](components/adaptive-execution.md) | `execution-rs`: mode selection and the host fork-exec path |
-| [memory-discipline](components/memory-discipline.md) | the Zig buffer pool, KSM and NUMA |
-| [policy-dsl](components/policy-dsl.md) | YAML policy -> seccomp/Landlock rules |
+| [native-executor](components/native-executor.md) | the sole cold engine: process layout, mounts, cgroup v2 limits, verified behaviour, gaps |
+| [warm-exec-v2](components/warm-exec-v2.md) | what warm is, the two methods, session save/resume (attach + pause + checkpoint), protocol, known limitations |
+| [checkpoint-restore-v1](components/checkpoint-restore-v1.md) | rootless zero-CRIU checkpoint/restore: bundle format, restorer trampoline, kernel invariants and limits |
+| [adaptive-execution](components/adaptive-execution.md) | `execution-rs`: mode selection, optional features, and the host fork-exec path |
+| [memory-discipline](components/memory-discipline.md) | Rust `BufferPool`, Zig NUMA/KSM helpers (`memory-zig`), and CPU affinity |
+| [policy-dsl](components/policy-dsl.md) | YAML policy -> seccomp BPF, Landlock rules, and validated cgroup limits |
 | [CLI reference](../usage/cli-reference.md) | every subcommand |
 | [configuration](../CONFIGURATION_GUIDE.md) | `phantom.toml` profiles and `[services.*]` |
 | [migration](../migration/from-docker.md) | coming from Docker/Podman |
 | [CHANGELOG](../CHANGELOG.md) | version history |
-| [AGENTS.md](../../AGENTS.md) | build/test commands, conventions, workspace layout (incl. the testing guide) |
+| [AGENTS.md](../../AGENTS.md) | build/test commands, conventions, workspace layout |
 
 ## What is not built
 
@@ -79,13 +89,11 @@ Stated here so no other page has to imply otherwise:
 
 - There is no top-level `phantom exec`/`attach`; exec/attach exist as session operations (`phantom session attach`, daemon SessionExec sibling fork).
 - Warm serves one command per fragment at a time; interactive runs use a client-owned pty.
-- The cold path creates no cgroup, so profile memory/CPU limits are unenforced.
-- BPF-LSM is not attached to image runs.
+- BPF-LSM is not attached to image runs (`bpf-lsm-rs` is not linked into `phantom-cli`; `bpf-lsm-zig` is standalone and optional).
 - Pulled images carry no `ENTRYPOINT`/`CMD`/`USER`; only `phantom build` images do.
-- Volumes (`-v/--volume`, not with `--warm`/`--zygote`) and rootless zero-CRIU checkpoint/restore (`phantom session checkpoint|restore`, Linux x86_64, kernel 5.6+) exist; no image export/import, and no compose up/down command for `[services.*]` (validation + `depends_on` ordering only).
+- Volumes (`-v/--volume`, not with `--warm`/`--zygote`) and rootless zero-CRIU checkpoint/restore (`phantom session checkpoint|restore`, Linux `x86_64`, kernel 5.6+) exist; no image export/import, and no compose up/down command for `[services.*]` (validation + `depends_on` ordering only).
 
-Future directions (planned, not built — formerly `roadmap/README.md`): io_uring/Zig
-proactor I/O (today: `std::fs`/`tokio::fs`), a KVM backend (today: process
-isolation), semi-mother warm pools (today: full mother per pool/image), and pool
-memory trimming (`trim_idle_memory` exists in the pre-fork pool; no measured
-~5 MB idle target).
+Future directions (planned, not built): io_uring/Zig proactor I/O (today:
+`std::fs`/`tokio::fs`), a KVM backend (today: process isolation), semi-mother warm
+pools (today: full mother per pool/image), and pool memory trimming
+(`trim_idle_memory` exists in the pre-fork pool).

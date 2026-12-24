@@ -1,185 +1,181 @@
 # Native Cold Executor
 
-Status: implemented (Phases A1–A3). Owner: CLI + security stack. Re-checked against
-code at `885a3bb` (2026-12-24); the Verified behaviour table below is the historical
+Status: implemented (sole cold image engine). Owner: CLI + security stack. Last verified
+against `24ad3795` (2026-12-24); the Verified behaviour table below is the historical
 measurement record from kernel 6.12 / alpine 3.24.
 
 ## Why
 
-`phantom run <image>` used to delegate to `RootfsExecutor`, which shells out to
-`bwrap`. That path applies user/mount/PID/IPC/UTS namespaces, `/proc`, `/dev` and
-`/tmp`, but it never applied seccomp, Landlock or capability dropping:
-`rootfs_executor.rs` has no reference to the security crates, and
-`SecurityManager::apply_container_security` is only called in the no-image
-branch of `run.rs`.
+The native engine runs cold OCI image fragments directly on Linux kernel primitives
+without shelling out to external sandbox wrappers: user (unless `--root`), mount, PID,
+IPC, UTS, and (when network is disabled) network namespaces, a per-fragment overlay
+layer, `/proc`, `/dev`, `/tmp`, `/run`, `/var/tmp`, then Landlock → capability
+drop/`no_new_privs` → seccomp → `execvpe`.
 
-Warm execution was therefore *more* confined than cold execution. The native
-engine closes that inversion: it is the default for image runs, and bubblewrap
-remains a classified fallback until the native engine reaches parity.
+It shares the exact security-stack implementation (`engine/sandbox.rs`) used by the warm
+mother, so cold and warm enforce identical Landlock, capability, and seccomp logic.
 
 ## Goals
 
-- One native execution path for cold image runs: userns, mount ns, PID/IPC/UTS
-  namespaces, network ns when disabled, chroot, `/proc`, `/dev`, `/tmp`, then
-  Landlock → capability drop/`no_new_privs` → seccomp → `execve`.
-- Reuse the security-stack code that the warm mother already uses; do not fork a
-  second implementation of Landlock/caps/seccomp.
-- Keep bubblewrap selectable and automatic as a fallback while native parity is
-  incomplete.
-- Never silently weaken a `hardened` request.
+- One native execution path for cold image runs: namespaces, per-fragment overlay layer
+  (read-only bind when `file_write = false`), mounts, optional delegated cgroup v2
+  limits, then Landlock → capability drop/`no_new_privs` → seccomp → `execvpe`.
+- Reuse the security-stack code (`engine/sandbox.rs`) that the warm mother uses; do not
+  fork a second implementation.
+- Fail closed on any confinement error or missing kernel primitive; never silently
+  weaken isolation.
 
 ## Non-goals
 
-- Removing `RootfsExecutor`: `--proot`, `--overlay`, `--runtime <oci>`,
-  `--root` and `--engine bwrap` keep using it.
-- Replacing the warm mother. Warm stays a pre-sandboxed long-lived process; cold
-  is a one-shot sandbox.
-- cgroup creation and BPF-LSM attachment. The native engine does not create a
-  cgroup, so `memory_mb`/`cpu_count` from a profile are still not enforced on
-  the cold path; `run.rs` only logs whether BPF-LSM is supported, it does not
-  attach a program.
-- The lifecycle surface itself: detached sessions, `exec`/`attach` and output
-  streaming live in the warm daemon/session layer, which builds on this engine
-  (volumes landed later: `-v/--volume` bind mounts apply in this path before the
-  rootfs is sealed read-only; unsupported with `--warm`/`--zygote`).
+- Replacing the warm mother. Warm stays a pre-sandboxed long-lived process; cold is a
+  one-shot sandbox.
+- BPF-LSM attachment. `bpf-lsm-rs`/Aya is not linked into `phantom-cli`; the optional
+  standalone helper lives in `src/security/bpf-lsm/bpf-lsm-zig/`.
+- Detached lifecycle surface: detached sessions, `exec`/`attach`, and output streaming
+  live in the warm daemon/session layer.
 
 ## Process layout
 
 ```text
 phantom (CLI)                    host pid namespace
-  └─ sandbox child               unshare + maps, then forks
+  └─ sandbox child               pdeathsig, cgroup join, unshare + maps, then forks
        └─ reaper                 first process in the new pid namespace (PID 1)
-            └─ command child     Landlock + caps + seccomp, then execve (PID 2)
+            └─ command child     Landlock + [uid/gid drop if --root] + caps + seccomp, execvpe (PID 2)
 ```
 
 Two kernel facts force this shape:
 
 - `/proc` can only be mounted from inside the PID namespace that owns it. After
-  `unshare(CLONE_NEWPID)` the caller is still in the old namespace, so the mount
-  must happen after the fork, in the reaper. Mounting before the fork fails with
-  `EPERM`.
+  `unshare(CLONE_NEWPID)` the caller is still in the old namespace, so the mount must
+  happen after the fork, in the reaper.
 - The command cannot be PID 1. PID 1 ignores signals it has no handler for, so a
-  `SIGTERM` sent to the namespace would be lost. The reaper installs handlers,
-  forwards `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGQUIT` to the command, reaps it and
-  exits with its status. It also dies with the CLI (`PR_SET_PDEATHSIG`), which
-  tears down the PID namespace and therefore the command.
+  `SIGTERM` sent to the namespace would be lost. The reaper installs handlers, forwards
+  `SIGTERM`/`SIGINT`/`SIGHUP`/`SIGQUIT` to the command, reaps it and exits with its
+  status. It also dies with its parent (`PR_SET_PDEATHSIG(SIGKILL)`), which tears down
+  the PID namespace and therefore the command.
 
 ## Execution sequence
 
 Parent (the `phantom` CLI):
 
-1. Resolve the profile to `ChildPolicy { file_write, seccomp }` and the image
-   user to `(inside_uid, inside_gid)` via the image's own `/etc/passwd` and
-   `/etc/group`.
-2. Create the mount-point directories (`proc`, `tmp`, `dev`, `dev/pts`,
-   `dev/shm`, `etc`) on the host path of the rootfs and open the host files that
-   will be bound (`/etc/resolv.conf` when network is enabled).
-3. Create a sync pipe, then `fork(2)`.
+1. Resolve the profile to `ChildPolicy { file_write, seccomp }` and the image user to
+   `(inside_uid, inside_gid)` via the image's own `/etc/passwd` and `/etc/group`.
+2. Prepare `RootSetup` mount paths against the overlay `merged` root (or `rootfs` in
+   tests without a layer), including user bind mounts/volumes (`spec.volumes`) and
+   `/etc/resolv.conf` when network is enabled.
+3. Prepare `ChildLayer` when `spec.layer` is `Some`.
+4. When `!spec.limits.is_empty()`, create a delegated cgroup v2 leaf via
+   `cgroups_rs::CgroupManager::new_delegated("phantom_cold_<pid>_<counter>")` and write
+   `memory.max`, `cpu.max` (`cpu_quota` or `cpu_count`), and `pids.max` as configured.
+   On drop, `destroy_cgroup_with_kill_retry` removes the cgroup, falling back to
+   `cgroup.kill` + 25 ms sleep + retry on `EBUSY`.
+5. Create a sync pipe, record `cli_pid`, and `fork(2)`.
 
 Sandbox child (stays in the host PID namespace):
 
-1. `unshare(CLONE_NEWUSER | CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWIPC |
-   CLONE_NEWUTS | (network ? 0 : CLONE_NEWNET))`.
-2. Write `/proc/self/setgroups` = `deny`, then `uid_map`/`gid_map` as
-   `"<inside> <outside> 1"`. Mapping inside 0 to the invoking uid is how the
-   image runs as root inside without host root; mapping inside N to N keeps the
-   invoking user.
-3. `mount(NULL, "/", NULL, MS_PRIVATE | MS_REC, NULL)`.
-4. `fork(2)`; the child is PID 1 of the new namespace.
+1. `PR_SET_PDEATHSIG(SIGKILL)` and verify `getppid() == cli_pid`.
+2. If a cgroup was created, write `"0"` to its `cgroup.procs` before `unshare`/`chroot`
+   so the reaper and command inherit its limits (fail-closed on open/write failure).
+3. `unshare(CLONE_NEWNS | CLONE_NEWPID | CLONE_NEWIPC | CLONE_NEWUTS |
+   (privileged_root ? 0 : CLONE_NEWUSER) | (network ? 0 : CLONE_NEWNET))`.
+4. When not `--root`: write `/proc/self/setgroups` = `deny`, then `uid_map`/`gid_map`
+   as `"<inside> <outside> 1"`.
+5. `mount(NULL, "/", NULL, MS_PRIVATE | MS_REC, NULL)`.
+6. `fork(2)`; the child is PID 1 of the new namespace.
 
 Reaper (PID 1):
 
-1. Mount through the **host** paths — `<rootfs>/dev`, `<rootfs>/tmp`,
-   `<rootfs>/proc` — while the host root is still visible.
-2. `tmpfs` on `/dev`, `tmpfs` on `/tmp`, `proc` on `/proc`.
-3. Recreate `/dev/pts` and `/dev/shm` on the fresh tmpfs, bind the host device
-   nodes over empty files, mount `devpts` with
-   `newinstance,ptmxmode=0666,mode=0620` (falling back to a read-only bind of
-   the host `/dev/pts`), symlink `/dev/ptmx` → `pts/ptmx`, `tmpfs` on
+1. `PR_SET_PDEATHSIG(SIGKILL)`.
+2. Mount `child_layer` (per-fragment overlay upper or read-only bind).
+3. Create mount-point directories (`proc`, `tmp`, `run`, `var/tmp`, `dev`) on the host
+   path of the root (skipped on read-only roots so the shared lower image is never
+   mutated).
+4. Mount `tmpfs` on `/dev`, `/tmp`, `/run`, `/var/tmp`, and `proc` on `/proc`.
+5. Recreate `/dev/pts` and `/dev/shm` on the fresh tmpfs, bind the 6 host device nodes
+   (`null`, `zero`, `full`, `random`, `urandom`, `tty`) over empty files, mount
+   `devpts` with `newinstance,ptmxmode=0666,mode=0620` (falling back to a read-only bind
+   of host `/dev/pts`), symlink `/dev/ptmx` → `pts/ptmx`, and mount `tmpfs` on
    `/dev/shm`.
-4. Bind the resolv.conf when network is enabled.
-5. `chroot(rootfs)`, `chdir("/")`.
-6. `PR_SET_PDEATHSIG(SIGKILL)`, `fork(2)` the command, install the forwarding
-   handlers, `waitpid`, exit with the command's status.
+6. Bind `/etc/resolv.conf` when network is enabled, and apply user volumes/bind mounts
+   (`volume_spec::mount_and_seal_binds`).
+7. If read-only, seal the layer read-only (`layer.seal_read_only()`).
+8. `kernel_rs::chroot_chdir(rootfs)`.
+9. `fork(2)` the command, install forwarding handlers for `SIGTERM`/`SIGINT`/`SIGHUP`/
+   `SIGQUIT`, close `report_fd`, `waitpid`, and exit with the command's status.
 
 Command child (PID 2):
 
-1. Landlock (`file_write` decides read-only vs. read-write, plus execute).
-2. Drop the capability bounding set, clear the sets, set `no_new_privs`.
-3. Install the seccomp profile.
-4. `execvpe` with the request environment.
+1. Landlock (`apply_child_landlock(policy.file_write)`).
+2. Under `--root` (no user namespace): call `setgroups(0, NULL)`, `setgid(inside_gid)`,
+   and `setuid(inside_uid)` before dropping `CAP_SETGID`/`CAP_SETUID`.
+3. Drop the capability bounding set, clear capability sets, and set `no_new_privs`
+   (`drop_child_capabilities(last_cap)` → `kernel_rs::drop_caps`).
+4. Install the seccomp filter (`seccomp_rs::apply_profile(policy.seccomp)`).
+5. `execvpe` with the request argv and envp.
 
-Every failure before the chroot is reported to the CLI over the sync pipe as
-`Unsupported`; every failure after it, and every security-stack failure, is
-reported as `Fatal`.
+Errors are sent over the sync pipe tagged `b'U'` (`NativeFailure::Unsupported`) or
+`b'F'` (`NativeFailure::Fatal`). Both fail the run — there is no fallback engine.
 
 ### Mounts are made before the root switch
 
-Bind-mounting through `/proc/self/fd/<n>` does **not** work here: inside the new
-root the magic link resolves to the same path it is being mounted onto, so the
-bind becomes a file-onto-itself mount and fails with `EINVAL`. The reaper
-therefore binds by host path first and chroots afterwards, which is what
-bubblewrap does too.
+Bind-mounting through `/proc/self/fd/<n>` fails here with `EINVAL` because inside the
+new root the magic link resolves to the same path it is being mounted onto. The reaper
+therefore mounts through host paths first and calls `chroot`/`chdir` afterwards.
 
 ### Supplementary groups
 
-An unprivileged `gid_map` write requires `setgroups=deny`, which permanently
-blocks `setgroups(2)` in the new namespace; clearing groups *before* writing the
-map is refused with `EPERM`. Host supplementary groups therefore stay in the
-group list, but none of them is mapped, so they appear as gid 65534 and grant
-nothing. This matches the warm mother's behaviour. Running the image as a
-non-root uid hides the issue entirely, because the group list is checked against
-the mapped gid.
+In unprivileged user namespaces, writing `gid_map` requires `setgroups=deny`, which
+permanently blocks `setgroups(2)`. Host supplementary groups remain in the group list
+but are unmapped (appearing as gid `65534` and granting nothing). Under `--root` (no
+user namespace), `setgroups(0, NULL)` explicitly clears them before dropping caps.
 
-## Fallback rules
+## Engine selection & build sandbox
 
-- `--engine auto` (default): native, then bubblewrap only if native reports
-  `Unsupported` (user namespaces disabled, `mount` denied, `/proc` unavailable).
-  A `Fatal` failure (Landlock/seccomp/capability/exec) never falls back.
-- `--engine native`: any failure is fatal.
-- `--engine bwrap`: `RootfsExecutor` as before.
-- A profile that requires confinement the bubblewrap path does not apply never
-  falls back: `hardened`, any profile with `file_write = false`, and any profile
-  with a non-default seccomp profile.
-- `--proot`, `--overlay`, `--runtime`, `--root` and `--wasm` always use
-  `RootfsExecutor`; combining them with `--engine native` is an error.
-- Every fallback prints one warning that names the reason and states that the
-  bubblewrap fallback applies namespace isolation only.
+- `EngineChoice` (`src/cli/phantom-cli/src/engine/mod.rs`) has a single variant:
+  `Native`.
+- `--engine` is a hidden deprecated no-op on `phantom run`.
+- `--wasm` / `.wasm` targets run through `execution-rs` (requires `--features wasm`).
+- `phantom build` uses the same native Linux namespace pattern (no external wrappers)
+  in `src/tools/phantom-build/src/sandbox.rs`, sharing the network namespace so `RUN`
+  instructions can fetch packages.
+- If `unshare` or mounts fail because unprivileged user namespaces are disabled on the
+  host, `commands/run.rs` exits with an error advising the user to enable
+  `kernel.unprivileged_userns_clone=1` (and AppArmor profile) or re-run with
+  `sudo --root`.
 
 ## Landlock enforcement scope
 
-`LandlockContext` requests `LANDLOCK_RESTRICT_SELF_TSYNC` (Landlock ABI 8, kernel 6.7+),
-so a ruleset covers every thread in the process, not only the thread that applied it.
+`LandlockContext` requests `LANDLOCK_RESTRICT_SELF_TSYNC` (Landlock ABI 8, kernel 6.7+)
+via `.all_threads(true)`, so a ruleset covers every thread in the process:
 
 | Kernel ABI | Behaviour |
 |---|---|
 | >= 8 | ruleset applies to all threads; `RestrictionStatus::all_threads` is `true` |
 | < 8 | `CompatLevel::BestEffort` drops the flag instead of failing; only the applying thread and its children are restricted, and a warning is logged |
 
-A thread-scoped ruleset is silent under-enforcement if Landlock is ever applied inside a
-threaded runtime. Phantom applies it in a freshly forked single-threaded child, where the
-two scopes are equivalent, so TSYNC is defence in depth rather than a live fix. Test it by
-checking `RestrictionStatus::all_threads`, not by inspecting the requested flags —
-`RulesetCreated` keeps those private.
+Phantom applies Landlock in a freshly forked single-threaded child, where both scopes
+are equivalent; TSYNC is defence in depth.
 
 ## Code layout
 
-- `src/cli/phantom-cli/src/engine/sandbox.rs`: shared `ChildPolicy`, profile
-  resolution, Landlock, capability drop, seccomp. Moved out of the old
-  `daemon/warm.rs` (now the `daemon/warm/` module split: `client`, `handlers`,
-  `mother`, `protocol`, `relay_loop`, `state`); warm imports it unchanged.
-- `src/cli/phantom-cli/src/engine/native.rs`: the sequence above.
-- `src/cli/phantom-cli/src/engine/mod.rs`: `EngineChoice { auto, native, bwrap }`.
-- `commands/run.rs`: engine selection, uid/gid resolution, environment, fallback
-  classification; `RootfsExecutor` stays for the non-native paths.
+- `src/cli/phantom-cli/src/engine/sandbox.rs`: shared `ChildPolicy`,
+  `resolve_child_policy`, `seccomp_profile_for`, `apply_child_landlock`,
+  `drop_child_capabilities`, `write_proc_file`. Shared with `daemon/warm/`.
+- `src/cli/phantom-cli/src/engine/native.rs`: `NativeSpec`, `NativeFailure`,
+  `LayerRuntime`, `execute`, `run_sandbox`, `run_reaper`, `run_command`,
+  `destroy_cgroup_with_kill_retry`.
+- `src/cli/phantom-cli/src/engine/mod.rs`: `EngineChoice { Native }`.
+- `src/cli/phantom-cli/src/commands/run.rs`: CLI flags, uid/gid resolution, env,
+  volumes, cgroup limits, and `native::execute` invocation.
+- `src/tools/phantom-build/src/sandbox.rs`: native namespace sandbox for `phantom build`.
 
-## Verified behaviour
+## Verified behaviour (historical)
 
 Measured on Void Linux, kernel 6.12, unprivileged user, alpine 3.24 rootfs:
 
 | Check | Result |
 |-------|--------|
-| `phantom run alpine true` | exit 0, `Engine: native` |
+| `phantom run alpine true` | exit 0 |
 | `cat /etc/alpine-release` | `3.24.3` |
 | `id` | `uid=0(root) gid=0(root)` |
 | `sh -c 'exit 42'` | exit 42 |
@@ -191,35 +187,11 @@ Measured on Void Linux, kernel 6.12, unprivileged user, alpine 3.24 rootfs:
 | `/proc/self/status` | `NoNewPrivs: 1`, `Seccomp: 2`, `CapEff: 0` |
 | command PID | 2; `/proc/1/comm` is `phantom` |
 | `SIGTERM` to the CLI | exit 143, no leftover processes |
-| `--engine bwrap` | unchanged |
-| `--engine native --proot` | hard error |
-
-## Phases
-
-1. **A1 — extract the shared security stack.** Done (`4066149`). `ChildPolicy`,
-   `resolve_child_policy`, `seccomp_profile_for`, `apply_child_landlock`,
-   `drop_child_capabilities`, `write_proc_file` and the Landlock constants live
-   in `engine/sandbox.rs`. Warm calls them; all 106 CLI tests pass (1 ignored).
-2. **A2 — native executor, opt-in.** Done. `--engine native` implements the
-   sequence above.
-3. **A3 — default and fallback.** Done. Native is the default, `--engine
-   auto|native|bwrap` selects, and the fallback classification is implemented.
-
-## Tests
-
-- Unit: uid/gid map formatting, profile → seccomp mapping, engine selection,
-  fallback classification.
-- Integration (host with userns): chroot visibility, `/proc` shows PID 1 for the
-  reaper, `/tmp` is tmpfs, network disabled has no route, hardened write denied,
-  sandbox write allowed, signal forwarding, exit code propagation.
-- Regression: all warm daemon tests; cold `--engine bwrap` unchanged.
 
 ## Known gaps
 
-- No cgroup on the native path, so profile memory/CPU limits are not enforced.
-- BPF-LSM is not attached; `run.rs` no longer claims it is "active".
-- Image `USER` resolution is implemented but has not been exercised on a local
-  image with a non-root `USER` (no such image available during development).
-- Volumes exist on this path (`-v/--volume`, applied before sealing the rootfs);
-  `exec`/`attach` exist only as session operations in the warm daemon, and cold
-  output streaming is inheriting the CLI's stdio.
+- BPF-LSM is not attached (`bpf-lsm-rs` is not linked into `phantom-cli`).
+- Cold cgroup creation depends on a delegated cgroup v2 subtree on the host; if
+  `CgroupManager::create` fails, the run logs a warning and continues without caps.
+- `exec`/`attach` exist only as session operations in the warm daemon; cold runs
+  inherit the CLI's stdio.

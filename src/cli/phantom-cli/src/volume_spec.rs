@@ -355,7 +355,10 @@ mod tests {
         assert_eq!(m.volume_name, None);
 
         let nm = parse_volume_spec("appdata:/var/lib/app", &vols_dir).unwrap();
-        assert_eq!(nm.source, std::fs::canonicalize(vols_dir.join("appdata")).unwrap());
+        assert_eq!(
+            nm.source,
+            std::fs::canonicalize(vols_dir.join("appdata")).unwrap()
+        );
         assert_eq!(nm.target, PathBuf::from("/var/lib/app"));
         assert!(!nm.read_only);
         assert_eq!(nm.volume_name.as_deref(), Some("appdata"));

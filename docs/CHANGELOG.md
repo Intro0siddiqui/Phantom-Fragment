@@ -11,6 +11,9 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 ## [Unreleased]
 
 ### Added
+- **Standalone Zig eBPF-LSM helper** (`871b60a`, 2026-12-25): Added zero-`libbpf`/zero-`vmlinux.h`
+  Zig `0.17.1` + freestanding C helper in `src/security/bpf-lsm/bpf-lsm-zig/`
+  (`phantom-bpf-helper` + `phantom_lsm.bpf.o`).
 - **Named sandboxed sessions** (`phantom session create|list|attach|pause|unpause|kill|checkpoint|restore|compact`):
   Persistent named fragment sessions that keep running after client disconnect.
   - Explicit session pause and unpause verbs (`phantom session pause <name>` / `unpause <name>`)
@@ -55,6 +58,27 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
     `--upper-size 1` verified to cap the run upper (`dd` stops at ~1 MB).
 
 ### Fixed
+- **12 Medium audit findings** (`871b60a`, 2026-12-25):
+  - `daemon/warm/handlers.rs`: added RAII `BorrowedFdsGuard` on `handle_exec` parse errors
+    and 5 s write timeout on session `mother_writer`.
+  - `daemon/warm/relay_loop.rs`: re-verify daemon running state and exact `mother_pid` under
+    lock (`should_signal_mother_pid`) before healthcheck `SIGTERM`.
+  - `network-rs/src/port_forward.rs`: capped TCP proxy tasks via `Semaphore`
+    (`MAX_TCP_CONNS = 1024`), bounded UDP peers (`MAX_UDP_PEERS = 1024`), and added 50 ms
+    backoff on accept/recv errors.
+  - `volume_spec.rs`: canonicalized named volumes inside `volumes_dir` and opened sources
+    with `O_DIRECTORY|O_NOFOLLOW`.
+  - `checkpoint-rs`: rejected truncated 64 KiB xstate buffers and excluded
+    `-ENOIOCTLCMD` (`-515`) from `ERESTART*`.
+  - `cgroups-rs` & `engine/native.rs`: added `ensure_valid()?` to limit setters, returned
+    `Option` from `delegated_cgroup_base()`, and added `cgroup.kill` retry + warning in
+    `CgroupGuard::drop`.
+  - `user_resolve.rs` & `commands/run.rs`: expanded `+UID` tests, hid deprecated `--engine`
+    no-op, and failed loudly on `--wasm` with an image name.
+- **`checkpoint-rs` on glibc 2.41+** (`e0ac4db`, 2026-12-24): Captured exact worker
+  `clear_child_tid` via remote `prctl(PR_GET_TID_ADDRESS)` into a temporary post-VMA
+  scratch page (falling back to TLS scan only if unavailable), preventing `pthread_join`
+  hangs on restore (e.g., Ubuntu 24.04+ CI).
 - **Stamp-validated rootfs cache**: extracted rootfs trees now carry a
   `.phantom-stamp` (image ref, manifest digest, layer digests) written into the
   temp extraction dir before the atomic rename publishes the cache entry. A
@@ -99,6 +123,27 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
   pool's profile is a hard error instead of a silent fallback to cold.
 
 ### Changed
+- **License switched to `GPL-2.0-or-later`** (`24ad379`, 2026-12-25): Replaced MIT `LICENSE`
+  with GNU GPL v2 text and declared `GPL-2.0-or-later` across the workspace and all crate
+  manifests (plus README/AGENTS and BPF SPDX headers).
+- **`phantom-build` native namespace sandbox** (`7641d77`, 2026-12-25): Replaced external
+  `bwrap` `RUN` execution with native Linux namespaces in
+  `src/tools/phantom-build/src/sandbox.rs` (user/mount/PID/IPC/UTS namespaces, uid/gid
+  maps, fresh `/dev`/`/tmp`/`/proc`, chroot with rootfs `PATH` resolution, `pdeathsig`).
+  Removed unused `phantom-build` binary and duplicate CLI `BuildArgs`.
+- **Binary slimming & optional feature gating** (`871b60a`, 2026-12-25): Stripped release
+  binary shrunk `7.62 MiB → 5.91 MiB` (`--version 1.14 ms → 0.82 ms`):
+  - Removed `bpf-lsm-rs`/`aya` from `phantom-cli` and default features of `security-rs`
+    and `execution-rs` (`aya` remains optional behind `security-rs`'s `bpf-lsm` feature).
+  - Gated `phantom-debug`, `phantom-migrate`, and `security-scanner` behind optional Cargo
+    features (`default = []`, `full = ["debug", "migrate", "scanner"]`).
+  - Eliminated `regex` workspace-wide (`env_logger` `default-features = false`, std string
+    parsers in `security-scanner` and `phantom-debug`, dropped unused dep in `phantom-migrate`).
+- **`rustls` & `opt-level = "z"` release profile** (`86c54f0`, 2026-12-24): Switched
+  workspace `reqwest` from OpenSSL (`native-tls`) to `rustls` (dropping runtime
+  `libssl.so.3`/`libcrypto.so.3` load; `--version 2.16 ms → 1.14 ms`) and set
+  `[profile.release] opt-level = "z"` with per-crate `opt-level = 3` overrides for
+  `flate2`, `sha2`, and `checkpoint-rs` (stripped binary `8.63 MiB → 7.62 MiB`).
 - **Mother concurrency (B1)**: warm daemon spawns dedicated mother processes per session
   with per-session socket pairs, waiter threads, and cgroup naming (`phantom_warm_mother_<daemon_id>_<session>`),
   supporting concurrent sessions per daemon bounded by `--max-sessions` (set at `warm create`, default 16).
