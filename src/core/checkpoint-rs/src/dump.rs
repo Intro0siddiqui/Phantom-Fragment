@@ -506,16 +506,26 @@ pub fn checkpoint_pid_incremental(
         fs_base: parasite_output.fs_base,
         clear_child_tid: 0,
     }];
-    for (tid, t_seized) in &worker_guards {
+    // Map a temporary RW scratch page (after VMA dumping so it never enters the
+    // snapshot) to query each worker's exact kernel `clear_child_tid` pointer
+    // via `prctl(PR_GET_TID_ADDRESS)`. This handles both older glibc (`pd->tid`
+    // at fs+0x2d0) and glibc 2.41+ (`pd->joinstate`).
+    let ctid_scratch = if !worker_guards.is_empty() {
+        seized
+            .remote_mmap(PAGE_SIZE, (libc::PROT_READ | libc::PROT_WRITE) as u32)
+            .ok()
+    } else {
+        None
+    };
+    for (tid, t_seized) in &mut worker_guards {
         if let (Ok(t_regs), Ok(t_xstate)) = (t_seized.get_regs(), t_seized.get_xstate()) {
             let t_sigmask = parse_status_sigblk(*tid)
                 .with_context(|| format!("read sigblk mask for worker tid {tid}"))?;
-            // Locate glibc `struct pthread.tid` (clear_child_tid) inside the worker's
-            // TLS block so `set_tid_address` in restorer.zig wakes `pthread_join` when
-            // the restored worker exits. Check canonical x86_64 glibc offset 0x2d0 first
-            // to avoid false matches in earlier TLS fields, then fall back to [0x200..0x600].
-            let mut clear_child_tid = 0u64;
-            if t_regs.fs_base != 0 {
+            let mut clear_child_tid = ctid_scratch
+                .and_then(|scratch| t_seized.get_clear_child_tid(scratch).ok())
+                .unwrap_or(0);
+            if clear_child_tid == 0 && t_regs.fs_base != 0 {
+                // Fallback when CONFIG_CHECKPOINT_RESTORE / PR_GET_TID_ADDRESS is unavailable.
                 let needle = tid.to_le_bytes();
                 let mut canonical_word = [0u8; 4];
                 if seized
@@ -558,6 +568,9 @@ pub fn checkpoint_pid_incremental(
                 clear_child_tid,
             });
         }
+    }
+    if let Some(scratch) = ctid_scratch {
+        let _ = seized.remote_munmap(scratch, PAGE_SIZE);
     }
 
     let snapshot = ProcessSnapshot {

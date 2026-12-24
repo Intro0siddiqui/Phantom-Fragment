@@ -452,6 +452,27 @@ impl SeizedProcess {
         Ok(ret)
     }
 
+    /// Queries the tracee thread's kernel `clear_child_tid` pointer via
+    /// `prctl(PR_GET_TID_ADDRESS, scratch_addr)` (Linux >= 3.5 with
+    /// `CONFIG_CHECKPOINT_RESTORE`). Works across all glibc/musl versions
+    /// regardless of `struct pthread` layout (`pd->tid` vs glibc 2.41+
+    /// `pd->joinstate`).
+    pub fn get_clear_child_tid(&mut self, scratch_addr: u64) -> Result<u64> {
+        const PR_GET_TID_ADDRESS: u64 = 40;
+        let ret = self.exec_remote_syscall(
+            libc::SYS_prctl as u64,
+            [PR_GET_TID_ADDRESS, scratch_addr, 0, 0, 0, 0],
+        )?;
+        let signed = ret as i64;
+        if signed != 0 {
+            bail!("prctl(PR_GET_TID_ADDRESS) failed with errno {}", -signed);
+        }
+        let mut buf = [0u8; 8];
+        self.read_mem(scratch_addr, &mut buf)
+            .context("read clear_child_tid from scratch page")?;
+        Ok(u64::from_ne_bytes(buf))
+    }
+
     /// Unmaps a region in the tracee via remote `munmap(2)` (nr=11).
     pub fn remote_munmap(&mut self, addr: u64, len: usize) -> Result<()> {
         let ret =

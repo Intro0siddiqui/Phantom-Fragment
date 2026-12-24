@@ -703,10 +703,7 @@ int main(int argc, char **argv) {
                         let wchan =
                             fs::read_to_string(ent.path().join("wchan")).unwrap_or_default();
                         let sc = fs::read_to_string(ent.path().join("syscall")).unwrap_or_default();
-                        diag.push_str(&format!(
-                            "  tid={tid} wchan={wchan:?} syscall={sc:?}
-"
-                        ));
+                        diag.push_str(&format!("  tid={tid} wchan={wchan:?} syscall={sc:?}\n"));
                     }
                 }
                 let ctid: Vec<u64> = loaded
@@ -718,8 +715,7 @@ int main(int argc, char **argv) {
                 unsafe { libc::kill(restored_pid, libc::SIGKILL) };
                 let _ = unsafe { libc::waitpid(restored_pid, &mut st, 0) };
                 panic!(
-                    "restored mt pid {restored_pid} timed out (clear_child_tids={ctid:#x?}):
-{diag}"
+                    "restored mt pid {restored_pid} timed out (clear_child_tids={ctid:#x?}):\n{diag}"
                 );
             }
             std::thread::sleep(Duration::from_millis(10));
