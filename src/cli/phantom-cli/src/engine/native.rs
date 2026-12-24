@@ -500,15 +500,27 @@ fn run_sandbox(
     }
 
     // Join the per-run cgroup before unshare/chroot so the reaper and command
-    // inherit its memory, CPU, and PID caps.
-    if let Some(ref procs) = cgroup_procs
-        && let Ok(fd) = nix::fcntl::open(
+    // inherit its memory, CPU, and PID caps. Fail closed if the cgroup was
+    // provisioned for this run but cannot be joined.
+    if let Some(ref procs) = cgroup_procs {
+        let fd = match nix::fcntl::open(
             procs.as_c_str(),
             nix::fcntl::OFlag::O_WRONLY | nix::fcntl::OFlag::O_CLOEXEC,
             nix::sys::stat::Mode::empty(),
-        )
-    {
-        let _ = nix::unistd::write(&fd, b"0");
+        ) {
+            Ok(fd) => fd,
+            Err(_) => report(report_fd, b'F', "open cgroup.procs"),
+        };
+        let data = b"0";
+        let mut written = 0usize;
+        while written < data.len() {
+            match nix::unistd::write(&fd, &data[written..]) {
+                Ok(0) => report(report_fd, b'F', "write cgroup.procs"),
+                Ok(n) => written += n,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => report(report_fd, b'F', "write cgroup.procs"),
+            }
+        }
     }
 
     use nix::sched::{CloneFlags, unshare};
@@ -776,7 +788,7 @@ fn run_reaper(
 
     let child = match unsafe { libc::fork() } {
         -1 => report(report_fd, b'F', "fork command"),
-        0 => run_command(report_fd, ctx.command, ctx.spec.policy, ctx.last_cap),
+        0 => run_command(report_fd, ctx),
         pid => pid,
     };
 
@@ -824,16 +836,30 @@ fn write_errno(fd: RawFd, errno: i32) {
 }
 
 /// Body of the command child: the security stack, then `execve`.
-fn run_command(
-    report_fd: RawFd,
-    command: &Command,
-    policy: ChildPolicy,
-    last_cap: libc::c_int,
-) -> ! {
+fn run_command(report_fd: RawFd, ctx: &SandboxCtx<'_>) -> ! {
+    let command = ctx.command;
+    let policy = ctx.spec.policy;
+    let last_cap = ctx.last_cap;
+
     if let Err(step) = apply_child_landlock(policy.file_write) {
         write_raw(report_fd, b"Flandlock: ");
         write_raw(report_fd, step.as_bytes());
         kernel_rs::exit_raw(SETUP_FAILED);
+    }
+    // Under `--root` (no user namespace), explicitly clear host supplementary
+    // groups and drop GID/UID to the resolved image USER before dropping
+    // CAP_SETGID/CAP_SETUID.
+    if ctx.spec.privileged_root {
+        // SAFETY: async-signal-safe setgroups(2) syscall clearing host groups.
+        if unsafe { libc::setgroups(0, std::ptr::null()) } != 0 {
+            fatal(report_fd, "setgroups");
+        }
+        if nix::unistd::setgid(nix::unistd::Gid::from_raw(ctx.spec.inside_gid)).is_err() {
+            fatal(report_fd, "setgid");
+        }
+        if nix::unistd::setuid(nix::unistd::Uid::from_raw(ctx.spec.inside_uid)).is_err() {
+            fatal(report_fd, "setuid");
+        }
     }
     if let Err(step) = drop_child_capabilities(last_cap) {
         fatal(report_fd, step);

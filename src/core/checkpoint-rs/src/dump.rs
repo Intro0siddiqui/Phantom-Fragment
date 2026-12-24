@@ -517,19 +517,33 @@ pub fn checkpoint_pid_incremental(
             let mut clear_child_tid = 0u64;
             if t_regs.fs_base != 0 {
                 let needle = tid.to_le_bytes();
-                let mut tls_win = [0u8; 0x400];
+                let mut canonical_word = [0u8; 4];
                 if seized
-                    .read_mem(t_regs.fs_base + 0x200, &mut tls_win)
+                    .read_mem(t_regs.fs_base.saturating_add(0x2d0), &mut canonical_word)
                     .is_ok()
+                    && canonical_word == needle
                 {
-                    let canonical = 0x2d0usize - 0x200usize;
-                    if tls_win[canonical..canonical + 4] == needle {
-                        clear_child_tid = t_regs.fs_base + 0x2d0;
-                    } else {
-                        for off in (0..tls_win.len()).step_by(4) {
-                            if tls_win[off..off + 4] == needle {
-                                clear_child_tid = t_regs.fs_base + 0x200 + off as u64;
-                                break;
+                    clear_child_tid = t_regs.fs_base.saturating_add(0x2d0);
+                } else {
+                    // Clamp fallback scan to the end of the VMA containing fs_base + 0x200
+                    // so an adjacent unmapped guard page does not abort the entire read.
+                    let scan_start = t_regs.fs_base.saturating_add(0x200);
+                    let vma_end = vmas
+                        .iter()
+                        .find(|v| {
+                            scan_start >= v.start && scan_start < v.start.saturating_add(v.len)
+                        })
+                        .map(|v| v.start.saturating_add(v.len))
+                        .unwrap_or(scan_start.saturating_add(0x400));
+                    let scan_len = (vma_end.saturating_sub(scan_start)).min(0x400) as usize & !3;
+                    if scan_len >= 4 {
+                        let mut tls_win = vec![0u8; scan_len];
+                        if seized.read_mem(scan_start, &mut tls_win).is_ok() {
+                            for off in (0..tls_win.len()).step_by(4) {
+                                if tls_win[off..off + 4] == needle {
+                                    clear_child_tid = scan_start + off as u64;
+                                    break;
+                                }
                             }
                         }
                     }

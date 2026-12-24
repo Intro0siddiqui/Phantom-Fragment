@@ -108,11 +108,80 @@ pub(super) fn should_restart_session(
     }
 }
 
+/// Dispatch a healthcheck probe inside the target session's sandboxed mother
+/// via `MessageType::SessionExec` (never executing on the host).
+fn run_sandboxed_session_probe(
+    state: &Arc<DaemonState>,
+    session_name: &str,
+    test: &[String],
+    timeout: Duration,
+) -> bool {
+    let Some((prog, args)) = crate::healthcheck::split_probe_command(test) else {
+        return false;
+    };
+
+    let (writer, pending, req_id) = {
+        let sessions = state.active_sessions.lock().unwrap();
+        let Some(session) = sessions.get(session_name) else {
+            return false;
+        };
+        let Some(ref writer) = session.mother_writer else {
+            return false;
+        };
+        let req_id = session.session_exec_next_id.fetch_add(1, Ordering::Relaxed);
+        (
+            Arc::clone(writer),
+            Arc::clone(&session.session_exec_pending),
+            req_id,
+        )
+    };
+
+    let (tx, rx) = std::sync::mpsc::sync_channel::<ExecResponse>(1);
+    pending.lock().unwrap().insert(req_id, tx);
+
+    let request = ExecRequest {
+        command: prog.to_string(),
+        args: args.to_vec(),
+        env: std::collections::HashMap::new(),
+        cwd: None,
+        hardware_profile: None,
+        session: Some(session_name.to_string()),
+        freeze_after: None,
+        detach: false,
+    };
+    let Ok(mut tagged_payload) = serialize_exec_request(&request) else {
+        pending.lock().unwrap().remove(&req_id);
+        return false;
+    };
+    tagged_payload.extend_from_slice(&req_id.to_le_bytes());
+
+    let send_res = {
+        let guard = writer.lock().unwrap();
+        write_message_with_fds(
+            &guard,
+            &Message::new(MessageType::SessionExec, tagged_payload),
+            &[],
+        )
+    };
+    if send_res.is_err() {
+        pending.lock().unwrap().remove(&req_id);
+        return false;
+    }
+
+    match rx.recv_timeout(timeout) {
+        Ok(resp) => resp.exit_code == 0 && resp.error.is_none(),
+        Err(_) => {
+            pending.lock().unwrap().remove(&req_id);
+            false
+        }
+    }
+}
+
 /// Active healthcheck supervisor thread for a running session.
 ///
 /// Checks both host PID liveness (when available) and the configured probe
-/// command with a hard timeout. After `retries` consecutive failures, signals
-/// the session mother with SIGTERM so the restart policy can intervene.
+/// command inside the session's sandboxed mother via `SessionExec`. After
+/// `retries` consecutive failures, signals the session mother with SIGTERM.
 pub(super) fn session_healthcheck_loop(
     state: Arc<DaemonState>,
     session_name: String,
@@ -160,7 +229,8 @@ pub(super) fn session_healthcheck_loop(
         }
 
         let pid_ok = !command_pid_is_host || crate::healthcheck::is_pid_alive(command_pid);
-        let probe_ok = pid_ok && crate::healthcheck::run_probe_with_timeout(&cfg.test, timeout);
+        let probe_ok =
+            pid_ok && run_sandboxed_session_probe(&state, &session_name, &cfg.test, timeout);
 
         if probe_ok {
             consecutive_failures = 0;
@@ -205,9 +275,14 @@ pub(super) fn mother_waiter_loop(
                         && let Some(tx) = map.lock().unwrap().remove(&req_id)
                     {
                         let _ = tx.try_send(resp);
-                        continue;
+                    } else {
+                        log::warn!(
+                            "session '{}' received stale/unmatched SessionExec response for req_id={}; ignoring",
+                            session_name,
+                            req_id
+                        );
                     }
-                    break Some(resp);
+                    continue;
                 }
                 Ok((resp, None)) => break Some(resp),
                 Err(_) => break None,
@@ -257,19 +332,12 @@ pub(super) fn mother_waiter_loop(
         )
         .is_some()
     {
-        let backoff = crate::healthcheck::RestartPolicy::backoff_duration(meta.restart_count);
-        let next_count = meta.restart_count.saturating_add(1);
-        log::info!(
-            "session '{}' exited with {}; restart policy {:?} scheduled (attempt {}, backoff {:?})",
+        log::warn!(
+            "session '{}' exited with {} under restart policy {:?}, but automatic session restart supervision is not yet implemented; marking session dead",
             session_name,
             exit_code,
-            meta.restart_policy,
-            next_count,
-            backoff
+            meta.restart_policy
         );
-        let _ = SessionStore::new().update(&session_name, |m| {
-            m.restart_count = m.restart_count.saturating_add(1);
-        });
     }
 
     let _ = SessionStore::set_dead(&session_name, exit_code);

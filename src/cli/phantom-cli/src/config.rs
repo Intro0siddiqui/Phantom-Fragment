@@ -157,24 +157,29 @@ impl ResourceLimits {
             Some(v) => Some(v),
             None => security
                 .memory_limit_mb
-                .or_else(|| profile.and_then(|p| p.memory_mb).map(|m| m as u64)),
+                .or_else(|| profile.and_then(|p| p.memory_mb).map(|m| m as u64))
+                .filter(|&v| v > 0),
         };
         let cpu_count = match cli_cpus {
             Some(0) => None,
             Some(v) => Some(v),
-            None => profile.and_then(|p| p.cpu_count).map(|c| c as u64),
+            None => profile
+                .and_then(|p| p.cpu_count)
+                .map(|c| c as u64)
+                .filter(|&v| v > 0),
         };
         let cpu_quota = if cli_cpus.is_some() {
             None
         } else {
-            security.cpu_quota
+            security.cpu_quota.filter(|&q| q > 0.0)
         };
         let pids_limit = match cli_pids_limit {
             Some(0) => None,
             Some(v) => Some(v),
             None => security
                 .pids_limit
-                .or_else(|| profile.and_then(|p| p.pids_limit)),
+                .or_else(|| profile.and_then(|p| p.pids_limit))
+                .filter(|&v| v > 0),
         };
 
         Self {

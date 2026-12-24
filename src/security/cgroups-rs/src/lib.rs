@@ -110,7 +110,11 @@ impl CgroupManager {
         }
 
         let mut file = File::create(path)?;
-        write!(file, "{}", limit_bytes)?;
+        if limit_mb == 0 {
+            write!(file, "max")?;
+        } else {
+            write!(file, "{}", limit_bytes)?;
+        }
         Ok(())
     }
 
@@ -309,6 +313,7 @@ impl CgroupManager {
     }
 
     pub fn set_pid_limit(&self, max_pids: u32) -> Result<(), CgroupError> {
+        self.ensure_valid()?;
         let path = self.full_path.join("pids.max");
 
         if !path.exists() {
@@ -320,7 +325,11 @@ impl CgroupManager {
         }
 
         let mut file = File::create(path)?;
-        write!(file, "{}", max_pids)?;
+        if max_pids == 0 {
+            write!(file, "max")?;
+        } else {
+            write!(file, "{}", max_pids)?;
+        }
         Ok(())
     }
 
@@ -416,7 +425,7 @@ impl CgroupManager {
     /// `/sys/fs/cgroup/<leaf_name>` when running as root.
     pub fn new_delegated(leaf_name: &str) -> Self {
         let valid_leaf = !leaf_name.is_empty()
-            && !leaf_name.contains(' ')
+            && !leaf_name.contains('\0')
             && Path::new(leaf_name).components().count() == 1
             && matches!(
                 Path::new(leaf_name).components().next(),
@@ -900,27 +909,13 @@ mod delegated_tests {
 
     #[test]
     fn parses_cgroup_v2_unified_line() {
-        let sample = "0::/user.slice/user-1000.slice/user@1000.service/app.slice
-";
+        let sample = "0::/user.slice/user-1000.slice/user@1000.service/app.slice\n";
         assert_eq!(
             parse_cgroup_v2_path(sample).as_deref(),
             Some("user.slice/user-1000.slice/user@1000.service/app.slice")
         );
-        assert_eq!(
-            parse_cgroup_v2_path(
-                "0::/
-"
-            )
-            .as_deref(),
-            Some("")
-        );
-        assert_eq!(
-            parse_cgroup_v2_path(
-                "1:name=systemd:/foo
-"
-            ),
-            None
-        );
+        assert_eq!(parse_cgroup_v2_path("0::/\n").as_deref(), Some(""));
+        assert_eq!(parse_cgroup_v2_path("1:name=systemd:/foo\n"), None);
     }
 
     #[test]

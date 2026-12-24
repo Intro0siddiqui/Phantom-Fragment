@@ -650,13 +650,21 @@ fn spawn_session_sibling(
         Ok(parsed) => parsed,
         Err(e) => {
             close_fds(&fds);
-            let response = ExecResponse {
-                exit_code: 127,
-                pid: 0,
-                error: Some(format!("invalid SessionExec request: {}", e)),
-            };
-            if write_exec_response_with_id(&mut stream, &response, None).is_err() {
-                kernel_rs::exit_raw(127);
+            // Salvage trailing 8-byte req_id when present; never emit req_id=None
+            // for SessionExec because mother_waiter_loop treats None as primary exit.
+            if msg.payload.len() >= 8 {
+                let tail = &msg.payload[msg.payload.len() - 8..];
+                let salvaged_id = u64::from_le_bytes([
+                    tail[0], tail[1], tail[2], tail[3], tail[4], tail[5], tail[6], tail[7],
+                ]);
+                let response = ExecResponse {
+                    exit_code: 127,
+                    pid: 0,
+                    error: Some(format!("invalid SessionExec request: {}", e)),
+                };
+                if write_exec_response_with_id(&mut stream, &response, Some(salvaged_id)).is_err() {
+                    kernel_rs::exit_raw(127);
+                }
             }
             return;
         }

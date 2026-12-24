@@ -233,10 +233,44 @@ async fn run_tcp_proxy(
     }
 }
 
+/// Hard cap on tracked UDP client endpoints per forwarded port to prevent
+/// unbounded socket/task/buffer allocation from spoofed source addresses.
+const MAX_UDP_PEERS: usize = 1024;
+
 struct UdpPeerEntry {
     upstream: Arc<UdpSocket>,
     last_seen: Instant,
     task: JoinHandle<()>,
+}
+
+fn evict_udp_peers_if_full(
+    peers: &mut HashMap<SocketAddr, UdpPeerEntry>,
+    now: Instant,
+    idle_ttl: Duration,
+    max_peers: usize,
+) {
+    if peers.len() < max_peers {
+        return;
+    }
+    peers.retain(|_, entry| {
+        let alive = now.duration_since(entry.last_seen) < idle_ttl;
+        if !alive {
+            entry.task.abort();
+        }
+        alive
+    });
+    while peers.len() >= max_peers {
+        let Some(oldest_addr) = peers
+            .iter()
+            .min_by_key(|(_, entry)| entry.last_seen)
+            .map(|(addr, _)| *addr)
+        else {
+            break;
+        };
+        if let Some(evicted) = peers.remove(&oldest_addr) {
+            evicted.task.abort();
+        }
+    }
 }
 
 async fn run_udp_proxy(
@@ -266,6 +300,7 @@ async fn run_udp_proxy(
                     existing.last_seen = now;
                     existing
                 } else {
+                    evict_udp_peers_if_full(&mut peers, now, idle_ttl, MAX_UDP_PEERS);
                     let bind_addr: SocketAddr = if target.is_ipv6() {
                         SocketAddr::new(IpAddr::V6(std::net::Ipv6Addr::UNSPECIFIED), 0)
                     } else {

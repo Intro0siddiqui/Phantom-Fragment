@@ -1,8 +1,7 @@
 //! Safe-Rust healthcheck and restart policy configuration + probe runner.
 
 use serde::{Deserialize, Serialize};
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 fn default_hc_interval() -> u64 {
     30
@@ -66,35 +65,17 @@ pub fn is_pid_alive(pid: u32) -> bool {
     nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid as i32), None).is_ok()
 }
 
-/// Runs a probe command directly (no shell) with a hard timeout, killing and
-/// reaping the child if it exceeds `timeout` so zero zombies are left behind.
-pub fn run_probe_with_timeout(test: &[String], timeout: Duration) -> bool {
-    let Some((prog, args)) = test.split_first() else {
-        return false;
-    };
-    let Ok(mut child) = Command::new(prog)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return false;
-    };
-
-    let deadline = Instant::now() + timeout;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => return status.success(),
-            Ok(None) if Instant::now() >= deadline => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return false;
-            }
-            Ok(None) => std::thread::sleep(Duration::from_millis(25)),
-            Err(_) => return false,
-        }
+/// Validate a healthcheck probe command vector before dispatching it into a
+/// session's sandboxed mother via `MessageType::SessionExec`.
+pub fn split_probe_command(test: &[String]) -> Option<(&str, &[String])> {
+    let (prog, args) = test.split_first()?;
+    if prog.is_empty() || prog.contains('\0') {
+        return None;
     }
+    if args.iter().any(|a| a.contains('\0')) {
+        return None;
+    }
+    Some((prog.as_str(), args))
 }
 
 #[cfg(test)]
@@ -114,20 +95,15 @@ mod tests {
     }
 
     #[test]
-    fn probe_runner_and_pid_liveness() {
+    fn probe_command_validation_and_pid_liveness() {
         assert!(is_pid_alive(std::process::id()));
         assert!(!is_pid_alive(0));
-        assert!(run_probe_with_timeout(
-            &["true".to_string()],
-            Duration::from_secs(2)
-        ));
-        assert!(!run_probe_with_timeout(
-            &["false".to_string()],
-            Duration::from_secs(2)
-        ));
-        assert!(!run_probe_with_timeout(
-            &["sleep".to_string(), "5".to_string()],
-            Duration::from_millis(120)
-        ));
+        assert_eq!(
+            split_probe_command(&["true".to_string()]),
+            Some(("true", &[][..]))
+        );
+        assert_eq!(split_probe_command(&[]), None);
+        assert_eq!(split_probe_command(&["".to_string()]), None);
+        assert_eq!(split_probe_command(&["sh\0".to_string()]), None);
     }
 }

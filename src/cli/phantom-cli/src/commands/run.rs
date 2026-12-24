@@ -663,15 +663,10 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             Some(user) => match image_puller::resolve_uid_gid(&rootfs_path, user) {
                 Some(ids) => ids,
                 None => {
-                    ui::warn(&format!(
-                        "Cannot resolve user '{}' in the image's /etc/passwd or /etc/group; \
-                         running as the invoking user",
+                    anyhow::bail!(
+                        "Cannot resolve user '{}' in the image's /etc/passwd or /etc/group",
                         user
-                    ));
-                    (
-                        nix::unistd::getuid().as_raw(),
-                        nix::unistd::getgid().as_raw(),
-                    )
+                    );
                 }
             },
             None => (0, 0),
