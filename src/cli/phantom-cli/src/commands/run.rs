@@ -142,7 +142,7 @@ pub struct RunArgs {
     ///
     /// `None` means the caller did not choose one. Cold execution then uses
     /// `sandbox`, but the warm path lets the pool's bound profile decide.
-    #[arg(short, long)]
+    #[arg(short = 'P', long)]
     pub profile: Option<String>,
 
     /// Run as WebAssembly module

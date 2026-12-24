@@ -41,10 +41,10 @@ phantom run [OPTIONS] COMMAND...          # no image: host fork-exec
 
 | Flag | Short | Meaning |
 |---|---|---|
-| `--profile <name>` | `-p`\* | Security profile (`direct`, `sandbox`, `hardened`, `wasm`, or custom from config). Defaults to `sandbox` for cold runs; warm path uses the pool's bound profile |
+| `--profile <name>` | `-P` | Security profile (`direct`, `sandbox`, `hardened`, `wasm`, or custom from config). Defaults to `sandbox` for cold runs; warm path uses the pool's bound profile |
 | `--network` | `-n` | Keep the host network namespace and `resolv.conf` |
 | `--volume <spec>` | `-v` | Bind-mount a host path or named volume (`src:dst[:ro|:rw]`). Not supported with `--warm` or `--zygote` |
-| `--publish <spec>` | `-p`\* | Publish a host port (`host_port:guest_port[/tcp|/udp]` or `host_ip:host_port:guest_port[/tcp|/udp]`) |
+| `--publish <spec>` | `-p` | Publish a host port (`host_port:guest_port[/tcp|/udp]` or `host_ip:host_port:guest_port[/tcp|/udp]`) |
 | `--root` | `-r` | Run as true root (requires sudo) |
 | `--upper-size <mib>` | | Per-run writable layer cap for cold runs; default `512` (`DEFAULT_UPPER_SIZE_MB`). Must be > 0 |
 | `--memory <mib>` | `-m` | Cgroup v2 memory limit in MiB (`0` disables the cap) |
@@ -57,7 +57,6 @@ phantom run [OPTIONS] COMMAND...          # no image: host fork-exec
 | `--verify` | | Strict SHA256 verification of downloaded layers (unused by `--warm`) |
 | `--config <path>` | | Alternate config file |
 
-\* *Note*: In `src/cli/phantom-cli/src/commands/run.rs` at `24ad3795`, both `--publish` and `--profile` declare short flag `-p`. Use the long flags `--profile` and `--publish` to avoid ambiguity.
 
 The hidden `--engine` flag is a deprecated no-op — the native Linux sandbox (namespaces, `pivot_root`/`chroot`, Seccomp, Landlock, capabilities, cgroups v2) is the only engine. There is no `bwrap`, `proot`, `fuse-overlayfs`, or external OCI `--runtime` path.
 

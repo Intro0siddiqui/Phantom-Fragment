@@ -17,7 +17,7 @@ This guide covers what actually transfers. Several Docker features have **no equ
 | `docker run --network none` | `phantom run` (default) | new network namespace with no route |
 | `docker run --read-only` | `phantom run --profile hardened` | read-only rootfs, no network, tighter seccomp |
 | `docker run -m / --cpus / --pids-limit` | `phantom run --memory <mib> --cpus <n> --pids-limit <n>` | cgroup v2 limits (`0` disables a cap) |
-| `docker run -p host:guest` | `phantom run --publish host_port:guest_port[/tcp\|/udp]` | TCP/UDP proxy into the fragment netns\* |
+| `docker run -p host:guest` | `phantom run -p host_port:guest_port[/tcp\|/udp]` | TCP/UDP proxy into the fragment netns |
 | `docker run -v src:dst` | `phantom run --volume src:dst[:ro\|:rw]` | bind mounts and named volumes (not with `--warm`/`--zygote`) |
 | `docker ps` | `phantom list` | registry-backed, not a live process list |
 | `docker rm` | `phantom destroy` | removes registry entry |
@@ -26,7 +26,6 @@ This guide covers what actually transfers. Several Docker features have **no equ
 | `docker exec` | session exec | exec into a running *session*; no top-level `phantom exec` |
 | `--restart` / healthchecks | profile/`[services.*]` `healthcheck` + `restart` policy | `no`/`on-failure`/`always` with backoff in the session loop; image `HEALTHCHECK` instructions are not read |
 
-\* *Short-flag note*: In `run.rs` at `24ad3795`, both `--publish` and `--profile` declare `-p`. Prefer the long flags `--publish` and `--profile`.
 
 ## What Does Not Transfer
 

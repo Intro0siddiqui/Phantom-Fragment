@@ -300,3 +300,14 @@ fn run_cli() -> anyhow::Result<()> {
 
     Ok(())
 }
+
+#[cfg(test)]
+mod cli_tests {
+    use super::*;
+    use clap::CommandFactory;
+
+    #[test]
+    fn cli_debug_assert() {
+        Cli::command().debug_assert();
+    }
+}
