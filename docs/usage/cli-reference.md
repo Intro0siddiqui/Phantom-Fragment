@@ -43,7 +43,7 @@ phantom run [OPTIONS] COMMAND...          # no image: host fork-exec
 
 | Flag | Short | Meaning |
 |---|---|---|
-| `--profile <name>` | `-P` | Security profile (`direct`, `sandbox`, `hardened`, `wasm`, or custom from config). Defaults to `sandbox` for cold runs; warm path uses the pool's bound profile |
+| `--profile <name>` | `-P` | Security profile (`sandbox`, `hardened`, `wasm`, or custom from config). Defaults to `sandbox` for cold runs; warm path uses the pool's bound profile |
 | `--network` | `-n` | Keep the host network namespace and `resolv.conf` |
 | `--volume <spec>` | `-v` | Bind-mount a host path or named volume (`src:dst[:ro|:rw]`). Not supported with `--warm` |
 | `--device <spec>` | | Pass through a host `/dev/` character or block device (`host[:container][:rwm]`). Fails closed with `--warm` |

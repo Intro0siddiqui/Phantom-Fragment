@@ -51,21 +51,12 @@ fn check_ebpf_status() -> (&'static str, &'static str) {
     ("Unavailable", "✗")
 }
 
-/// Check if Landlock is available
+/// Check if Landlock is actually supported by the running kernel
 fn check_landlock_status() -> (&'static str, String) {
-    // Landlock requires kernel 5.13+
     let kernel = get_kernel_version();
-    let kernel_parts: Vec<&str> = kernel.split('.').collect();
-
-    if kernel_parts.len() >= 2 {
-        let major: u32 = kernel_parts[0].parse().unwrap_or(0);
-        let minor: u32 = kernel_parts[1].parse().unwrap_or(0);
-
-        if major > 5 || (major == 5 && minor >= 13) {
-            return ("Enabled", kernel);
-        }
+    if landlock_rs::is_supported() {
+        return ("Enabled", kernel);
     }
-
     ("Unavailable", kernel)
 }
 

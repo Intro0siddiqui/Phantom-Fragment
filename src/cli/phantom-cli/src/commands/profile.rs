@@ -70,10 +70,15 @@ pub fn exec(ctx: CommandContext, command: ProfileCommands) -> Result<()> {
                 }
             }
 
-            if !config.profiles.is_empty() {
+            let custom_profiles: Vec<_> = config
+                .profiles
+                .iter()
+                .filter(|(name, _)| !builtin_profiles.iter().any(|(b, ..)| b == *name))
+                .collect();
+            if !custom_profiles.is_empty() {
                 println!();
                 println!("{}", "Custom Profiles (from config):".yellow());
-                for (name, profile) in &config.profiles {
+                for (name, profile) in custom_profiles {
                     println!(
                         "  {} {} ({})",
                         "•".cyan(),

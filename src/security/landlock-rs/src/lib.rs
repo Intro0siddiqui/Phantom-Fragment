@@ -13,6 +13,16 @@ use thiserror::Error;
 /// enforcing the full v1–v5 feature set on newer kernels.
 pub const TARGET_ABI: ABI = ABI::V5;
 
+/// Probe whether the running kernel actually supports Landlock LSM
+/// (by attempting to create an ABI v1 ruleset without restricting self).
+pub fn is_supported() -> bool {
+    Ruleset::default()
+        .set_compatibility(CompatLevel::HardRequirement)
+        .handle_access(AccessFs::from_all(ABI::V1))
+        .and_then(|r| r.create())
+        .is_ok()
+}
+
 #[derive(Error, Debug)]
 pub enum LandlockError {
     #[error("Landlock not supported by kernel")]

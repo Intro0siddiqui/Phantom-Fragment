@@ -146,7 +146,7 @@ pub struct RunArgs {
     #[arg(long = "pids-limit")]
     pub pids_limit: Option<u32>,
 
-    /// Security profile (direct, sandbox, hardened, wasm)
+    /// Security profile (sandbox, hardened, wasm, or custom from config)
     ///
     /// `None` means the caller did not choose one. Cold execution then uses
     /// `sandbox`, but the warm path lets the pool's bound profile decide.

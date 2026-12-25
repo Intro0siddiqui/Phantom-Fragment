@@ -34,6 +34,14 @@ pub fn parse_run_args(
 }
 
 fn has_rootfs(name: &str) -> bool {
+    if name.is_empty()
+        || name.starts_with('/')
+        || name.starts_with("./")
+        || name.starts_with("../")
+        || name.contains("..")
+    {
+        return false;
+    }
     if let Ok(home) = std::env::var("HOME") {
         let rootfs_path = PathBuf::from(home)
             .join(".phantom")
@@ -113,4 +121,19 @@ pub async fn follow_file(
     let file = File::open(path).await?;
     let reader = BufReader::new(file);
     Ok(LinesStream::new(reader.lines()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn absolute_host_command_is_not_treated_as_image() {
+        let (img, cmd) = parse_run_args(
+            Some("/bin/echo".to_string()),
+            vec!["hello-phantom".to_string()],
+        );
+        assert_eq!(img, None);
+        assert_eq!(cmd, vec!["/bin/echo", "hello-phantom"]);
+    }
 }
