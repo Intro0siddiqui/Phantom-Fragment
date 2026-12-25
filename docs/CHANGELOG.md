@@ -11,6 +11,16 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 ## [Unreleased]
 
 ### Added
+- **TOML-native `phantom services` & `phantom migrate compose`** (2026-12-25):
+  - Added `phantom services up|down|status|validate` (`commands/services.rs`) launching
+    `[services.*]` in `depends_on` topological order as project-scoped detached sessions
+    with rollback on failure and reverse-order teardown on `down`.
+  - Added `PHANTOM_HEALTHCHECK` wire carrier (stripped before child exec) and
+    `session::create_with_options` so sessions receive per-service `env` maps and
+    sandboxed `HealthcheckConfig` probes.
+  - Added `phantom migrate compose <docker-compose.yml> -o phantom.toml` in
+    `phantom-migrate` (`--features migrate`) to convert Docker Compose YAML into
+    `[services.*]` TOML with explicit warnings for unsupported keys.
 - **Single-use warm mothers & `MotherPool`** (`7f9af74f`, 2026-12-25): replaced shared
   `layers/pool-<image>` warm mother reuse with O(1) exclusive checkout, per-run isolated
   `layers/warm-<image>-<daemon>-<seq>` overlays and `phantom_warm_mother_<daemon>_<seq>`

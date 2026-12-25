@@ -360,7 +360,6 @@ impl Profile {
 impl Config {
     /// Returns a deterministic startup order for `[services.*]` respecting
     /// `depends_on` edges, failing on missing dependencies or cycles.
-    #[allow(dead_code)]
     pub fn resolve_service_order(&self) -> Result<Vec<String>> {
         use std::collections::BTreeSet;
 
@@ -419,7 +418,6 @@ impl Config {
 
     /// Validates all declared services' volume specs, port forward specs, and
     /// dependency graph without starting any fragments.
-    #[allow(dead_code)]
     pub fn validate_services(&self, volumes_dir: &std::path::Path) -> Result<Vec<String>> {
         let order = self.resolve_service_order()?;
         for name in &order {

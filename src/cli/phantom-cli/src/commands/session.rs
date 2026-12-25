@@ -3,7 +3,8 @@ use std::collections::HashMap;
 
 use crate::commands::CommandContext;
 use crate::daemon::{
-    ExecRequest, PROFILE_ENV, RESTART_POLICY_ENV, attach_session, exec_session_in_daemon,
+    ExecRequest, HEALTHCHECK_ENV, PROFILE_ENV, RESTART_POLICY_ENV, attach_session,
+    exec_session_in_daemon,
 };
 use crate::fragment_pool::{FragmentPool, pool_dir};
 use crate::session::{SessionState, SessionStore, session_is_alive};
@@ -130,6 +131,18 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
     }
 }
 
+pub struct SessionCreateOptions<'a> {
+    pub image: &'a str,
+    pub cmd: &'a [String],
+    pub name: &'a str,
+    pub profile: &'a str,
+    pub freeze_after: Option<u64>,
+    pub detach: bool,
+    pub restart: crate::healthcheck::RestartPolicy,
+    pub env: &'a HashMap<String, String>,
+    pub healthcheck: Option<&'a crate::healthcheck::HealthcheckConfig>,
+}
+
 pub fn create(
     image: &str,
     cmd: &[String],
@@ -139,6 +152,29 @@ pub fn create(
     detach: bool,
     restart: crate::healthcheck::RestartPolicy,
 ) -> Result<()> {
+    let empty_env = HashMap::new();
+    create_with_options(&SessionCreateOptions {
+        image,
+        cmd,
+        name,
+        profile,
+        freeze_after,
+        detach,
+        restart,
+        env: &empty_env,
+        healthcheck: None,
+    })
+}
+
+pub fn create_with_options(opts: &SessionCreateOptions<'_>) -> Result<()> {
+    let image = opts.image;
+    let cmd = opts.cmd;
+    let name = opts.name;
+    let profile = opts.profile;
+    let freeze_after = opts.freeze_after;
+    let detach = opts.detach;
+    let restart = opts.restart;
+
     SessionStore::validate_name(name)?;
 
     if freeze_after.is_some() {
@@ -203,10 +239,18 @@ pub fn create(
         Vec::new()
     };
 
-    let mut env = HashMap::new();
+    let mut env = opts.env.clone();
+    env.remove(PROFILE_ENV);
+    env.remove(RESTART_POLICY_ENV);
+    env.remove(HEALTHCHECK_ENV);
     env.insert(PROFILE_ENV.to_string(), profile.to_string());
     if restart != crate::healthcheck::RestartPolicy::No {
         env.insert(RESTART_POLICY_ENV.to_string(), restart.as_str().to_string());
+    }
+    if let Some(hc) = opts.healthcheck {
+        let serialized =
+            serde_json::to_string(hc).context("failed to serialize healthcheck config")?;
+        env.insert(HEALTHCHECK_ENV.to_string(), serialized);
     }
 
     let request = ExecRequest {

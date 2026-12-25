@@ -25,6 +25,7 @@ Status: verified against `f5acbace`. `phantom <command> --help` is authoritative
 | `volume` | default | `create`, `list`, `inspect`, `remove`, `prune` |
 | `profile` | default | `list` and `show` profiles |
 | `warm` | default | `create`, `list`, `remove`, `remove-all`, `benchmark`, `supervise`, `status` |
+| `services` | default | TOML-native multi-service orchestration (`up`, `down`, `status`, `validate`) |
 | `session` | default | named sandboxed fragment sessions (`create`, `list`, `attach`, `pause`, `unpause`, `kill`, `checkpoint`, `restore`, `compact`) |
 | `security` | default (`audit`) / `--features scanner` (`scan`, `list-vulns`, `update-db`) | fragment security audit and optional vulnerability scanning |
 | `registry` | default | registry credentials/endpoints |
@@ -124,7 +125,7 @@ phantom warm status <image>
 
 Rebuild with `--features full` (or the individual feature) to enable:
 
-- **`--features migrate`**: `phantom migrate docker|podman|analyze ...`
+- **`--features migrate`**: `phantom migrate compose|docker|podman|analyze ...`
 - **`--features debug`**: `phantom debug attach|profile|info`
 - **`--features scanner`**: `phantom security scan|list-vulns|update-db` (`phantom security audit` is always compiled in)
 - **`--features wasm`**: `phantom run --wasm <file.wasm>`
@@ -137,6 +138,7 @@ Rebuild with `--features full` (or the individual feature) to enable:
 
 - `PHANTOM_PROFILE` — carries the requested profile to the warm daemon (stripped before exec).
 - `PHANTOM_RESTART_POLICY` — carries the requested session restart policy (`no`, `on-failure`, `always`) to the warm daemon (stripped before exec).
+- `PHANTOM_HEALTHCHECK` — carries a JSON-serialized `HealthcheckConfig` to the warm daemon for session healthcheck supervision (stripped before exec).
 - `PHANTOM_CONFIG` — overrides default config file discovery.
 - `PHANTOM_LOG_JSON` — set to `1` or `true` for JSON-formatted log lines.
 - `HOME` — preserved across `sudo -E` re-exec when elevated privileges are requested.

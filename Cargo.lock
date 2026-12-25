@@ -2828,7 +2828,9 @@ dependencies = [
  "phantom-build",
  "serde",
  "serde_json",
+ "serde_yaml_ng",
  "tar",
+ "toml",
  "walkdir",
  "which",
 ]

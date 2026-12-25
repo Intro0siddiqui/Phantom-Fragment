@@ -131,7 +131,8 @@ pids_limit = 64
 - **Working**: OCI image pull/run, rootless native sandbox (namespaces, `pivot_root`/`chroot`, Seccomp, Landlock, capabilities), cgroup v2 resource limits (`--memory`, `--cpus`, `--pids-limit`), Fragmentfile builds, volumes (`-v/--volume`), port publishing (`--publish`), NUMA/CPU affinity, **Warm Pools** (`phantom warm` — single-use replenished mothers with per-run overlay isolation; falls back to cold start if all slots are replenishing), **Sessions** (`phantom session` — named sessions with 64 KiB PTY replay, cgroup v2 `pause`/`unpause`, and automatic restart supervision with exponential backoff), opt-in WASM (`--features wasm`), optional standalone Zig/C eBPF-LSM helper.
 - **Partial**:
   - **Checkpoint/Restore** (`phantom session checkpoint` / `restore`): rootless zero-CRIU checkpoint/restore (`src/core/checkpoint-rs`) currently supports Linux x86_64 (kernel 5.6+) only.
-- **Not Implemented**: `services up/down` command, YAML Compose compatibility, custom bridge/DNS networking, and image-less semi-mother warm pools.
+- **Working (Services & Compose Migration)**: TOML-native **`phantom services up|down|status|validate`** (launches `[services.*]` in `depends_on` topological order as supervised sessions with env, healthchecks, and `--restart`, tearing down in reverse order) and **`phantom migrate compose docker-compose.yml -o phantom.toml`** (`--features migrate`).
+- **Not Implemented**: Direct YAML Compose execution (migrate to `phantom.toml` instead), warm-session volumes/port publishing, custom bridge/DNS networking, and image-less semi-mother warm pools.
 
 ## Documentation
 

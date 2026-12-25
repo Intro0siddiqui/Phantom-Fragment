@@ -122,6 +122,11 @@ enum Commands {
     Restart(commands::restart::RestartArgs),
     /// Monitor fragment in real-time
     Monitor(commands::monitor::MonitorArgs),
+    /// Declarative TOML service orchestration commands
+    Services {
+        #[command(subcommand)]
+        command: commands::services::ServicesCommands,
+    },
     /// Session management commands
     Session {
         #[command(subcommand)]
@@ -267,6 +272,9 @@ fn run_cli() -> anyhow::Result<()> {
                 Commands::Logs(args) => block_on(commands::logs::exec(ctx, args))??,
                 Commands::Destroy(args) => commands::delete::exec(ctx, args)?,
                 Commands::Health(args) => commands::health::exec(ctx, args)?,
+                Commands::Services { command } => {
+                    block_on(commands::services::exec(ctx, command))??
+                }
                 Commands::Session { command } => commands::session::exec(ctx, command)?,
                 Commands::Warm { command } => block_on(commands::warm::exec(ctx, command))??,
                 Commands::Metrics { command } => commands::metrics::exec(ctx, command)?,

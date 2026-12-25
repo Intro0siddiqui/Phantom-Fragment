@@ -5,6 +5,7 @@
 //! - Podman (Containerfiles, pods)
 //! - QCOW2/VMDK disk images (container rootfs extraction)
 
+pub mod compose_migration;
 pub mod disk_image_migration;
 mod podman_migration; // Disk image format conversion for container rootfs extraction
 
@@ -26,6 +27,17 @@ pub struct Args {
 
 #[derive(Subcommand, Debug)]
 pub enum Commands {
+    /// Migrate Docker Compose YAML to phantom.toml ([services.*])
+    Compose {
+        /// Path to docker-compose.yml / compose.yaml
+        #[arg(value_name = "COMPOSE_FILE")]
+        compose_file: PathBuf,
+
+        /// Output phantom.toml path
+        #[arg(short, long, default_value = "phantom.toml")]
+        output: PathBuf,
+    },
+
     /// Migrate from Docker
     Docker {
         /// Path to Dockerfile
@@ -116,6 +128,22 @@ pub fn run(args: Args) -> Result<()> {
     // Logging initialized by caller (main.rs or phantom-cli)
 
     match args.command {
+        Commands::Compose {
+            compose_file,
+            output,
+        } => {
+            let report = compose_migration::migrate_compose_file(&compose_file, &output)?;
+            println!(
+                "Converted {} service(s) from {} to {}",
+                report.service_count,
+                compose_file.display(),
+                output.display()
+            );
+            for w in &report.warnings {
+                eprintln!("warning: {}", w);
+            }
+        }
+
         Commands::Docker {
             dockerfile,
             output,

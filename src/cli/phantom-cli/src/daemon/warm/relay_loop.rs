@@ -187,6 +187,7 @@ fn spawn_session_instance(
     let mut env = launch_spec.env.clone();
     env.remove(PROFILE_ENV);
     env.remove(RESTART_POLICY_ENV);
+    env.remove(HEALTHCHECK_ENV);
     env.insert("PHANTOM_WARM".to_string(), "1".to_string());
     env.insert("PHANTOM_DAEMON_ID".to_string(), state.daemon_id.to_string());
     let rootfs_str = state.config.rootfs_path.to_string_lossy();

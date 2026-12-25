@@ -82,9 +82,9 @@ CLI flag (--memory / --cpus / --pids-limit)  >  [security]  >  active [profiles.
 
 Passing `0` on the CLI explicitly disables that cap (`None`). On both the cold native path and warm pools, cgroup v2 limits (`memory.max`, `cpu.max`, `pids.max`) are applied when the host delegates a writable cgroup v2 hierarchy; otherwise a warning is logged and the fragment runs without cgroup caps.
 
-## `[services.<name>]` (Validation Only)
+## `[services.<name>]` (`phantom services`)
 
-`config.rs` parses and validates declarative services with `depends_on` topological ordering (rejecting cycles, missing dependencies, invalid volume/port specs, and published ports with `network = false`), but there is **no `services up/down` command yet**. Note that default discovery (`merge_user_config()`) only merges `profiles` and `security` — `[services.*]` is only retained when loaded directly via `Config::from_file()` / `--config <path>`.
+`phantom services up|down|status|validate` loads `[services.*]` from `-f phantom.toml` (via `Config::from_file()`), validates specs and `depends_on` topological ordering (rejecting cycles, missing dependencies, invalid volume/port specs, and published ports with `network = false`), and launches each service as a detached session with its `env`, `healthcheck`, and `restart` policy. Convert existing Docker Compose YAML files with `phantom migrate compose docker-compose.yml -o phantom.toml` (`--features migrate`). Note that default global discovery (`merge_user_config()`) only merges `profiles` and `security`.
 
 | Key | Type | Default | Meaning |
 |---|---|---|---|

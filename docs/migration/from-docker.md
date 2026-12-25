@@ -32,7 +32,7 @@ This guide covers what actually transfers. Several Docker features have **no equ
 | Docker | Status here |
 |---|---|
 | `docker pull` | no `pull` subcommand; `phantom run` pulls on demand (`--no-pull` to disable) |
-| `docker compose` | no YAML compose `up`/`down`; `[services.*]` validates specs + `depends_on` ordering only |
+| `docker compose` | native format is TOML (`phantom services up\|down\|status\|validate`); convert YAML with `phantom migrate compose docker-compose.yml -o phantom.toml` (`--features migrate`) |
 | `docker commit` | no commit |
 | `docker save` / `load` | no image export/import |
 | `--privileged`, `--cap-add` | no capability *addition*; the runtime only drops |
@@ -63,7 +63,17 @@ phantom build -t myapp:latest .
 
 ## Compose
 
-No `up`/`down` equivalent. `[services.*]` in TOML config declares `image`, `command`, `network`, `profile`, `volumes`, `ports`, `env`, `healthcheck`, `restart`, and `depends_on`, with validation and topological ordering — but no command brings services up, there is no YAML compose-file compatibility, and there is no DNS-based service discovery between fragments. Translate a Compose file into separate `phantom run` invocations plus profiles.
+Phantom uses **TOML** (`phantom.toml` with `[services.*]`) rather than YAML as its native multi-service format. Convert an existing Compose file with `--features migrate`:
+
+```bash
+phantom migrate compose docker-compose.yml -o phantom.toml
+phantom services validate -f phantom.toml
+phantom services up -f phantom.toml
+phantom services status -f phantom.toml
+phantom services down -f phantom.toml
+```
+
+`phantom services up` launches each service in `depends_on` topological order as a detached warm session with its configured `env`, `healthcheck`, and `restart` policy (rolling back on failure), and `down` tears them down in reverse order. Warm-session services currently fail closed on per-service `volumes` and `ports` (use `phantom run -v`/`-p` for those), and there is no custom bridge/DNS service discovery between fragments yet.
 
 ## Benchmarks
 

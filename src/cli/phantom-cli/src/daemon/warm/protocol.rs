@@ -24,6 +24,11 @@ pub const PROFILE_ENV: &str = "PHANTOM_PROFILE";
 /// spawning the child process.
 pub const RESTART_POLICY_ENV: &str = "PHANTOM_RESTART_POLICY";
 
+/// Reserved environment variable that carries an optional JSON-serialized
+/// `HealthcheckConfig` over the v1 wire format. Stripped before spawning
+/// the child process.
+pub const HEALTHCHECK_ENV: &str = "PHANTOM_HEALTHCHECK";
+
 /// Marker prefix for a pool/profile mismatch in an error response.
 ///
 /// The client must treat this as fatal instead of falling back to cold: a

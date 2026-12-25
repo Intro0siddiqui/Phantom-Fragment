@@ -233,10 +233,22 @@ fn handle_session_exec(
         Some(raw) => crate::healthcheck::RestartPolicy::parse_str(raw)?,
         None => crate::healthcheck::RestartPolicy::No,
     };
+    let healthcheck = match request.env.get(HEALTHCHECK_ENV) {
+        Some(raw) => {
+            let hc: crate::healthcheck::HealthcheckConfig =
+                serde_json::from_str(raw).context("invalid PHANTOM_HEALTHCHECK payload")?;
+            if crate::healthcheck::split_probe_command(&hc.test).is_none() {
+                anyhow::bail!("invalid PHANTOM_HEALTHCHECK probe command");
+            }
+            Some(hc)
+        }
+        None => None,
+    };
 
     let mut clean_env = request.env.clone();
     clean_env.remove(PROFILE_ENV);
     clean_env.remove(RESTART_POLICY_ENV);
+    clean_env.remove(HEALTHCHECK_ENV);
 
     let launch_spec = crate::session::SessionLaunchSpec {
         command: request.command.clone(),
@@ -258,6 +270,7 @@ fn handle_session_exec(
     let mut mother_request = request.clone();
     mother_request.env.remove(PROFILE_ENV);
     mother_request.env.remove(RESTART_POLICY_ENV);
+    mother_request.env.remove(HEALTHCHECK_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());
@@ -340,7 +353,7 @@ fn handle_session_exec(
         freeze_after: request.freeze_after,
         checkpoint_dir: None,
         volumes: Vec::new(),
-        healthcheck: None,
+        healthcheck,
         restart_policy,
         restart_count: 0,
         launch_spec: Some(launch_spec.clone()),
@@ -551,6 +564,7 @@ fn execute_command(
     let mut mother_request = request.clone();
     mother_request.env.remove(PROFILE_ENV);
     mother_request.env.remove(RESTART_POLICY_ENV);
+    mother_request.env.remove(HEALTHCHECK_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());
