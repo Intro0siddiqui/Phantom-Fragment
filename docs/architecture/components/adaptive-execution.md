@@ -94,7 +94,6 @@ Cgroup limits are applied separately in the parent (`apply_cgroup_limits`) via
 | `phantom run <image>` (default) | `engine/native.rs` in the command child, just before `execvpe` |
 | `phantom run --warm` | the mother, once at pool fill; each request is a plain `fork` + `exec` |
 | `phantom run <command>` (no image) | `execution-rs::spawn_sandboxed` in the forked child |
-| `--zygote` with a policy | refused — the CLI bails, listing what the zygote path cannot enforce (fail closed) |
 
 ## Gaps
 

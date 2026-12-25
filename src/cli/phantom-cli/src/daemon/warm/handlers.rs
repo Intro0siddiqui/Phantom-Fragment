@@ -136,7 +136,7 @@ fn handle_exec(
     }
 }
 
-fn extract_host_pid_from_pidfd(pidfd: RawFd) -> Option<u32> {
+pub(super) fn extract_host_pid_from_pidfd(pidfd: RawFd) -> Option<u32> {
     let path = format!("/proc/self/fdinfo/{}", pidfd);
     let content = std::fs::read_to_string(path).ok()?;
     for line in content.lines() {
@@ -229,6 +229,23 @@ fn handle_session_exec(
     let chroot_cwd = validate_and_translate_cwd(&state.config, request.cwd.as_deref())?;
     validate_command_in_rootfs(&state.config, &request.command)?;
 
+    let launch_spec = crate::session::SessionLaunchSpec {
+        command: request.command.clone(),
+        args: request.args.clone(),
+        env: request.env.clone(),
+        cwd: Some(chroot_cwd.clone()),
+        user: None,
+        network: None,
+        memory_mb: request
+            .hardware_profile
+            .as_ref()
+            .map(|p| p.memory_mb as u64),
+        cpu_count: request
+            .hardware_profile
+            .as_ref()
+            .map(|p| p.cpu_count as u64),
+    };
+
     let mut mother_request = request.clone();
     mother_request.env.remove(PROFILE_ENV);
     mother_request
@@ -316,6 +333,9 @@ fn handle_session_exec(
         healthcheck: None,
         restart_policy: crate::healthcheck::RestartPolicy::No,
         restart_count: 0,
+        launch_spec: Some(launch_spec.clone()),
+        stop_requested: false,
+        last_started_at: now,
     };
     let ring_buffer = Arc::new(Mutex::new(RingBuffer::new(RING_BUFFER_CAPACITY)));
     let (client_relay_daemon, client_relay_client) = if !request.detach {
@@ -357,6 +377,11 @@ fn handle_session_exec(
         session_exec_next_id: Arc::new(AtomicU64::new(1)),
         healthcheck: meta.healthcheck.clone(),
         restart_policy: meta.restart_policy,
+        restart_count: 0,
+        launch_spec: Some(launch_spec),
+        stop_requested: Arc::new(AtomicBool::new(false)),
+        started_at: Instant::now(),
+        restarting: false,
     };
 
     {
@@ -453,6 +478,19 @@ fn handle_session_exec(
     }
 }
 
+struct CheckedOutMother<'a> {
+    pool: &'a Arc<MotherPool>,
+    handle: Option<MotherHandle>,
+}
+
+impl Drop for CheckedOutMother<'_> {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.pool.release_used(handle);
+        }
+    }
+}
+
 fn execute_command(
     state: &Arc<DaemonState>,
     request: &ExecRequest,
@@ -481,6 +519,25 @@ fn execute_command(
     let chroot_cwd = validate_and_translate_cwd(&state.config, request.cwd.as_deref())?;
     validate_command_in_rootfs(&state.config, &request.command)?;
 
+    // O(1) exclusive checkout; empty queue signals clean cold-start fallback.
+    let mother = state.mother_pool.checkout().ok_or_else(|| {
+        anyhow::anyhow!(
+            "{} no ready mother in pool '{}' (target={})",
+            POOL_BUSY_MARKER,
+            state.config.mother_name,
+            state.mother_pool.target_size
+        )
+    })?;
+    let guard = CheckedOutMother {
+        pool: &state.mother_pool,
+        handle: Some(mother),
+    };
+
+    // Immediately trigger background replenishment to keep pool warm.
+    state
+        .mother_pool
+        .schedule_replenish(&state.config, state.daemon_id);
+
     let mut mother_request = request.clone();
     mother_request.env.remove(PROFILE_ENV);
     mother_request
@@ -497,70 +554,22 @@ fn execute_command(
     }
     mother_request.cwd = Some(chroot_cwd);
 
-    let mut payload = serialize_exec_request(&mother_request)?;
-    let req_id = state.mother_next_req_id.fetch_add(1, Ordering::Relaxed);
-    payload.extend_from_slice(&req_id.to_le_bytes());
+    let payload = serialize_exec_request(&mother_request)?;
+    let mother_stream = guard
+        .handle
+        .as_ref()
+        .and_then(|m| m.stream.as_ref())
+        .context("checked-out warm mother has no socket")?;
 
-    let wake_fd = Arc::new(OwnedFd::from(
-        nix::sys::eventfd::EventFd::from_value_and_flags(
-            0,
-            nix::sys::eventfd::EfdFlags::EFD_NONBLOCK | nix::sys::eventfd::EfdFlags::EFD_CLOEXEC,
-        )
-        .context("Failed to create waiter eventfd")?,
-    ));
-    let (tx, rx) = std::sync::mpsc::sync_channel::<Result<Message>>(1);
-
-    struct PendingGuard<'a> {
-        pending: &'a Arc<Mutex<MotherPendingMap>>,
-        req_id: u64,
-        armed: bool,
-    }
-    impl Drop for PendingGuard<'_> {
-        fn drop(&mut self) {
-            if self.armed {
-                self.pending.lock().unwrap().remove(&self.req_id);
-            }
-        }
-    }
-
-    state.mother_pending.lock().unwrap().insert(
-        req_id,
-        MotherWaiter {
-            tx,
-            wake_fd: Arc::clone(&wake_fd),
-        },
-    );
-    let mut pending_guard = PendingGuard {
-        pending: &state.mother_pending,
-        req_id,
-        armed: true,
-    };
-
-    // Only hold the writer lock for the duration of sendmsg, never while
-    // waiting for the child process to run or exit.
-    {
-        let mother_guard = state.mother_writer.lock().unwrap();
-        let mother_stream = mother_guard
-            .as_ref()
-            .context("warm mother is not running")?;
-        write_message_with_fds(
-            mother_stream,
-            &Message::new(MessageType::Exec, payload),
-            stdio,
-        )
-        .context("Failed to send request to warm mother")?;
-    }
-
-    let response = await_mother_response_pipelined(
-        req_id,
-        rx,
-        wake_fd.as_ref(),
-        &state.mother_writer,
-        &state.mother_pending,
-        client,
+    write_message_with_fds(
+        mother_stream,
+        &Message::new(MessageType::Exec, payload),
+        stdio,
     )
-    .context("Failed to read response from warm mother")?;
-    pending_guard.armed = false;
+    .context("Failed to send request to warm mother")?;
+
+    let response = await_exclusive_mother_response(mother_stream, client)
+        .context("Failed to read response from warm mother")?;
 
     if !matches!(
         response.msg_type,
@@ -583,7 +592,7 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
     let (_master_fd, _command_pid, ring_buffer) = {
         let mut session_guard = state.active_sessions.lock().unwrap();
         let session = match session_guard.get_mut(&session_name) {
-            Some(s) if s.exit_code.is_none() => s,
+            Some(s) if s.exit_code.is_none() || s.restarting => s,
             _ => {
                 if let Ok(Some(dead_meta)) = SessionStore::load_meta(&session_name)
                     && (dead_meta.state == SessionState::Dead || dead_meta.exit_code.is_some())
@@ -733,6 +742,10 @@ fn handle_signal(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
             );
         }
         if let Ok(sig) = Signal::try_from(signo) {
+            if matches!(sig, Signal::SIGTERM | Signal::SIGKILL) {
+                session.stop_requested.store(true, Ordering::SeqCst);
+                let _ = SessionStore::mark_stop_requested(&session.name);
+            }
             let _ = kill(Pid::from_raw(session.command_pid as i32), sig);
         }
         return send_response(
@@ -873,10 +886,15 @@ fn handle_unfreeze(
 }
 
 fn handle_health_check(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()> {
+    let (pool_ready, pool_spawning, pool_in_flight, pool_target) = state.mother_pool.stats();
     let response = format!(
-        "OK pid={} children={}",
+        "OK pid={} children={} pool_ready={} pool_spawning={} pool_in_flight={} pool_target={}",
         std::process::id(),
-        state.children.lock().unwrap().len()
+        state.children.lock().unwrap().len(),
+        pool_ready,
+        pool_spawning,
+        pool_in_flight,
+        pool_target,
     );
     let msg = Message::new(MessageType::HealthResponse, response.into_bytes());
     let data = msg.serialize()?;

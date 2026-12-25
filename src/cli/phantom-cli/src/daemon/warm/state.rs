@@ -63,6 +63,14 @@ pub struct ActiveSession {
     pub session_exec_next_id: Arc<AtomicU64>,
     pub healthcheck: Option<crate::healthcheck::HealthcheckConfig>,
     pub restart_policy: crate::healthcheck::RestartPolicy,
+    pub restart_count: u32,
+    pub launch_spec: Option<crate::session::SessionLaunchSpec>,
+    /// Shared flag set by explicit stop/kill or daemon shutdown to cancel backoff sleeps.
+    pub stop_requested: Arc<AtomicBool>,
+    /// Monotonic start time of the current generation (used for healthy-uptime reset).
+    pub started_at: Instant,
+    /// True while the supervisor is in backoff sleep / respawning a new mother.
+    pub restarting: bool,
 }
 
 /// Warm fragment daemon configuration
@@ -87,6 +95,8 @@ pub struct DaemonConfig {
     pub max_sessions: usize,
     /// Where per-session writable layers live (`<base>/layers` by default).
     pub layers_path: PathBuf,
+    /// Target number of pre-sandboxed single-use warm mothers kept ready in this daemon.
+    pub pool_size: usize,
 }
 
 /// Running child process tracking
@@ -102,6 +112,236 @@ pub(crate) struct ChildProcess {
 /// every path/mapping string are prepared here; the child only performs the
 /// syscall sequence and the unavoidable allocations inside `libseccomp` and
 /// Shared state for the warm fragment daemon
+/// Exclusive ownership of one pre-sandboxed, single-use warm mother.
+///
+/// Dropping a `MotherHandle` tears down the mother completely: closes the
+/// socket, SIGKILLs + reaps the supervisor PID, destroys its cgroup, and
+/// removes its unique overlayfs layer directory.
+pub struct MotherHandle {
+    pub seq: u64,
+    pub pid: Option<Pid>,
+    pub stream: Option<UnixStream>,
+    pub cgroup: Option<CgroupManager>,
+    pub layer_dir: Option<PathBuf>,
+    pub torn_down: bool,
+}
+
+impl MotherHandle {
+    pub fn teardown(&mut self) {
+        if self.torn_down {
+            return;
+        }
+        self.torn_down = true;
+
+        if let Some(stream) = self.stream.take() {
+            let _ = stream.shutdown(std::net::Shutdown::Both);
+        }
+
+        if let Some(pid) = self.pid.take() {
+            let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
+            loop {
+                match nix::sys::wait::waitpid(pid, None) {
+                    Ok(_) | Err(nix::errno::Errno::ECHILD) => break,
+                    Err(nix::errno::Errno::EINTR) => continue,
+                    Err(_) => break,
+                }
+            }
+        }
+
+        if let Some(cgroup) = self.cgroup.take() {
+            let _ = cgroup.destroy();
+        }
+
+        if let Some(dir) = self.layer_dir.take() {
+            crate::layer::remove(&dir);
+        }
+    }
+}
+
+impl Drop for MotherHandle {
+    fn drop(&mut self) {
+        self.teardown();
+    }
+}
+
+pub struct MotherPoolInner {
+    pub ready: VecDeque<MotherHandle>,
+    pub spawning: usize,
+    pub in_flight: usize,
+    pub in_flight_layers: HashMap<u64, PathBuf>,
+    pub consecutive_failures: u32,
+    pub next_retry_at: Option<Instant>,
+    pub shutting_down: bool,
+}
+
+pub type MotherSpawner = Arc<dyn Fn(&DaemonConfig, u64, u64) -> Result<MotherHandle> + Send + Sync>;
+
+pub struct MotherPool {
+    pub target_size: usize,
+    pub next_seq: AtomicU64,
+    pub inner: Mutex<MotherPoolInner>,
+    spawner: MotherSpawner,
+}
+
+impl MotherPool {
+    pub fn new(target_size: usize, spawner: MotherSpawner) -> Self {
+        let cap = target_size.max(1);
+        Self {
+            target_size: cap,
+            next_seq: AtomicU64::new(1),
+            inner: Mutex::new(MotherPoolInner {
+                ready: VecDeque::with_capacity(cap),
+                spawning: 0,
+                in_flight: 0,
+                in_flight_layers: HashMap::new(),
+                consecutive_failures: 0,
+                next_retry_at: None,
+                shutting_down: false,
+            }),
+            spawner,
+        }
+    }
+
+    /// Push an already-spawned mother into the ready queue (used during initial
+    /// synchronous warm-up). Tears down immediately if shutting down or full.
+    pub fn push_ready(&self, mut handle: MotherHandle) {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.shutting_down || inner.ready.len() >= self.target_size {
+            drop(inner);
+            handle.teardown();
+        } else {
+            inner.ready.push_back(handle);
+        }
+    }
+
+    /// O(1) exclusive checkout. Returns `None` if no ready mother is available
+    /// (burst > target_size or still replenishing). Never blocks.
+    pub fn checkout(&self) -> Option<MotherHandle> {
+        let mut inner = self.inner.lock().unwrap();
+        if inner.shutting_down {
+            return None;
+        }
+        let handle = inner.ready.pop_front()?;
+        inner.in_flight += 1;
+        if let Some(ref dir) = handle.layer_dir {
+            inner.in_flight_layers.insert(handle.seq, dir.clone());
+        }
+        Some(handle)
+    }
+
+    /// Release an exclusively checked-out mother after its command completes,
+    /// tearing down PID/cgroup/layer outside the pool mutex.
+    pub fn release_used(&self, mut handle: MotherHandle) {
+        {
+            let mut inner = self.inner.lock().unwrap();
+            inner.in_flight = inner.in_flight.saturating_sub(1);
+            inner.in_flight_layers.remove(&handle.seq);
+        }
+        handle.teardown();
+    }
+
+    /// Reserve replenishment slots up to `target_size` and spawn background
+    /// threads for each reserved slot. Caps `ready.len() + spawning <= target_size`.
+    pub fn schedule_replenish(self: &Arc<Self>, config: &DaemonConfig, daemon_id: u64) -> usize {
+        let to_spawn = {
+            let mut inner = self.inner.lock().unwrap();
+            if inner.shutting_down {
+                return 0;
+            }
+            if let Some(retry_at) = inner.next_retry_at
+                && Instant::now() < retry_at
+            {
+                return 0;
+            }
+            let deficit = self
+                .target_size
+                .saturating_sub(inner.ready.len() + inner.spawning);
+            if deficit == 0 {
+                return 0;
+            }
+            inner.spawning += deficit;
+            deficit
+        };
+
+        let mut spawned = 0;
+        for _ in 0..to_spawn {
+            let pool = Arc::clone(self);
+            let cfg = config.clone();
+            match std::thread::Builder::new()
+                .name("warm-replenish".to_string())
+                .spawn(move || {
+                    let seq = pool.next_seq.fetch_add(1, Ordering::Relaxed);
+                    let res = (pool.spawner)(&cfg, daemon_id, seq);
+                    let mut inner = pool.inner.lock().unwrap();
+                    inner.spawning = inner.spawning.saturating_sub(1);
+                    match res {
+                        Ok(mut handle) => {
+                            inner.consecutive_failures = 0;
+                            inner.next_retry_at = None;
+                            if inner.shutting_down || inner.ready.len() >= pool.target_size {
+                                drop(inner);
+                                handle.teardown();
+                            } else {
+                                inner.ready.push_back(handle);
+                            }
+                        }
+                        Err(e) => {
+                            inner.consecutive_failures =
+                                inner.consecutive_failures.saturating_add(1);
+                            let backoff_ms =
+                                (50u64 << inner.consecutive_failures.min(6)).min(5_000);
+                            inner.next_retry_at =
+                                Some(Instant::now() + Duration::from_millis(backoff_ms));
+                            log::warn!(
+                                "warm mother replenish failed (seq={}, backoff={}ms): {:#}",
+                                seq,
+                                backoff_ms,
+                                e
+                            );
+                        }
+                    }
+                }) {
+                Ok(_) => spawned += 1,
+                Err(e) => {
+                    let mut inner = self.inner.lock().unwrap();
+                    inner.spawning = inner.spawning.saturating_sub(1);
+                    log::warn!("failed to spawn warm-replenish thread: {}", e);
+                }
+            }
+        }
+        spawned
+    }
+
+    /// Snapshot of `(ready, spawning, in_flight, target_size)`.
+    pub fn stats(&self) -> (usize, usize, usize, usize) {
+        let inner = self.inner.lock().unwrap();
+        (
+            inner.ready.len(),
+            inner.spawning,
+            inner.in_flight,
+            self.target_size,
+        )
+    }
+
+    /// Peek at the front ready mother's PID (for diagnostics/tests).
+    pub fn front_ready_pid(&self) -> u32 {
+        let inner = self.inner.lock().unwrap();
+        inner
+            .ready
+            .front()
+            .and_then(|m| m.pid)
+            .map(|p| p.as_raw() as u32)
+            .unwrap_or(0)
+    }
+
+    /// Drain all queued ready mothers and mark the pool as shutting down.
+    pub fn shutdown(&self) -> Vec<MotherHandle> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.shutting_down = true;
+        inner.ready.drain(..).collect()
+    }
+}
+
 pub struct DaemonState {
     pub config: DaemonConfig,
     pub running: Arc<AtomicBool>,
@@ -112,12 +352,7 @@ pub struct DaemonState {
     pub failed_requests: Arc<AtomicU64>,
     pub total_response_time_ms: Arc<AtomicU64>,
     pub cgroup_active: Arc<AtomicBool>,
-    pub mother_pid: AtomicI32,
-    pub mother_fd: Arc<Mutex<Option<UnixStream>>>,
-    pub(super) mother_writer: Arc<Mutex<Option<UnixStream>>>,
-    pub(super) mother_next_req_id: AtomicU64,
-    pub(super) mother_pending: Arc<Mutex<MotherPendingMap>>,
-    pub mother_cgroup: Option<CgroupManager>,
+    pub mother_pool: Arc<MotherPool>,
     pub active_sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
 }
 
@@ -196,8 +431,10 @@ impl DaemonState {
         let health = self.get_health_status();
         let successful = health.total_requests.saturating_sub(health.failed_requests);
 
+        let (pool_ready, pool_spawning, pool_in_flight, pool_target) = self.mother_pool.stats();
+
         format!(
-            "# HELP phantom_warm_uptime_seconds Daemon uptime in seconds\n             # TYPE phantom_warm_uptime_seconds counter\n             phantom_warm_uptime_seconds {}\n             # HELP phantom_warm_requests_total Total requests handled\n             # TYPE phantom_warm_requests_total counter\n             phantom_warm_requests_total {}\n             # HELP phantom_warm_requests_failed Total failed requests\n             # TYPE phantom_warm_requests_failed counter\n             phantom_warm_requests_failed {}\n             # HELP phantom_warm_requests_successful Total successful requests\n             # TYPE phantom_warm_requests_successful counter\n             phantom_warm_requests_successful {}\n             # HELP phantom_warm_response_time_ms Average response time in milliseconds\n             # TYPE phantom_warm_response_time_ms gauge\n             phantom_warm_response_time_ms {}\n             # HELP phantom_warm_active_children Current active child processes\n             # TYPE phantom_warm_active_children gauge\n             phantom_warm_active_children {}\n             # HELP phantom_warm_cgroup_active Cgroup status (1=active, 0=inactive)\n             # TYPE phantom_warm_cgroup_active gauge\n             phantom_warm_cgroup_active {}\n             # HELP phantom_warm_daemon_pid Daemon process ID\n             # TYPE phantom_warm_daemon_pid gauge\n             phantom_warm_daemon_pid {}\n",
+            "# HELP phantom_warm_uptime_seconds Daemon uptime in seconds\n             # TYPE phantom_warm_uptime_seconds counter\n             phantom_warm_uptime_seconds {}\n             # HELP phantom_warm_requests_total Total requests handled\n             # TYPE phantom_warm_requests_total counter\n             phantom_warm_requests_total {}\n             # HELP phantom_warm_requests_failed Total failed requests\n             # TYPE phantom_warm_requests_failed counter\n             phantom_warm_requests_failed {}\n             # HELP phantom_warm_requests_successful Total successful requests\n             # TYPE phantom_warm_requests_successful counter\n             phantom_warm_requests_successful {}\n             # HELP phantom_warm_response_time_ms Average response time in milliseconds\n             # TYPE phantom_warm_response_time_ms gauge\n             phantom_warm_response_time_ms {}\n             # HELP phantom_warm_active_children Current active child processes\n             # TYPE phantom_warm_active_children gauge\n             phantom_warm_active_children {}\n             # HELP phantom_warm_cgroup_active Cgroup status (1=active, 0=inactive)\n             # TYPE phantom_warm_cgroup_active gauge\n             phantom_warm_cgroup_active {}\n             # HELP phantom_warm_daemon_pid Daemon process ID\n             # TYPE phantom_warm_daemon_pid gauge\n             phantom_warm_daemon_pid {}\n             # HELP phantom_warm_pool_target Target single-use mother count\n             # TYPE phantom_warm_pool_target gauge\n             phantom_warm_pool_target {}\n             # HELP phantom_warm_pool_ready Ready single-use mothers\n             # TYPE phantom_warm_pool_ready gauge\n             phantom_warm_pool_ready {}\n             # HELP phantom_warm_pool_spawning Replenishing mothers\n             # TYPE phantom_warm_pool_spawning gauge\n             phantom_warm_pool_spawning {}\n             # HELP phantom_warm_pool_in_flight Checked-out mothers\n             # TYPE phantom_warm_pool_in_flight gauge\n             phantom_warm_pool_in_flight {}\n",
             health.uptime_secs,
             health.total_requests,
             health.failed_requests,
@@ -206,6 +443,10 @@ impl DaemonState {
             health.active_children,
             if health.cgroup_active { 1 } else { 0 },
             health.daemon_pid,
+            pool_target,
+            pool_ready,
+            pool_spawning,
+            pool_in_flight,
         )
     }
 
@@ -250,7 +491,6 @@ pub struct WarmDaemon {
     pub state: Arc<DaemonState>,
     listener: UnixListener,
     metrics_port: u16,
-    mother_reader_handle: Option<std::thread::JoinHandle<()>>,
     metrics_server_handle: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -309,35 +549,23 @@ impl WarmDaemon {
             .map(|d| d.as_millis() as u64)
             .unwrap_or(0);
 
-        let default_cgroup = format!("phantom_warm_mother_{}", daemon_id);
         let listener_fd = listener.as_raw_fd();
-        // The pool shares one mother, so it shares one upper layer. The image
-        // stays read-only to every command in the pool; commands do not get
-        // private storage from each other (sessions do).
-        let (mother_pid, mother_stream, mother_cgroup) = spawn_mother_process(
-            &config,
-            &default_cgroup,
-            Some(listener_fd),
-            Some((
-                crate::layer::pool_layer_dir(&config.layers_path, &config.image),
-                LayerKind::Tmpfs {
-                    size_mb: crate::layer::DEFAULT_UPPER_SIZE_MB,
-                },
-            )),
-        )?;
-        let metrics_port = config.metrics_port;
+        let target_size = config.pool_size.max(1);
+        let spawner: MotherSpawner =
+            Arc::new(|cfg, d_id, seq| spawn_pooled_mother(cfg, d_id, seq, None));
+        let mother_pool = Arc::new(MotherPool::new(target_size, spawner));
 
-        let mother_writer_stream = mother_stream
-            .try_clone()
-            .context("Failed to clone warm mother stream for writer")?;
-        let mother_reader_stream = mother_stream
-            .try_clone()
-            .context("Failed to clone warm mother stream for reader")?;
-        let mother_pending: Arc<Mutex<MotherPendingMap>> = Arc::new(Mutex::new(HashMap::new()));
-        let mother_pending_reader = Arc::clone(&mother_pending);
-        let mother_reader_handle = std::thread::spawn(move || {
-            mother_reader_loop(mother_reader_stream, mother_pending_reader);
-        });
+        // Synchronously warm the first single-use mother so the daemon is
+        // immediately ready to serve upon bind; replenish any remaining slots
+        // asynchronously in the background.
+        let initial_seq = mother_pool.next_seq.fetch_add(1, Ordering::Relaxed);
+        let first_mother = spawn_pooled_mother(&config, daemon_id, initial_seq, Some(listener_fd))?;
+        mother_pool.push_ready(first_mother);
+        if target_size > 1 {
+            mother_pool.schedule_replenish(&config, daemon_id);
+        }
+
+        let metrics_port = config.metrics_port;
 
         let state = Arc::new(DaemonState {
             config,
@@ -349,12 +577,7 @@ impl WarmDaemon {
             failed_requests: Arc::new(AtomicU64::new(0)),
             total_response_time_ms: Arc::new(AtomicU64::new(0)),
             cgroup_active: Arc::new(AtomicBool::new(false)),
-            mother_pid: AtomicI32::new(mother_pid.as_raw()),
-            mother_fd: Arc::new(Mutex::new(Some(mother_stream))),
-            mother_writer: Arc::new(Mutex::new(Some(mother_writer_stream))),
-            mother_next_req_id: AtomicU64::new(1),
-            mother_pending,
-            mother_cgroup,
+            mother_pool,
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
         });
 
@@ -362,7 +585,6 @@ impl WarmDaemon {
             state,
             listener,
             metrics_port,
-            mother_reader_handle: Some(mother_reader_handle),
             metrics_server_handle: None,
         };
 
@@ -380,7 +602,7 @@ impl WarmDaemon {
 
     #[allow(dead_code)]
     pub fn mother_pid(&self) -> u32 {
-        self.state.mother_pid.load(Ordering::Relaxed) as u32
+        self.state.mother_pool.front_ready_pid()
     }
 
     #[allow(dead_code)]
@@ -654,37 +876,12 @@ impl WarmDaemon {
         log::info!("Cleaning up warm daemon resources");
         self.state.running.store(false, Ordering::SeqCst);
 
-        let mother_raw = self.state.mother_pid.swap(0, Ordering::SeqCst);
-        if mother_raw > 0 {
-            let mother_pid = Pid::from_raw(mother_raw);
-            let _ = nix::sys::signal::kill(mother_pid, nix::sys::signal::Signal::SIGKILL);
-            let _ = nix::sys::wait::waitpid(mother_pid, None);
-        }
-
-        if let Some(mother_fd) = self.state.mother_fd.lock().unwrap().take() {
-            let _ = mother_fd.shutdown(std::net::Shutdown::Both);
-        }
-        let _ = self.state.mother_writer.lock().unwrap().take();
-        if let Some(handle) = self.mother_reader_handle.take() {
-            let _ = handle.join();
+        let drained = self.state.mother_pool.shutdown();
+        for mut mother in drained {
+            mother.teardown();
         }
         if let Some(handle) = self.metrics_server_handle.take() {
             let _ = handle.join();
-        }
-        let waiters: Vec<_> = self
-            .state
-            .mother_pending
-            .lock()
-            .unwrap()
-            .drain()
-            .map(|(_, w)| w)
-            .collect();
-        for waiter in waiters {
-            waiter.notify(Err(anyhow::anyhow!("warm daemon shutting down")));
-        }
-
-        if let Some(ref cgroup) = self.state.mother_cgroup {
-            let _ = cgroup.destroy();
         }
 
         let sessions: Vec<ActiveSession> = {
@@ -739,10 +936,10 @@ impl Drop for WarmDaemon {
         // The pool's writable layer lives in this daemon's mount namespace, so
         // it is already unmounted by the time the mother is gone. Only the host
         // directory is left to remove.
-        crate::layer::remove(&crate::layer::pool_layer_dir(
+        crate::layer::remove_warm_mother_layers(
             &self.state.config.layers_path,
             &self.state.config.image,
-        ));
+        );
     }
 }
 

@@ -18,7 +18,7 @@ This guide covers what actually transfers. Several Docker features have **no equ
 | `docker run --read-only` | `phantom run --profile hardened` | read-only rootfs, no network, tighter seccomp |
 | `docker run -m / --cpus / --pids-limit` | `phantom run --memory <mib> --cpus <n> --pids-limit <n>` | cgroup v2 limits (`0` disables a cap) |
 | `docker run -p host:guest` | `phantom run -p host_port:guest_port[/tcp\|/udp]` | TCP/UDP proxy into the fragment netns |
-| `docker run -v src:dst` | `phantom run --volume src:dst[:ro\|:rw]` | bind mounts and named volumes (not with `--warm`/`--zygote`) |
+| `docker run -v src:dst` | `phantom run --volume src:dst[:ro\|:rw]` | bind mounts and named volumes (not with `--warm`) |
 | `docker ps` | `phantom list` | registry-backed, not a live process list |
 | `docker rm` | `phantom destroy` | removes registry entry |
 | `docker logs` | `phantom logs` | reads `~/.phantom/logs/<name>.log` |

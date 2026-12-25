@@ -34,8 +34,6 @@ seccomp, `execve`); the image puller and store are built only inside `pull()`.
 phantom run <image> <cmd>
 ├── --wasm / *.wasm   -> Wasmtime via execution-rs (optional Cargo feature `wasm`)
 ├── --warm            -> warm daemon -> mother fragment -> fork + exec
-├── --zygote          -> pre-fork spawn pool (namespace isolation only; refuses
-│                        policies/isolation it cannot enforce)
 ├── --root            -> native engine as true host root (needs sudo; skips CLONE_NEWUSER)
 └── default           -> native engine (sole container engine: namespaces + overlayfs
                          + Landlock + caps + seccomp + optional delegated cgroup v2)
@@ -91,7 +89,7 @@ Stated here so no other page has to imply otherwise:
 - Warm serves one command per fragment at a time; interactive runs use a client-owned pty.
 - BPF-LSM is not attached to image runs (`bpf-lsm-rs` is not linked into `phantom-cli`; `bpf-lsm-zig` is standalone and optional).
 - Pulled images carry no `ENTRYPOINT`/`CMD`/`USER`; only `phantom build` images do.
-- Volumes (`-v/--volume`, not with `--warm`/`--zygote`) and rootless zero-CRIU checkpoint/restore (`phantom session checkpoint|restore`, Linux `x86_64`, kernel 5.6+) exist; no image export/import, and no compose up/down command for `[services.*]` (validation + `depends_on` ordering only).
+- Volumes (`-v/--volume`, not with `--warm`) and rootless zero-CRIU checkpoint/restore (`phantom session checkpoint|restore`, Linux `x86_64`, kernel 5.6+) exist; no image export/import, and no compose up/down command for `[services.*]` (validation + `depends_on` ordering only).
 
 Future directions (planned, not built): io_uring/Zig proactor I/O (today:
 `std::fs`/`tokio::fs`), a KVM backend (today: process isolation), semi-mother warm

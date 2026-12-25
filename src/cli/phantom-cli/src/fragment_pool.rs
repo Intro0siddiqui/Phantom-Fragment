@@ -182,10 +182,6 @@ impl FragmentPool {
         &self.meta
     }
 
-    pub fn get_pool_mut(&mut self) -> &mut FragmentPoolMeta {
-        &mut self.meta
-    }
-
     pub fn release_pid(&mut self, pid: u32) -> Result<()> {
         let lock_path = pool_lock_path(&self.pool_path);
         let _lock = PoolLock::acquire(&lock_path)?;

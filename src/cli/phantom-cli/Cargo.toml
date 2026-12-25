@@ -53,7 +53,6 @@ metrics-rs = { path = "../../monitoring/metrics/metrics-rs" }
 security-rs = { path = "../../security/orchestration/security-rs" }
 kernel-rs = { path = "../../core/kernel-rs" }
 checkpoint-rs = { path = "../../core/checkpoint-rs" }
-zygote-rs = { path = "../../core/zygote-rs" }
 memory-rs = { path = "../../memory/discipline/memory-rs" }
 network-rs = { path = "../../core/network-rs" }
 landlock-rs = { path = "../../security/landlock-rs" }

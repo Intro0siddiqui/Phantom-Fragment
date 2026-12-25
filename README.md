@@ -17,7 +17,7 @@ A low-latency, rootless Linux container runtime written in **Rust** (with **Zig*
 |---|---|---|
 | `--version` startup | **0.82 ms** | Fast path skips logger, clap tree, config, and Tokio |
 | Cold start | **~9–11 ms** (2026-12-23; samples 9.2/9.8/10.8 ms) | Native overlayfs + namespaces + Seccomp + Landlock + caps; single rootless Podman run measured **~366 ms** |
-| Warm start (beta) | **~6.4–7.1 ms** (measured) | Fork+exec from pre-sandboxed mother via socket; 16-way burst ~21–33 ms (cold burst ~20 ms) |
+| Warm start | **~6.4–7.1 ms** (measured) | Fork+exec from single-use pre-sandboxed mother via socket (replenished asynchronously); 16-way burst ~21–33 ms (cold burst ~20 ms) |
 | Overlay mount+umount | **0.17 ms** tmpfs upper / **0.11 ms** disk upper | 100 iters in user+mount namespace |
 | Default binary size | **5.91 MiB** | Stripped release (`opt-level = "z"`, `rustls`, no OpenSSL, no `regex`, no `aya`) |
 | Daemon RSS | **0 MB** cold / **~16 MB RSS (~7.5 MB PSS)** idle warm pool | Listener + supervisor + mother, 1 slot |
@@ -123,11 +123,9 @@ pids_limit = 64
 
 ## Feature Status
 
-- **Working**: OCI image pull/run, rootless native sandbox (namespaces, `pivot_root`/`chroot`, Seccomp, Landlock, capabilities), cgroup v2 resource limits (`--memory`, `--cpus`, `--pids-limit`), Fragmentfile builds, volumes (`-v/--volume`), port publishing (`--publish`), NUMA/CPU affinity, opt-in WASM (`--features wasm`), optional standalone Zig/C eBPF-LSM helper.
-- **Beta / Partial**:
-  - **Warm Pools** (`phantom warm`): pre-sandboxed mother process forked per request; shares one overlay upper per image; may fall back to cold start if all slots are busy.
-  - **Sessions & Checkpoint/Restore** (`phantom session`): named sessions with 64 KiB PTY replay, cgroup v2 `pause`/`unpause`, and rootless zero-CRIU checkpoint/restore (`src/core/checkpoint-rs`, Linux x86_64, kernel 5.6+).
-  - **Pre-fork Spawn Pool** (`phantom run --zygote`): spawn accelerator only; falls back to normal execution when a security policy is requested.
+- **Working**: OCI image pull/run, rootless native sandbox (namespaces, `pivot_root`/`chroot`, Seccomp, Landlock, capabilities), cgroup v2 resource limits (`--memory`, `--cpus`, `--pids-limit`), Fragmentfile builds, volumes (`-v/--volume`), port publishing (`--publish`), NUMA/CPU affinity, **Warm Pools** (`phantom warm` — single-use replenished mothers with per-run overlay isolation; falls back to cold start if all slots are replenishing), **Sessions** (`phantom session` — named sessions with 64 KiB PTY replay, cgroup v2 `pause`/`unpause`, and automatic restart supervision with exponential backoff), opt-in WASM (`--features wasm`), optional standalone Zig/C eBPF-LSM helper.
+- **Partial**:
+  - **Checkpoint/Restore** (`phantom session checkpoint` / `restore`): rootless zero-CRIU checkpoint/restore (`src/core/checkpoint-rs`) currently supports Linux x86_64 (kernel 5.6+) only.
 - **Not Implemented**: `services up/down` command, YAML Compose compatibility, custom bridge/DNS networking, and image-less semi-mother warm pools.
 
 ## Documentation

@@ -43,7 +43,7 @@ phantom run [OPTIONS] COMMAND...          # no image: host fork-exec
 |---|---|---|
 | `--profile <name>` | `-P` | Security profile (`direct`, `sandbox`, `hardened`, `wasm`, or custom from config). Defaults to `sandbox` for cold runs; warm path uses the pool's bound profile |
 | `--network` | `-n` | Keep the host network namespace and `resolv.conf` |
-| `--volume <spec>` | `-v` | Bind-mount a host path or named volume (`src:dst[:ro|:rw]`). Not supported with `--warm` or `--zygote` |
+| `--volume <spec>` | `-v` | Bind-mount a host path or named volume (`src:dst[:ro|:rw]`). Not supported with `--warm` |
 | `--publish <spec>` | `-p` | Publish a host port (`host_port:guest_port[/tcp|/udp]` or `host_ip:host_port:guest_port[/tcp|/udp]`) |
 | `--root` | `-r` | Run as true root (requires sudo) |
 | `--upper-size <mib>` | | Per-run writable layer cap for cold runs; default `512` (`DEFAULT_UPPER_SIZE_MB`). Must be > 0 |
@@ -51,8 +51,7 @@ phantom run [OPTIONS] COMMAND...          # no image: host fork-exec
 | `--cpus <count>` | | Cgroup v2 CPU count limit (`0` disables the cap) |
 | `--pids-limit <n>` | | Cgroup v2 max processes/threads (`0` disables the cap) |
 | `--wasm` | | Run a `.wasm` module via Wasmtime (requires `--features wasm`) |
-| `--warm` | | Use a warm pool (beta; PTY for interactive runs, one command per fragment; shares one upper layer per image) |
-| `--zygote` | | Use the pre-fork spawn pool (skipped if a policy is set; not a sandbox, and not fragment resume) |
+| `--warm` | | Use a warm pool (single-use replenished mother with per-run overlay isolation; PTY for interactive runs) |
 | `--no-pull` | | Do not pull the image if it is missing (unused by `--warm`) |
 | `--verify` | | Strict SHA256 verification of downloaded layers (unused by `--warm`) |
 | `--config <path>` | | Alternate config file |
@@ -68,7 +67,7 @@ phantom run --profile hardened alpine sh     # no writes, no network
 phantom run -n alpine apk update             # host network enabled
 phantom run --memory 256 --cpus 1 --pids-limit 64 alpine sh
 phantom run --volume ./data:/data:rw --network --publish 8080:80/tcp alpine sh
-phantom run --warm alpine true               # warm pool (beta)
+phantom run --warm alpine true               # warm pool
 phantom run --wasm app.wasm                  # WASM module (requires --features wasm)
 phantom run sh -c 'uname -a'                 # no image: host fork-exec
 ```
@@ -110,7 +109,7 @@ Each session writes through its own on-disk layer at `~/.phantom/layers/session-
 ## `phantom warm`
 
 ```bash
-phantom warm create <image> [size] [-p profile] [--supervise <bool>] [--zygote] [--max-sessions <n>]
+phantom warm create <image> [size] [-p profile] [--supervise <bool>] [--max-sessions <n>]
 phantom warm list
 phantom warm remove <image>
 phantom warm remove-all
@@ -119,7 +118,7 @@ phantom warm supervise <image>
 phantom warm status <image>
 ```
 
-`-p` / `--profile` binds the profile at pool creation. A later `phantom run --warm --profile <other>` is a hard error. `--max-sessions` (default `16`) bounds concurrent sessions per daemon. Warm pools share `~/.phantom/layers/pool-<image>`; sessions use isolated `layers/session-<name>` layers.
+`-p` / `--profile` binds the profile at pool creation. A later `phantom run --warm --profile <other>` is a hard error. `--max-sessions` (default `16`) bounds concurrent sessions per daemon. Warm pool runs use isolated per-run `layers/warm-<image>-<daemon>-<seq>` layers (torn down after each run); sessions use isolated `layers/session-<name>` layers.
 
 ## Feature-Gated Commands
 

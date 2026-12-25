@@ -27,6 +27,10 @@ pub const PROFILE_ENV: &str = "PHANTOM_PROFILE";
 /// answer a different question. The marker keeps the v1 payload unchanged.
 pub const PROFILE_MISMATCH_MARKER: &str = "warm profile mismatch:";
 
+/// Marker prefix when all single-use warm mothers are checked out or replenishing.
+/// Clients treat this as a clean cold-fallback trigger (not a fatal error).
+pub const POOL_BUSY_MARKER: &str = "warm pool busy:";
+
 /// Upper bound for a single message payload.
 ///
 /// The length field is attacker-controlled, so it must never be trusted when

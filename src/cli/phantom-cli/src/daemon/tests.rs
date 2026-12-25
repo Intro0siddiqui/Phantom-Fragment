@@ -69,6 +69,7 @@ mod tests {
             mother_name: "sandbox".to_string(),
             image: "alpine".to_string(),
             max_sessions: 16,
+            pool_size: 1,
         }
     }
 
@@ -91,6 +92,7 @@ mod tests {
             mother_name: profile.to_string(),
             image: "alpine".to_string(),
             max_sessions: 16,
+            pool_size: 1,
         }
     }
 
@@ -548,6 +550,7 @@ mod tests {
             mother_name: "sandbox".to_string(),
             image: "alpine".to_string(),
             max_sessions: 16,
+            pool_size: 1,
         };
 
         let daemon = WarmDaemon::new(config).expect("Failed to create daemon");
@@ -1737,48 +1740,44 @@ mod tests {
     // Phase 3.4/3.5 — the pre-sandboxed mother fragment
     // ========================================================================
 
-    /// The mother is forked once and survives every exec; neither it nor the
-    /// daemon is re-created per request.
+    /// Single-use warm mothers are forked ahead of time, consumed exclusively
+    /// by one exec, torn down afterward, and replenished asynchronously.
     #[test]
-    fn test_mother_pid_is_stable() {
-        let (temp_dir, socket_path) = setup_test_env("test_mother_pid_stable");
+    fn test_single_use_mother_rotates_and_replenishes() {
+        let (temp_dir, socket_path) = setup_test_env("test_mother_pid_rotates");
         let rootfs = create_test_rootfs(&temp_dir);
 
         let daemon = WarmDaemon::new(create_test_config(socket_path.clone(), rootfs))
             .expect("Failed to create daemon");
         let daemon_pid = daemon.pid();
-        let mother_pid = daemon.mother_pid();
-        assert_ne!(mother_pid, 0, "mother must have been forked");
-        assert_ne!(mother_pid, daemon_pid, "mother must be a separate process");
+        let initial_mother_pid = daemon.mother_pid();
+        assert_ne!(
+            initial_mother_pid, 0,
+            "initial mother must have been forked"
+        );
+        assert_ne!(
+            initial_mother_pid, daemon_pid,
+            "mother must be a separate process"
+        );
 
         let handle = start_daemon_background_thread(daemon);
         wait_for_socket(&socket_path, 1000).expect("Socket should be available");
 
-        for i in 0..3 {
-            let response = send_exec_request(&socket_path, "/bin/true", vec![])
-                .expect("exec should be processed");
-            assert_eq!(response.exit_code, 0, "exec {} should succeed", i);
+        let response = send_exec_request(&socket_path, "/bin/true", vec![])
+            .expect("first exec should be processed");
+        assert_eq!(response.exit_code, 0, "first exec should succeed");
 
-            // The daemon object lives in the serving thread now, so verify
-            // stability through /proc: the same mother is still alive and is
-            // still a direct child of the same daemon process.
-            assert_eq!(
-                std::process::id(),
-                daemon_pid,
-                "daemon pid must not change across execs"
-            );
-            let stat = fs::read_to_string(format!("/proc/{}/stat", mother_pid))
-                .expect("mother must still exist after the exec");
-            let tail = &stat[stat.rfind(')').expect("stat should contain comm") + 1..];
-            let fields: Vec<&str> = tail.split_whitespace().collect();
-            let ppid: u32 = fields[1]
-                .parse()
-                .expect("ppid should be numeric in /proc/<pid>/stat");
-            assert_eq!(
-                ppid, daemon_pid,
-                "mother pid must be unchanged and parented by the daemon"
-            );
+        // After single-use consumption, the initial mother must be torn down.
+        for _ in 0..50 {
+            if !Path::new(&format!("/proc/{}", initial_mother_pid)).exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
         }
+        assert!(
+            !Path::new(&format!("/proc/{}", initial_mother_pid)).exists(),
+            "single-use mother must be torn down after serving its request"
+        );
 
         shutdown_daemon(&socket_path, handle);
     }

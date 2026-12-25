@@ -122,6 +122,7 @@ impl Default for SupervisorConfig {
                 image: "test-image".to_string(),
                 max_sessions: 16,
                 layers_path: crate::config::PhantomPaths::new().layers(),
+                pool_size: 1,
             },
             auto_restart: true,
             max_restart_attempts: MAX_RESTART_ATTEMPTS,

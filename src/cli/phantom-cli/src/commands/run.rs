@@ -149,20 +149,13 @@ pub struct RunArgs {
     #[arg(long, help = "Run as WebAssembly module")]
     pub wasm: bool,
 
-    /// Use warm fragment pool (mother fragment) for faster startup (beta/experimental)
-    #[arg(
-        long,
-        help = "Use warm fragment pool for faster startup (beta/experimental - has limitations)"
-    )]
+    /// Use warm fragment pool (single-use replenished mother) for faster startup
+    #[arg(long, help = "Use warm fragment pool for faster startup")]
     pub warm: bool,
 
     /// [Deprecated: no-op] Execution engine for image runs (native is now the only engine)
     #[arg(long, value_enum, hide = true)]
     pub engine: Option<crate::engine::EngineChoice>,
-
-    /// Use zygote pool for ultra-fast spawning (<1ms)
-    #[arg(long, help = "Use zygote pool for ultra-fast spawning")]
-    pub zygote: bool,
 
     /// Command and arguments (everything after image)
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -225,15 +218,12 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         wasm,
         warm,
         engine,
-        zygote,
         command,
         config: config_path_opt,
     } = args;
 
-    if !volumes.is_empty() && (zygote || warm) {
-        anyhow::bail!(
-            "--volume is not supported with --zygote or --warm; re-run without those flags"
-        );
+    if !volumes.is_empty() && warm {
+        anyhow::bail!("--volume is not supported with --warm; re-run without --warm");
     }
     let parsed_volumes: Vec<crate::volume_spec::VolumeMount> = volumes
         .iter()
@@ -376,7 +366,6 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         // would be pure latency. The cold path below does that work only when a
         // warm fragment cannot serve the request.
         if warm {
-            ui::warn_bold("Warm fragments are a beta feature: one command per fragment at a time");
             use crate::fragment_pool::FragmentPool;
             if let Ok(pools) = FragmentPool::list() {
                 if let Some(pool_meta) = pools.iter().find(|p| p.image == *image_ref) {
@@ -462,11 +451,20 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
                                                             profile_name
                                                         ));
                                                     }
-                                                    ui::warn(&format!(
-                                                        "Warm execution failed: {:?}, falling back to cold",
-                                                        e
-                                                    ));
-                                                    let _ = pool.purge_pid(pid);
+                                                    if message
+                                                        .contains(crate::daemon::POOL_BUSY_MARKER)
+                                                    {
+                                                        let _ = pool.release_pid(pid);
+                                                        ui::warn(
+                                                            "Warm pool is replenishing; falling back to cold start",
+                                                        );
+                                                    } else {
+                                                        ui::warn(&format!(
+                                                            "Warm execution failed: {:?}, falling back to cold",
+                                                            e
+                                                        ));
+                                                        let _ = pool.purge_pid(pid);
+                                                    }
                                                 }
                                             }
                                         }
@@ -521,117 +519,6 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         } else {
             network
         };
-
-        // Use zygote pool for ultra-fast execution if --zygote flag is passed
-        if zygote {
-            use zygote_rs::{ZygoteCommand, ZygotePool};
-
-            ui::info("Using zygote pool:", "for ultra-fast execution");
-
-            // The zygote protocol only carries exec_path, args, env, cwd, rootfs,
-            // and raw unshare flags. It cannot apply seccomp/landlock/capabilities,
-            // cgroup limits, uid/gid switches, writable upper-layer caps, or full
-            // network namespace setup. Fail closed instead of silently dropping
-            // requested isolation.
-            let mut unsupported = Vec::new();
-            if security_policy.is_some() {
-                unsupported.push(format!(
-                    "security policy for profile '{}' (seccomp/landlock/cgroups)",
-                    profile_name
-                ));
-            }
-            if !effective_network {
-                unsupported.push(
-                    "network isolation (pass --network to opt out, or omit --zygote)".to_string(),
-                );
-            }
-            if let Some(ref user) = effective_user {
-                unsupported.push(format!(
-                    "user '{}' (pass --root to opt out, or omit --zygote)",
-                    user
-                ));
-            }
-            if upper_size != crate::layer::DEFAULT_UPPER_SIZE_MB {
-                unsupported.push(format!(
-                    "--upper-size {} (only supported without --zygote)",
-                    upper_size
-                ));
-            }
-            if !unsupported.is_empty() {
-                anyhow::bail!(
-                    "--zygote cannot enforce requested isolation: {}; re-run without --zygote",
-                    unsupported.join("; ")
-                );
-            }
-
-            // The zygote child uses execve, not execvp: a bare command
-            // name would fail with 126 instead of being looked up in PATH.
-            let program = final_command
-                .first()
-                .cloned()
-                .unwrap_or_else(|| "/bin/sh".to_string());
-            match resolve_in_rootfs(&rootfs_path, &program) {
-                Some(exec_path) => {
-                    // Try zygote pool execution
-                    match ZygotePool::new(4) {
-                        Ok(mut pool) => {
-                            // Build zygote command with rootfs
-                            let mut zygote_cmd = ZygoteCommand::new(exec_path)
-                                .args(final_command.iter().skip(1).cloned().collect())
-                                .cwd(
-                                    std::env::current_dir()
-                                        .map(|p| p.to_string_lossy().to_string())
-                                        .unwrap_or_else(|_| "/".to_string()),
-                                )
-                                .rootfs(rootfs_path.display().to_string())
-                                .flags(0);
-
-                            // Inherit environment from parent
-                            for (key, value) in std::env::vars() {
-                                zygote_cmd = zygote_cmd.env(&key, &value);
-                            }
-
-                            match pool.execute(zygote_cmd) {
-                                Ok(status) => {
-                                    // `execute` returns a raw wait status; decode it
-                                    // or exit(42) would surface as 10752.
-                                    let exit_code = zygote_rs::decode_exit_status(status);
-                                    if exit_code != 0 {
-                                        ui::error_with_prefix(
-                                            "✗",
-                                            &format!("Command exited with code: {}", exit_code),
-                                        );
-                                        std::process::exit(exit_code);
-                                    }
-                                    return Ok(());
-                                }
-                                Err(e) => {
-                                    ui::warn(&format!(
-                                        "Zygote execution failed: {:?}, falling back to normal execution",
-                                        e
-                                    ));
-                                    // Fall through to normal execution below
-                                }
-                            }
-                        }
-                        Err(e) => {
-                            ui::warn(&format!(
-                                "Zygote pool unavailable: {:?}, falling back to normal execution",
-                                e
-                            ));
-                            // Fall through to normal execution below
-                        }
-                    }
-                }
-                None => {
-                    ui::warn(&format!(
-                        "Command '{}' not found in fragment PATH, falling back to normal execution",
-                        program
-                    ));
-                    // Fall through to normal execution below
-                }
-            }
-        }
 
         // Apply USER from image config if specified
         if let Some(user) = &effective_user {
@@ -810,78 +697,6 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             }
         }
 
-        // Use zygote pool for ultra-fast execution if --zygote flag is passed
-        if zygote {
-            use zygote_rs::{ZygoteCommand, ZygotePool};
-
-            ui::info("Using zygote pool:", "for ultra-fast execution");
-
-            // The zygote child cannot apply seccomp/landlock/capabilities or
-            // cgroup limits, and applying them in the CLI would restrict the
-            // host process instead. Fail closed rather than bypassing the policy.
-            if security_policy.is_some() {
-                anyhow::bail!(
-                    "--zygote cannot enforce security policy for profile '{}' (seccomp/landlock/cgroups); re-run without --zygote",
-                    profile_name
-                );
-            }
-
-            // Try zygote pool execution
-            match ZygotePool::new(4) {
-                Ok(mut pool) => {
-                    // The zygote child uses execve, not execvp: a bare command
-                    // name would fail with 126 instead of being looked up in PATH.
-                    let program = final_command
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "/bin/sh".to_string());
-                    let mut zygote_cmd = ZygoteCommand::new(resolve_on_host(&program))
-                        .args(final_command.iter().skip(1).cloned().collect())
-                        .cwd(
-                            std::env::current_dir()
-                                .map(|p| p.to_string_lossy().to_string())
-                                .unwrap_or_else(|_| "/".to_string()),
-                        )
-                        .flags(0);
-
-                    // Inherit environment from parent
-                    for (key, value) in std::env::vars() {
-                        zygote_cmd = zygote_cmd.env(&key, &value);
-                    }
-
-                    match pool.execute(zygote_cmd) {
-                        Ok(status) => {
-                            // `execute` returns a raw wait status; decode it
-                            // or exit(42) would surface as 10752.
-                            let exit_code = zygote_rs::decode_exit_status(status);
-                            if exit_code != 0 {
-                                ui::error_with_prefix(
-                                    "✗",
-                                    &format!("Command exited with code: {}", exit_code),
-                                );
-                                std::process::exit(exit_code);
-                            }
-                            return Ok(());
-                        }
-                        Err(e) => {
-                            ui::warn(&format!(
-                                "Zygote execution failed: {:?}, falling back to normal execution",
-                                e
-                            ));
-                            // Fall through to normal execution below
-                        }
-                    }
-                }
-                Err(e) => {
-                    ui::warn(&format!(
-                        "Zygote pool unavailable: {:?}, falling back to normal execution",
-                        e
-                    ));
-                    // Fall through to normal execution below
-                }
-            }
-        }
-
         use execution_rs::{AdaptiveEngine, PerformanceProfile, RiskProfile};
         use security_rs::SecurityManager;
         let engine = AdaptiveEngine::new()?;
@@ -949,48 +764,6 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
 }
 
 /// Directories searched for a bare command name, matching a typical PATH.
-const PATH_DIRS: [&str; 4] = ["/bin", "/usr/bin", "/sbin", "/usr/sbin"];
-
-/// Resolve a bare command name to an absolute path *inside* `rootfs`.
-///
-/// The cold path execs with `execvp`, which searches `PATH` after the chroot.
-/// The zygote child execs with `execve`, so `phantom run --zygote alpine echo`
-/// would otherwise fail with 126 instead of finding `/bin/echo`.
-fn resolve_in_rootfs(rootfs: &std::path::Path, program: &str) -> Option<String> {
-    if program.contains('/') {
-        return Some(program.to_string());
-    }
-
-    PATH_DIRS
-        .iter()
-        .map(|dir| format!("{}/{}", dir, program))
-        // `exists()` follows symlinks, and rootfs binaries are usually absolute
-        // symlinks (`/bin/echo -> /bin/busybox`) that only resolve after the
-        // chroot. lstat the link itself instead.
-        .find(|candidate| {
-            rootfs
-                .join(candidate.trim_start_matches('/'))
-                .symlink_metadata()
-                .is_ok()
-        })
-}
-
-/// Resolve a bare command name against the host filesystem.
-///
-/// Used by the zygote path that runs without a fragment rootfs. Falls back to
-/// the original name so the failure is reported by `execve` as before.
-fn resolve_on_host(program: &str) -> String {
-    if program.contains('/') {
-        return program.to_string();
-    }
-
-    PATH_DIRS
-        .iter()
-        .map(|dir| format!("{}/{}", dir, program))
-        .find(|candidate| std::path::Path::new(candidate).exists())
-        .unwrap_or_else(|| program.to_string())
-}
-
 fn fork_from_daemon(
     _daemon_pid: u32,
     command: &[String],

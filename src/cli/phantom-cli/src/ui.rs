@@ -28,10 +28,6 @@ pub fn warn_with_prefix(prefix: &str, message: &str) {
     println!("{} {}", prefix.yellow(), message);
 }
 
-pub fn warn_bold(message: &str) {
-    println!("{}", message.yellow().bold());
-}
-
 pub fn dimmed(message: &str) {
     println!("{}", message.dimmed());
 }

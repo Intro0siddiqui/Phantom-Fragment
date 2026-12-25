@@ -1,4 +1,4 @@
-//! Zygote/mother process sandboxing, namespace setup, and fork/exec loop.
+//! Mother process sandboxing, namespace setup, and fork/exec loop.
 
 use super::*;
 
@@ -869,107 +869,10 @@ fn wait_for_child_with_pidfd(
     }
 }
 
-/// Waiter registration for a pipelined non-session `Exec` request.
-pub(super) struct MotherWaiter {
-    pub(super) tx: std::sync::mpsc::SyncSender<Result<Message>>,
-    pub(super) wake_fd: Arc<OwnedFd>,
-}
-
-impl MotherWaiter {
-    pub(super) fn notify(self, result: Result<Message>) {
-        let _ = self.tx.send(result);
-        let one: u64 = 1;
-        // Non-blocking EAGAIN means a wakeup is already pending, which is fine.
-        let _ = nix::unistd::write(&self.wake_fd, &one.to_ne_bytes());
-    }
-}
-
-/// Pending response channels for pipelined non-session `Exec` requests sent to
-/// the shared warm mother, keyed by `req_id`.
-pub(super) type MotherPendingMap = HashMap<u64, MotherWaiter>;
-
-/// Dedicated reader/demultiplexer loop for the shared warm mother socket.
-///
-/// Continuously reads `ExecResponse` frames outside any write mutex and routes
-/// each response to the waiter registered under its trailing `req_id`. If the
-/// mother connection fails or closes, every pending waiter is immediately woken
-/// with an error so no caller can deadlock.
-pub(super) fn mother_reader_loop(reader_stream: UnixStream, pending: Arc<Mutex<MotherPendingMap>>) {
-    let err_msg = loop {
-        let mut fds = Vec::new();
-        let msg = match read_message_with_fds(&reader_stream, &mut fds) {
-            Ok(msg) => {
-                close_fds(&fds);
-                msg
-            }
-            Err(e) => {
-                close_fds(&fds);
-                break format!("warm mother connection closed: {}", e);
-            }
-        };
-
-        let req_id = parse_exec_response_with_id(&msg.payload)
-            .ok()
-            .and_then(|(_, id)| id);
-
-        let waiter = {
-            let mut map = pending.lock().unwrap();
-            if let Some(id) = req_id {
-                map.remove(&id)
-            } else if map.len() == 1 {
-                let only_key = *map.keys().next().unwrap();
-                map.remove(&only_key)
-            } else if map.len() > 1 {
-                break "warm mother sent untagged response with multiple requests in flight"
-                    .to_string();
-            } else {
-                None
-            }
-        };
-
-        if let Some(waiter) = waiter {
-            waiter.notify(Ok(msg));
-        }
-    };
-
-    let waiters: Vec<_> = {
-        let mut map = pending.lock().unwrap();
-        map.drain().map(|(_, w)| w).collect()
-    };
-    for waiter in waiters {
-        waiter.notify(Err(anyhow::anyhow!("{}", err_msg)));
-    }
-}
-
-/// Send a `req_id`-tagged `Signal` frame to the warm mother, briefly locking
-/// only the writer stream.
-pub(super) fn send_mother_signal(
-    mother_writer: &Arc<Mutex<Option<UnixStream>>>,
-    req_id: u64,
-    signo: u8,
-) -> Result<()> {
-    let mut payload = Vec::with_capacity(9);
-    payload.push(signo);
-    payload.extend_from_slice(&req_id.to_le_bytes());
-    let msg = Message::new(MessageType::Signal, payload);
-
-    let guard = mother_writer.lock().unwrap();
-    let stream = guard.as_ref().context("warm mother is not running")?;
-    write_message_with_fds(stream, &msg, &[]).context("Failed to relay signal to warm mother")
-}
-
-/// Wait for a pipelined mother response on `rx` while relaying client
-/// interrupts tagged with `req_id`.
-///
-/// Uses an `eventfd` so the caller wakes immediately when `mother_reader_loop`
-/// delivers the response, with zero polling latency. Neither `mother_writer`
-/// nor `mother_pending` is held across the wait.
-pub(super) fn await_mother_response_pipelined(
-    req_id: u64,
-    rx: std::sync::mpsc::Receiver<Result<Message>>,
-    wake_fd: &OwnedFd,
-    mother_writer: &Arc<Mutex<Option<UnixStream>>>,
-    mother_pending: &Arc<Mutex<MotherPendingMap>>,
+/// Wait for a single response from an exclusively checked-out warm mother
+/// while forwarding client interrupt signals (or `SIGKILL` on client disconnect).
+pub(super) fn await_exclusive_mother_response(
+    mother_stream: &UnixStream,
     client: &UnixStream,
 ) -> Result<Message> {
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
@@ -979,17 +882,8 @@ pub(super) fn await_mother_response_pipelined(
     let ready_mask = PollFlags::POLLIN | PollFlags::POLLHUP | PollFlags::POLLERR;
 
     loop {
-        match rx.try_recv() {
-            Ok(res) => return res,
-            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                mother_pending.lock().unwrap().remove(&req_id);
-                anyhow::bail!("warm mother reader disconnected before response arrived");
-            }
-            Err(std::sync::mpsc::TryRecvError::Empty) => {}
-        }
-
         let mut pfds = Vec::with_capacity(2);
-        pfds.push(PollFd::new(wake_fd.as_fd(), PollFlags::POLLIN));
+        pfds.push(PollFd::new(mother_stream.as_fd(), PollFlags::POLLIN));
         let client_idx = if client_open {
             let idx = pfds.len();
             pfds.push(PollFd::new(client.as_fd(), PollFlags::POLLIN));
@@ -1005,16 +899,10 @@ pub(super) fn await_mother_response_pipelined(
         }
 
         if pfds[0].revents().is_some_and(|r| r.intersects(ready_mask)) {
-            let mut val = [0u8; std::mem::size_of::<u64>()];
-            let _ = nix::unistd::read(wake_fd, &mut val);
-            match rx.try_recv() {
-                Ok(res) => return res,
-                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
-                    mother_pending.lock().unwrap().remove(&req_id);
-                    anyhow::bail!("warm mother reader disconnected before response arrived");
-                }
-                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
-            }
+            let mut fds = Vec::new();
+            let msg = read_message_with_fds(mother_stream, &mut fds);
+            close_fds(&fds);
+            return msg.context("warm mother connection closed before response arrived");
         }
 
         if client_idx.is_some_and(|i| pfds[i].revents().is_some_and(|r| r.intersects(ready_mask))) {
@@ -1026,9 +914,47 @@ pub(super) fn await_mother_response_pipelined(
             if eof {
                 client_open = false;
             }
-            send_mother_signal(mother_writer, req_id, signo)?;
+            let msg = Message::new(MessageType::Signal, vec![signo]);
+            write_message_with_fds(mother_stream, &msg, &[])
+                .context("Failed to relay signal to warm mother")?;
         }
     }
+}
+
+/// Spawn one pre-sandboxed single-use warm mother with its own unique cgroup
+/// name and overlayfs layer directory.
+pub(super) fn spawn_pooled_mother(
+    config: &DaemonConfig,
+    daemon_id: u64,
+    seq: u64,
+    listener_fd: Option<RawFd>,
+) -> Result<MotherHandle> {
+    let cgroup_name = format!("phantom_warm_mother_{}_{}", daemon_id, seq);
+    let layer_dir =
+        crate::layer::warm_mother_layer_dir(&config.layers_path, &config.image, daemon_id, seq);
+    let (pid, stream, cgroup) = spawn_mother_process(
+        config,
+        &cgroup_name,
+        listener_fd,
+        Some((
+            layer_dir.clone(),
+            LayerKind::Tmpfs {
+                size_mb: crate::layer::DEFAULT_UPPER_SIZE_MB,
+            },
+        )),
+    )
+    .inspect_err(|_| {
+        crate::layer::remove(&layer_dir);
+    })?;
+
+    Ok(MotherHandle {
+        seq,
+        pid: Some(pid),
+        stream: Some(stream),
+        cgroup,
+        layer_dir: Some(layer_dir),
+        torn_down: false,
+    })
 }
 
 pub(super) fn spawn_mother_process(

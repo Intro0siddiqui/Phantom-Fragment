@@ -1,6 +1,6 @@
 # Warm Exec v2 — Architecture & Protocol
 
-> **Status: beta.** This document describes the current warm daemon, session, and
+> **Status: implemented.** This document describes the current warm daemon, session, and
 > storage architecture as implemented in `src/cli/phantom-cli/src/daemon/warm/`
 > (verified at commit `24ad3795`). Earlier pre-Phase-1 defect prose and superseded
 > roadmaps have been condensed into the historical defect table at the end.
@@ -21,7 +21,7 @@ the command and is not a warm method of its own.
 
 | Method | What is kept | What a start does | Status |
 |---|---|---|---|
-| **Mother fragment (complete)** | A live, pre-sandboxed process with namespaces, chroot, procfs, Landlock, caps, seccomp, optional cgroup, and the image rootfs | `fork` + `exec` over a daemon↔mother `socketpair` | Beta (`--warm`) |
+| **Mother fragment (complete)** | A live, pre-sandboxed process with namespaces, chroot, procfs, Landlock, caps, seccomp, optional cgroup, and the image rootfs | `fork` + `exec` over a daemon↔mother `socketpair` | Implemented (`--warm`) |
 | **Semi mother** | Isolation and security state only, without the image | Apply image dynamically per request | Not implemented |
 | **Artifact / cache** | On-disk pulled layers, extracted rootfs (`.phantom-stamp`-validated), build cache | Full cold path with less I/O work | Partial (images/rootfs only) |
 
@@ -94,7 +94,7 @@ src/cli/phantom-cli/src/daemon/warm/
 
 Related files:
 - `src/cli/phantom-cli/src/commands/warm.rs` — `warm create|list|remove|benchmark`
-- `src/cli/phantom-cli/src/commands/run.rs` — `run` dispatch (cold, `--warm`, `--zygote`)
+- `src/cli/phantom-cli/src/commands/run.rs` — `run` dispatch (cold, `--warm`)
 - `src/cli/phantom-cli/src/engine/sandbox.rs` — shared Landlock/caps/seccomp stack
 - `src/core/network-rs/src/port_forward.rs` — TCP/UDP port publishing relay
 

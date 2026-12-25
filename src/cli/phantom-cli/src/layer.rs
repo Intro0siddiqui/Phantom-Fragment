@@ -144,11 +144,36 @@ pub fn session_layer_dir(base: &Path, name: &str) -> PathBuf {
     base.join(format!("session-{}", sanitize_layer_name(name)))
 }
 
-/// The layer root shared by one warm pool mother. Named by image so a pool's
-/// layer is findable without the daemon id: `warm remove` kills the daemons
-/// with SIGKILL (no `Drop`), so the CLI can clean the layer by image name.
+/// Legacy layer root for a shared warm pool mother (kept for cleanup).
 pub fn pool_layer_dir(base: &Path, image: &str) -> PathBuf {
     base.join(format!("pool-{}", sanitize_layer_name(image)))
+}
+
+/// Unique layer root for a single-use warm mother instance.
+/// Prefix `warm-<sanitized_image>-` lets `warm remove` sweep any leaked dirs
+/// after SIGKILL without needing the daemon ID.
+pub fn warm_mother_layer_dir(base: &Path, image: &str, daemon_id: u64, seq: u64) -> PathBuf {
+    base.join(format!(
+        "warm-{}-{}-{}",
+        sanitize_layer_name(image),
+        daemon_id,
+        seq
+    ))
+}
+
+/// Remove every `warm-<sanitized_image>-*` directory under `base` plus any
+/// legacy `pool-<sanitized_image>` directory.
+pub fn remove_warm_mother_layers(base: &Path, image: &str) {
+    let prefix = format!("warm-{}-", sanitize_layer_name(image));
+    if let Ok(entries) = fs::read_dir(base) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with(&prefix) {
+                remove(&entry.path());
+            }
+        }
+    }
+    remove(&pool_layer_dir(base, image));
 }
 
 /// A unique layer root for one cold run.

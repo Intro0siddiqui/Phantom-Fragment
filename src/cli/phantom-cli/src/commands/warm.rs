@@ -14,7 +14,7 @@ use execution_rs::HardwareProfile;
 
 #[derive(clap::Subcommand, Clone, Debug)]
 pub enum WarmCommands {
-    /// Create a warm fragment pool for an image (beta/experimental)
+    /// Create a warm fragment pool for an image
     Create {
         /// Image name to create fragment for (e.g., alpine, ubuntu)
         image: String,
@@ -24,9 +24,6 @@ pub enum WarmCommands {
         /// Enable automatic daemon restart supervision
         #[arg(long, default_value = "true")]
         supervise: bool,
-        /// Initialize zygote pool for ultra-fast spawning
-        #[arg(long)]
-        zygote: bool,
         /// Security profile bound to the pool's mother fragment
         #[arg(short = 'p', long, default_value = "sandbox")]
         profile: String,
@@ -34,16 +31,16 @@ pub enum WarmCommands {
         #[arg(long, default_value_t = 16)]
         max_sessions: usize,
     },
-    /// List fragment pools (beta/experimental)
+    /// List fragment pools
     List,
-    /// Remove a fragment pool (beta/experimental)
+    /// Remove a fragment pool
     Remove {
         /// Image name of the pool to remove
         image: String,
     },
-    /// Remove all fragment pools (beta/experimental)
+    /// Remove all fragment pools
     RemoveAll,
-    /// Run benchmark to compare warm vs cold start (beta/experimental)
+    /// Run benchmark to compare warm vs cold start
     Benchmark {
         /// Number of iterations for benchmark
         #[arg(long, default_value = "50")]
@@ -52,12 +49,12 @@ pub enum WarmCommands {
         #[arg(long, default_value = "5")]
         size: usize,
     },
-    /// Start daemon supervision for a pool (auto-restart on crash) (beta/experimental)
+    /// Start daemon supervision for a pool (auto-restart on crash)
     Supervise {
         /// Image name of the pool to supervise
         image: String,
     },
-    /// Check daemon health and supervisor status (beta/experimental)
+    /// Check daemon health and supervisor status
     Status {
         /// Image name to check
         image: String,
@@ -141,21 +138,17 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             image,
             size,
             supervise: _,
-            zygote,
             profile,
             max_sessions,
         } => {
             if size == 0 {
                 anyhow::bail!("Pool size must be at least 1");
             }
-            print_header("Create Fragment Pool (experimental)");
+            print_header("Create Fragment Pool");
             print_divider_full();
             println!("\n{} Creating fragment pool for: {}", "→".yellow(), image);
             println!("{} Pool size: {}", "→".yellow(), size);
             println!("{} Security profile: {}", "→".yellow(), profile);
-            if zygote {
-                println!("{} Zygote pool: enabled", "→".yellow());
-            }
 
             use image_puller::ImagePuller;
 
@@ -199,7 +192,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             println!("{} {} fragments ready", "✓".green(), registered_pids.len());
 
             let rootfs_str = rootfs_path.display().to_string();
-            let mut pool = FragmentPool::new_with_pids(
+            let _pool = FragmentPool::new_with_pids(
                 image.clone(),
                 rootfs_str,
                 registered_pids.clone(),
@@ -207,55 +200,20 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                 max_sessions,
             )?;
 
-            // Initialize zygote pool if requested
-            let zygote_enabled = if zygote {
-                use zygote_rs::ZygotePool;
-                match ZygotePool::new(4) {
-                    Ok(_pool) => {
-                        println!(
-                            "{} Zygote pool initialized (4 pre-forked processes)",
-                            "✓".green()
-                        );
-                        // Mark pool as having zygote support
-                        pool.get_pool_mut().zygote_enabled = true;
-                        true
-                    }
-                    Err(e) => {
-                        println!(
-                            "{} Zygote pool initialization failed: {:?}",
-                            "⚠".yellow(),
-                            e
-                        );
-                        println!("   Requires CAP_SYS_ADMIN or unprivileged userns");
-                        false
-                    }
-                }
-            } else {
-                false
-            };
-
             success(&format!(
                 "Fragment pool created for '{}' with {} fragments",
                 image,
                 registered_pids.len()
             ));
-            if zygote && zygote_enabled {
-                println!(
-                    "{} Use 'phantom run --zygote {} <command>' for ultra-fast execution",
-                    "→".cyan(),
-                    image
-                );
-            } else {
-                println!(
-                    "{} Use 'phantom run --warm {} <command>' to run commands",
-                    "→".cyan(),
-                    image
-                );
-            }
+            println!(
+                "{} Use 'phantom run --warm {} <command>' to run commands",
+                "→".cyan(),
+                image
+            );
             Ok(())
         }
         WarmCommands::List => {
-            print_header("Fragment Pools (beta/experimental)");
+            print_header("Fragment Pools");
             print_divider_full();
             let pools = FragmentPool::list()?;
             if pools.is_empty() {
@@ -281,7 +239,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             Ok(())
         }
         WarmCommands::Remove { image } => {
-            print_header("Remove Fragment Pool (beta/experimental)");
+            print_header("Remove Fragment Pool");
             print_divider_full();
             println!("\n{} Removing fragment pool for: {}", "→".yellow(), image);
             // Kill the daemons before deleting the directory: otherwise the
@@ -295,16 +253,16 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             }
             // The daemons are SIGKILLed, so `Drop` never removes the pool
             // layer; do it here instead.
-            crate::layer::remove(&crate::layer::pool_layer_dir(
+            crate::layer::remove_warm_mother_layers(
                 &crate::config::PhantomPaths::new().layers(),
                 &image,
-            ));
+            );
             FragmentPool::remove(&image)?;
             println!("{} Fragment pool removed.", "✓".green().bold());
             Ok(())
         }
         WarmCommands::RemoveAll => {
-            print_header("Remove All Fragment Pools (beta/experimental)");
+            print_header("Remove All Fragment Pools");
             print_divider_full();
             println!("\n{} Removing all fragment pools...", "→".yellow());
             // Stop every daemon first, same reason as Remove.
@@ -316,10 +274,10 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                     let dir = entry.path();
                     if let Some(image) = dir.file_name().and_then(|s| s.to_str()) {
                         let _ = kill_existing_daemons(&dir);
-                        crate::layer::remove(&crate::layer::pool_layer_dir(
+                        crate::layer::remove_warm_mother_layers(
                             &crate::config::PhantomPaths::new().layers(),
                             image,
-                        ));
+                        );
                     }
                 }
             }
@@ -332,7 +290,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             Ok(())
         }
         WarmCommands::Supervise { image } => {
-            print_header("Start Daemon Supervision (beta/experimental)");
+            print_header("Start Daemon Supervision");
             print_divider_full();
             println!("\n{} Starting supervision for: {}", "→".yellow(), image);
 
@@ -372,6 +330,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                 image: image.clone(),
                 max_sessions: pool_meta.max_sessions,
                 layers_path: crate::config::PhantomPaths::new().layers(),
+                pool_size: 1,
             };
 
             let supervisor_config = SupervisorConfig {
@@ -417,7 +376,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             }
         }
         WarmCommands::Status { image } => {
-            print_header("Daemon Status (beta/experimental)");
+            print_header("Daemon Status");
             print_divider_full();
             println!("\n{} Checking status for: {}", "→".yellow(), image);
 
@@ -511,25 +470,22 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
 }
 
 /// Run warm vs cold start benchmark
-async fn run_benchmark(iterations: usize, size: usize) -> Result<()> {
+async fn run_benchmark(iterations: usize, _size: usize) -> Result<()> {
     if iterations == 0 {
         anyhow::bail!("--iterations must be at least 1");
     }
-    if size == 0 {
-        anyhow::bail!("--size must be at least 1");
-    }
-    use zygote_rs::ZygotePool;
 
-    print_header("Zygote Pool Warm Up");
+    print_header("Warm Pool Benchmark");
     print_divider_full();
 
     println!(
-        "\n{} Running benchmark ({} iterations)...\n",
+        "
+{} Running baseline cold process benchmark ({} iterations)...
+",
         "→".yellow(),
         iterations
     );
 
-    println!("--- Cold Start ---");
     let mut cold_total = 0.0;
     for _ in 0..iterations {
         let start = Instant::now();
@@ -537,58 +493,27 @@ async fn run_benchmark(iterations: usize, size: usize) -> Result<()> {
         cold_total += start.elapsed().as_secs_f64() * 1000.0;
     }
     let cold_avg = cold_total / iterations as f64;
-    println!("Average: {:.2}ms", cold_avg);
+    println!("Host /bin/true average: {:.2}ms", cold_avg);
 
-    println!("\n--- Warm Start (pool size: {}) ---", size);
-    let pool_init_start = Instant::now();
-    match ZygotePool::new(size) {
-        Ok(mut pool) => {
-            let pool_init = pool_init_start.elapsed().as_secs_f64() * 1000.0;
-            println!("Pool init: {:.2}ms", pool_init);
-
-            let mut warm_total = 0.0;
-            for _ in 0..iterations {
-                let start = Instant::now();
-                let _ = pool.spawn();
-                warm_total += start.elapsed().as_secs_f64() * 1000.0;
-            }
-            let warm_avg = warm_total / iterations as f64;
-            println!("Average: {:.2}ms", warm_avg);
-
-            println!("\n{}", "═".repeat(40).dimmed());
-            println!("{} Cold: {:.2}ms", "Cold:".red(), cold_avg);
-            println!("{} Warm: {:.2}ms", "Warm:".green(), warm_avg);
-            if warm_avg > 0.0 {
-                println!(
-                    "{} Speedup: {:.1}x",
-                    "Speedup:".yellow(),
-                    cold_avg / warm_avg
-                );
-            } else {
-                println!(
-                    "{} Speedup: N/A (warm average was 0.00ms)",
-                    "Speedup:".yellow()
-                );
-            }
-            println!(
-                "{} Pool init overhead: {:.2}ms",
-                "Init:".dimmed(),
-                pool_init
-            );
-            println!("{}", "═".repeat(40).dimmed());
-        }
-        Err(e) => {
-            println!("{} Zygote pool unavailable: {:?}", "⚠".yellow(), e);
-            println!("   This requires CAP_SYS_ADMIN or unprivileged userns.");
-            println!("\n{} Cold: {:.2}ms", "Cold:".red(), cold_avg);
-            println!("   Warm: (unavailable - needs kernel permissions)");
-            println!(
-                "\n{} The zygote pool provides faster spawn but requires",
-                "ℹ".cyan()
-            );
-            println!("   privileges. On systems without permissions, cold spawn");
-            println!("   at ~1ms is already very fast.");
-        }
+    let pools = FragmentPool::list().unwrap_or_default();
+    if let Some(pool_meta) = pools.first() {
+        println!(
+            "
+{} Active warm pool detected: '{}' ({} slots).",
+            "✓".green(),
+            pool_meta.image,
+            pool_meta.pool_size
+        );
+        println!(
+            "   Run `phantom run --warm {} /bin/true` in a loop to measure end-to-end warm latency.",
+            pool_meta.image
+        );
+    } else {
+        println!(
+            "
+{} No active warm pools found. Create one with `phantom warm create <image> [size]`.",
+            "ℹ".cyan()
+        );
     }
 
     Ok(())
@@ -682,6 +607,7 @@ pub(crate) fn start_daemon_in_rootfs(
         image: image_name.to_string(),
         max_sessions,
         layers_path: crate::config::PhantomPaths::new().layers(),
+        pool_size: 1,
     };
 
     // Start the daemon in background

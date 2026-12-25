@@ -670,6 +670,10 @@ fn daemon_main(args: &[String]) -> anyhow::Result<()> {
         /// Maximum concurrent sessions hosted on this daemon.
         #[arg(long, default_value_t = 16)]
         max_sessions: usize,
+
+        /// Target number of pre-sandboxed single-use warm mothers kept ready.
+        #[arg(long, default_value_t = 1)]
+        pool_size: usize,
     }
 
     let args = DaemonArgs::parse_from(args);
@@ -699,6 +703,7 @@ fn daemon_main(args: &[String]) -> anyhow::Result<()> {
         image: derived_image,
         max_sessions: args.max_sessions,
         layers_path: crate::config::PhantomPaths::new().layers(),
+        pool_size: args.pool_size.max(1),
     };
 
     let mut daemon = WarmDaemon::new(config)?;

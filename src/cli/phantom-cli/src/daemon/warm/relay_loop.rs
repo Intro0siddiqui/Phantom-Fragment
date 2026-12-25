@@ -96,16 +96,167 @@ pub(super) fn reap_mother(mother: Pid) {
 }
 
 /// Pure decision helper for session restart policy evaluation.
+/// Returns `Some((backoff_delay, next_restart_count))` when the session should
+/// be automatically respawned, or `None` when it should transition to `Dead`.
 pub(super) fn should_restart_session(
     policy: crate::healthcheck::RestartPolicy,
     exit_code: i32,
     daemon_running: bool,
-) -> Option<Duration> {
-    if policy.should_restart(exit_code, !daemon_running) {
-        Some(Duration::from_secs(1))
-    } else {
-        None
+    stop_requested: bool,
+    restart_count: u32,
+    uptime: Duration,
+) -> Option<(Duration, u32)> {
+    if !policy.should_restart(exit_code, !daemon_running || stop_requested) {
+        return None;
     }
+    let next_count = crate::healthcheck::RestartPolicy::next_restart_count(
+        restart_count,
+        uptime,
+        Duration::from_secs(crate::healthcheck::HEALTHY_RESET_SECS),
+        crate::healthcheck::MAX_RESTART_ATTEMPTS,
+    )?;
+    let delay = crate::healthcheck::RestartPolicy::backoff_duration(next_count - 1);
+    Some((delay, next_count))
+}
+
+struct RespawnedSession {
+    mother_pid: Pid,
+    mother_stream: UnixStream,
+    mother_cgroup: Option<CgroupManager>,
+    pty_master: Arc<OwnedFd>,
+    command_pid: u32,
+    command_pid_is_host: bool,
+}
+
+fn spawn_session_instance(
+    state: &Arc<DaemonState>,
+    session_name: &str,
+    launch_spec: &crate::session::SessionLaunchSpec,
+    generation: u32,
+) -> Result<RespawnedSession> {
+    let pty =
+        crate::daemon::pty::PtySession::open_raw(None).context("Failed to allocate daemon PTY")?;
+    let (master_fd, slave_fd) = pty.into_raw_parts();
+
+    struct FdGuard(Option<RawFd>);
+    impl Drop for FdGuard {
+        fn drop(&mut self) {
+            if let Some(fd) = self.0.take()
+                && fd >= 0
+            {
+                let _ = nix::unistd::close(fd);
+            }
+        }
+    }
+
+    struct MotherGuard {
+        pid: Option<Pid>,
+        cgroup: Option<CgroupManager>,
+    }
+    impl Drop for MotherGuard {
+        fn drop(&mut self) {
+            if let Some(pid) = self.pid.take() {
+                let _ = kill(pid, Signal::SIGKILL);
+                let _ = nix::sys::wait::waitpid(pid, None);
+            }
+            if let Some(cgroup) = self.cgroup.take() {
+                let _ = cgroup.destroy();
+            }
+        }
+    }
+
+    struct FdVecGuard(Vec<RawFd>);
+    impl Drop for FdVecGuard {
+        fn drop(&mut self) {
+            if !self.0.is_empty() {
+                close_fds(&self.0);
+                self.0.clear();
+            }
+        }
+    }
+
+    let pty_master = Arc::new(unsafe { OwnedFd::from_raw_fd(master_fd) });
+    let slave_guard = FdGuard(Some(slave_fd));
+
+    if let Ok(flags) = nix::fcntl::fcntl(&pty_master, nix::fcntl::FcntlArg::F_GETFL) {
+        let mut oflags = nix::fcntl::OFlag::from_bits_truncate(flags);
+        oflags.insert(nix::fcntl::OFlag::O_NONBLOCK);
+        let _ = nix::fcntl::fcntl(&pty_master, nix::fcntl::FcntlArg::F_SETFL(oflags));
+    }
+
+    let mut env = launch_spec.env.clone();
+    env.remove(PROFILE_ENV);
+    env.insert("PHANTOM_WARM".to_string(), "1".to_string());
+    env.insert("PHANTOM_DAEMON_ID".to_string(), state.daemon_id.to_string());
+    let rootfs_str = state.config.rootfs_path.to_string_lossy();
+    if !rootfs_str.is_empty() && rootfs_str != "/" {
+        env.insert("PHANTOM_ROOTFS".to_string(), rootfs_str.into_owned());
+    }
+
+    let mother_request = ExecRequest {
+        command: launch_spec.command.clone(),
+        args: launch_spec.args.clone(),
+        env,
+        cwd: launch_spec.cwd.clone(),
+        hardware_profile: state.config.hardware_profile.clone(),
+        session: Some(session_name.to_string()),
+        freeze_after: None,
+        detach: true,
+    };
+    let payload = serialize_exec_request(&mother_request)?;
+
+    let session_cgroup_name = format!(
+        "phantom_warm_mother_{}_{}_g{}",
+        state.daemon_id, session_name, generation
+    );
+    let session_layer = crate::layer::session_layer_dir(&state.config.layers_path, session_name);
+    let (mother_pid, mother_stream, mother_cgroup) = spawn_mother_process(
+        &state.config,
+        &session_cgroup_name,
+        None,
+        Some((session_layer, LayerKind::Disk)),
+    )?;
+    let mut mother_guard = MotherGuard {
+        pid: Some(mother_pid),
+        cgroup: mother_cgroup,
+    };
+
+    write_message_with_fds(
+        &mother_stream,
+        &Message::new(MessageType::Exec, payload),
+        &[slave_fd, slave_fd, slave_fd],
+    )
+    .context("Failed to send restart request to warm mother")?;
+
+    drop(slave_guard);
+
+    let mut started_fds = FdVecGuard(Vec::new());
+    let started_msg = read_message_with_fds(&mother_stream, &mut started_fds.0)
+        .context("Failed to read start confirmation from restarted mother")?;
+    let started_resp = parse_exec_response(&started_msg.payload)?;
+    let (command_pid, command_pid_is_host) = if let Some(&pfd) = started_fds.0.first() {
+        let host_pid = super::handlers::extract_host_pid_from_pidfd(pfd);
+        drop(started_fds);
+        match host_pid {
+            Some(pid) => (pid, true),
+            None => (started_resp.pid, false),
+        }
+    } else {
+        drop(started_fds);
+        (started_resp.pid, false)
+    };
+
+    mother_guard.pid = None;
+    let mother_cgroup = mother_guard.cgroup.take();
+
+    Ok(RespawnedSession {
+        mother_pid,
+        mother_stream,
+        mother_cgroup,
+        pty_master,
+        command_pid,
+        command_pid_is_host,
+    })
 }
 
 /// Pure decision helper preventing stale healthcheck SIGTERM signals if the
@@ -283,91 +434,267 @@ pub(super) fn mother_waiter_loop(
     session_name: String,
     mut mother_stream: UnixStream,
 ) {
-    let pending_map = state
-        .active_sessions
-        .lock()
-        .unwrap()
-        .get(&session_name)
-        .map(|s| Arc::clone(&s.session_exec_pending));
+    let mut generation: u32 = 0;
 
-    let final_resp = loop {
-        match read_message(&mut mother_stream) {
-            Ok(msg) => match parse_exec_response_with_id(&msg.payload) {
-                Ok((resp, Some(req_id))) => {
-                    if let Some(ref map) = pending_map
-                        && let Some(tx) = map.lock().unwrap().remove(&req_id)
-                    {
-                        let _ = tx.try_send(resp);
-                    } else {
-                        log::warn!(
-                            "session '{}' received stale/unmatched SessionExec response for req_id={}; ignoring",
-                            session_name,
-                            req_id
-                        );
+    let final_exit_code = loop {
+        let pending_map = state
+            .active_sessions
+            .lock()
+            .unwrap()
+            .get(&session_name)
+            .map(|s| Arc::clone(&s.session_exec_pending));
+
+        let final_resp = loop {
+            match read_message(&mut mother_stream) {
+                Ok(msg) => match parse_exec_response_with_id(&msg.payload) {
+                    Ok((resp, Some(req_id))) => {
+                        if let Some(ref map) = pending_map
+                            && let Some(tx) = map.lock().unwrap().remove(&req_id)
+                        {
+                            let _ = tx.try_send(resp);
+                        } else {
+                            log::warn!(
+                                "session '{}' received stale/unmatched SessionExec response for req_id={}; ignoring",
+                                session_name,
+                                req_id
+                            );
+                        }
+                        continue;
                     }
-                    continue;
-                }
-                Ok((resp, None)) => break Some(resp),
+                    Ok((resp, None)) => break Some(resp),
+                    Err(_) => break None,
+                },
                 Err(_) => break None,
-            },
-            Err(_) => break None,
+            }
+        };
+
+        // Fail any in-flight sibling SessionExec callers if the mother exited.
+        if let Some(ref map) = pending_map {
+            map.lock().unwrap().clear();
         }
+
+        let exit_code = final_resp.map(|r| r.exit_code).unwrap_or(127);
+
+        // Snapshot supervision state and detach old mother handles under lock.
+        let snapshot = {
+            let mut session_guard = state.active_sessions.lock().unwrap();
+            session_guard.get_mut(&session_name).map(|session| {
+                let old_pid = session.mother_pid;
+                let old_cgroup = session.mother_cgroup.take();
+                let old_writer = session.mother_writer.take();
+                (
+                    old_pid,
+                    old_cgroup,
+                    old_writer,
+                    session.restart_policy,
+                    session.restart_count,
+                    session.launch_spec.clone(),
+                    Arc::clone(&session.stop_requested),
+                    session.started_at,
+                    Arc::clone(&session.ring_buffer),
+                    session.healthcheck.clone(),
+                )
+            })
+        };
+
+        // Tear down old mother & cgroup outside the lock before deciding/respawning.
+        let _ = mother_stream.shutdown(std::net::Shutdown::Both);
+        drop(mother_stream);
+
+        let Some((
+            old_pid,
+            old_cgroup,
+            old_writer,
+            in_mem_policy,
+            restart_count,
+            launch_spec_opt,
+            stop_flag,
+            started_at,
+            ring_buffer,
+            healthcheck,
+        )) = snapshot
+        else {
+            break exit_code;
+        };
+
+        drop(old_writer);
+        if let Some(cgroup) = old_cgroup {
+            let _ = cgroup.destroy();
+        }
+        reap_mother(old_pid);
+
+        let disk_meta = SessionStore::load_meta(&session_name).ok().flatten();
+        let effective_policy = disk_meta
+            .as_ref()
+            .map(|m| m.restart_policy)
+            .unwrap_or(in_mem_policy);
+        let disk_stop_requested = disk_meta.as_ref().is_none_or(|m| m.stop_requested);
+        let stop_requested = stop_flag.load(Ordering::SeqCst) || disk_stop_requested;
+        let launch_spec = launch_spec_opt.or_else(|| disk_meta.and_then(|m| m.launch_spec));
+
+        let decision = should_restart_session(
+            effective_policy,
+            exit_code,
+            state.running.load(Ordering::SeqCst),
+            stop_requested,
+            restart_count,
+            started_at.elapsed(),
+        );
+
+        let (Some((delay, next_count)), Some(spec)) = (decision, launch_spec) else {
+            break exit_code;
+        };
+
+        // Mark session as restarting so attach clients wait instead of seeing Dead.
+        {
+            let mut session_guard = state.active_sessions.lock().unwrap();
+            if let Some(session) = session_guard.get_mut(&session_name) {
+                session.restarting = true;
+                session.restart_count = next_count;
+            } else {
+                break exit_code;
+            }
+        }
+
+        log::info!(
+            "session '{}' exited with {}; restarting in {:?} (attempt {}/{})",
+            session_name,
+            exit_code,
+            delay,
+            next_count,
+            crate::healthcheck::MAX_RESTART_ATTEMPTS
+        );
+
+        // Interruptible backoff sleep with no locks held.
+        let mut waited = Duration::ZERO;
+        let step = Duration::from_millis(100);
+        while waited < delay {
+            if !state.running.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep((delay - waited).min(step));
+            waited += step;
+        }
+
+        if !state.running.load(Ordering::SeqCst)
+            || stop_flag.load(Ordering::SeqCst)
+            || SessionStore::load_meta(&session_name)
+                .ok()
+                .flatten()
+                .is_none_or(|m| m.stop_requested)
+        {
+            break exit_code;
+        }
+
+        generation = generation.wrapping_add(1);
+        let mut respawned = match spawn_session_instance(&state, &session_name, &spec, generation) {
+            Ok(r) => r,
+            Err(e) => {
+                log::warn!(
+                    "session '{}' respawn attempt {} failed: {:#}; marking dead",
+                    session_name,
+                    next_count,
+                    e
+                );
+                break exit_code;
+            }
+        };
+
+        let banner = format!(
+            "
+[phantom] session restarted (attempt #{}, previous exit={})
+",
+            next_count, exit_code
+        );
+        ring_buffer.lock().unwrap().push(banner.as_bytes());
+
+        let new_writer = respawned.mother_stream.try_clone().ok().map(|s| {
+            let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+            Arc::new(Mutex::new(s))
+        });
+        let new_pty_master = Arc::clone(&respawned.pty_master);
+        let new_cmd_pid = respawned.command_pid;
+        let new_mother_pid = respawned.mother_pid;
+
+        let committed = {
+            let mut session_guard = state.active_sessions.lock().unwrap();
+            if !state.running.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst) {
+                false
+            } else if let Some(session) = session_guard.get_mut(&session_name) {
+                session.mother_pid = respawned.mother_pid;
+                session.mother_cgroup = respawned.mother_cgroup.take();
+                session.mother_writer = new_writer;
+                session.pty_master = respawned.pty_master;
+                session.command_pid = respawned.command_pid;
+                session.command_pid_is_host = respawned.command_pid_is_host;
+                session.restart_count = next_count;
+                session.started_at = Instant::now();
+                session.restarting = false;
+                session.exit_code = None;
+                session.is_frozen = false;
+                true
+            } else {
+                false
+            }
+        };
+
+        if !committed {
+            let _ = respawned.mother_stream.shutdown(std::net::Shutdown::Both);
+            drop(respawned.mother_stream);
+            if let Some(cgroup) = respawned.mother_cgroup.take() {
+                let _ = cgroup.destroy();
+            }
+            reap_mother(new_mother_pid);
+            break exit_code;
+        }
+
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let _ = SessionStore::record_restart(&session_name, new_cmd_pid, next_count, now);
+
+        let drain_state = Arc::clone(&state);
+        let drain_name = session_name.clone();
+        let drain_rb = Arc::clone(&ring_buffer);
+        std::thread::spawn(move || {
+            pty_drainer_loop(drain_state, drain_name, new_pty_master, drain_rb);
+        });
+
+        if let Some(hc) = healthcheck {
+            let hc_state = Arc::clone(&state);
+            let hc_name = session_name.clone();
+            std::thread::spawn(move || {
+                session_healthcheck_loop(hc_state, hc_name, hc);
+            });
+        }
+
+        mother_stream = respawned.mother_stream;
     };
 
-    // Fail any in-flight sibling SessionExec callers if the mother exited.
-    if let Some(ref map) = pending_map {
-        map.lock().unwrap().clear();
-    }
-
-    let exit_code = final_resp.map(|r| r.exit_code).unwrap_or(127);
-
+    // Final termination cleanup.
     let session_opt = {
         let mut session_guard = state.active_sessions.lock().unwrap();
         if let Some(session) = session_guard.get_mut(&session_name) {
-            session.exit_code = Some(exit_code);
+            session.restarting = false;
+            session.exit_code = Some(final_exit_code);
             if let Some(tx) = session.exit_tx.take() {
-                let _ = tx.try_send(exit_code);
+                let _ = tx.try_send(final_exit_code);
             }
         }
         session_guard.remove(&session_name)
     };
 
-    // The mother holds this session's overlay mount. Close the protocol
-    // channel, then reap it: the layer below cannot be deleted while the
-    // mount still pins its work directory.
-    // Shut down both directions before dropping so the mother sees EOF immediately
-    // even if a cloned writer FD is still being released on another thread.
-    let _ = mother_stream.shutdown(std::net::Shutdown::Both);
-    drop(mother_stream);
     if let Some(mut session) = session_opt {
         session.mother_writer.take();
         if let Some(cgroup) = session.mother_cgroup.take() {
             let _ = cgroup.destroy();
         }
-        reap_mother(session.mother_pid);
     }
 
-    if let Ok(Some(meta)) = SessionStore::load_meta(&session_name)
-        && should_restart_session(
-            meta.restart_policy,
-            exit_code,
-            state.running.load(Ordering::SeqCst),
-        )
-        .is_some()
-    {
-        log::warn!(
-            "session '{}' exited with {} under restart policy {:?}, but automatic session restart supervision is not yet implemented; marking session dead",
-            session_name,
-            exit_code,
-            meta.restart_policy
-        );
-    }
+    let _ = SessionStore::set_dead(&session_name, final_exit_code);
 
-    let _ = SessionStore::set_dead(&session_name, exit_code);
-
-    // The command is gone, so is the reason to keep its writable layer. The
-    // namespace that held the mount died with the mother; only host files
-    // remain and they belong to nobody now.
+    // The command is gone, so is the reason to keep its writable layer.
     crate::layer::remove(&crate::layer::session_layer_dir(
         &state.config.layers_path,
         &session_name,
@@ -385,7 +712,7 @@ pub(super) fn run_attached_client_relay(
     session_name: &str,
 ) -> Result<()> {
     let (exit_tx, exit_rx) = std::sync::mpsc::sync_channel::<i32>(1);
-    let (pty_master, command_pid, command_pid_is_host, already_exited) = {
+    let (command_pid, already_exited) = {
         let mut session_guard = state.active_sessions.lock().unwrap();
         let Some(s) = session_guard.get_mut(session_name) else {
             if let Ok(Some(meta)) = SessionStore::load_meta(session_name)
@@ -404,16 +731,11 @@ pub(super) fn run_attached_client_relay(
             }
             anyhow::bail!("Session gone");
         };
-        let exited = s.exit_code;
+        let exited = if s.restarting { None } else { s.exit_code };
         if exited.is_none() {
             s.exit_tx = Some(exit_tx);
         }
-        (
-            Arc::clone(&s.pty_master),
-            s.command_pid,
-            s.command_pid_is_host,
-            exited,
-        )
+        (s.command_pid, exited)
     };
     if let Some(code) = already_exited {
         send_response(
@@ -427,7 +749,6 @@ pub(super) fn run_attached_client_relay(
         )?;
         return Ok(());
     }
-    let master_fd = pty_master.as_raw_fd();
 
     loop {
         if !state.running.load(Ordering::SeqCst) {
@@ -494,20 +815,41 @@ pub(super) fn run_attached_client_relay(
                         if msg.payload.len() >= 4 {
                             let rows = u16::from_le_bytes([msg.payload[0], msg.payload[1]]);
                             let cols = u16::from_le_bytes([msg.payload[2], msg.payload[3]]);
-                            let _ = kernel_rs::tty_set_winsize(master_fd, rows, cols);
-                            if command_pid_is_host && command_pid > 0 {
-                                let _ = kill(Pid::from_raw(command_pid as i32), Signal::SIGWINCH);
+                            let target = {
+                                let guard = state.active_sessions.lock().unwrap();
+                                guard.get(session_name).map(|s| {
+                                    (
+                                        Arc::clone(&s.pty_master),
+                                        s.command_pid,
+                                        s.command_pid_is_host,
+                                    )
+                                })
+                            };
+                            if let Some((master, pid, is_host)) = target {
+                                let _ = kernel_rs::tty_set_winsize(master.as_raw_fd(), rows, cols);
+                                if is_host && pid > 0 {
+                                    let _ = kill(Pid::from_raw(pid as i32), Signal::SIGWINCH);
+                                }
                             }
                         }
                     }
                     MessageType::Signal => {
                         close_fds(&fds);
                         if let Some(&signo) = msg.payload.first()
-                            && command_pid_is_host
-                            && command_pid > 0
                             && let Ok(sig) = Signal::try_from(signo as i32)
                         {
-                            let _ = kill(Pid::from_raw(command_pid as i32), sig);
+                            let target = {
+                                let guard = state.active_sessions.lock().unwrap();
+                                guard
+                                    .get(session_name)
+                                    .map(|s| (s.command_pid, s.command_pid_is_host))
+                            };
+                            if let Some((pid, is_host)) = target
+                                && is_host
+                                && pid > 0
+                            {
+                                let _ = kill(Pid::from_raw(pid as i32), sig);
+                            }
                         }
                     }
                     MessageType::Detach => {
@@ -535,10 +877,7 @@ pub(super) fn run_attached_client_relay(
                 match relay.read(&mut inbuf) {
                     Ok(0) => break,
                     Ok(n) => {
-                        let _ = nix::unistd::write(
-                            unsafe { std::os::fd::BorrowedFd::borrow_raw(master_fd) },
-                            &inbuf[..n],
-                        );
+                        let _ = nix::unistd::write(session.pty_master.as_fd(), &inbuf[..n]);
                     }
                     Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
                     Err(_) => break,
@@ -580,5 +919,95 @@ mod tests {
         assert!(!should_signal_mother_pid(false, Some(p1), p1));
         assert!(!should_signal_mother_pid(true, None, p1));
         assert!(!should_signal_mother_pid(true, Some(p2), p1));
+    }
+
+    #[test]
+    fn should_restart_session_matrix() {
+        use crate::healthcheck::{HEALTHY_RESET_SECS, MAX_RESTART_ATTEMPTS, RestartPolicy};
+
+        assert_eq!(
+            should_restart_session(RestartPolicy::No, 1, true, false, 0, Duration::from_secs(5)),
+            None
+        );
+        assert_eq!(
+            should_restart_session(
+                RestartPolicy::OnFailure,
+                0,
+                true,
+                false,
+                0,
+                Duration::from_secs(5)
+            ),
+            None
+        );
+        assert_eq!(
+            should_restart_session(
+                RestartPolicy::OnFailure,
+                1,
+                true,
+                false,
+                0,
+                Duration::from_secs(5)
+            ),
+            Some((Duration::from_secs(1), 1))
+        );
+        assert_eq!(
+            should_restart_session(
+                RestartPolicy::Always,
+                0,
+                true,
+                false,
+                2,
+                Duration::from_secs(5)
+            ),
+            Some((Duration::from_secs(4), 3))
+        );
+        // Daemon shutdown or explicit stop suppresses restart
+        assert_eq!(
+            should_restart_session(
+                RestartPolicy::Always,
+                1,
+                false,
+                false,
+                0,
+                Duration::from_secs(5)
+            ),
+            None
+        );
+        assert_eq!(
+            should_restart_session(
+                RestartPolicy::Always,
+                1,
+                true,
+                true,
+                0,
+                Duration::from_secs(5)
+            ),
+            None
+        );
+        // Max restart cap enforced on short crash loops
+        assert_eq!(
+            should_restart_session(
+                RestartPolicy::Always,
+                1,
+                true,
+                false,
+                MAX_RESTART_ATTEMPTS,
+                Duration::from_secs(10)
+            ),
+            None
+        );
+        // Healthy uptime resets restart counter
+        assert_eq!(
+            should_restart_session(
+                RestartPolicy::Always,
+                1,
+                true,
+                false,
+                MAX_RESTART_ATTEMPTS,
+                Duration::from_secs(HEALTHY_RESET_SECS + 5)
+            ),
+            Some((Duration::from_secs(1), 1))
+        );
     }
 }

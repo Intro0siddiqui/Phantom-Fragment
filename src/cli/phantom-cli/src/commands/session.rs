@@ -302,6 +302,10 @@ pub fn kill(name: &str) -> Result<()> {
         }
     };
 
+    // Mark stop_requested on disk before signaling so auto-restart supervision
+    // cannot respawn the session if the daemon observes exit before remove().
+    let _ = SessionStore::mark_stop_requested(name);
+
     // First signal the daemon if active
     if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&meta.socket) {
         let mut payload = vec![libc::SIGKILL as u8];

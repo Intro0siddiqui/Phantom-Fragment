@@ -59,6 +59,33 @@ impl std::fmt::Display for SessionState {
     }
 }
 
+/// Serializable specification required to respawn a dead session's mother and command.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct SessionLaunchSpec {
+    /// Executable path or name inside the rootfs.
+    pub command: String,
+    /// Arguments passed directly to `command` (no shell).
+    #[serde(default)]
+    pub args: Vec<String>,
+    /// Environment variables captured at launch (excluding transient daemon-injected vars).
+    #[serde(default)]
+    pub env: std::collections::HashMap<String, String>,
+    /// Translated chroot working directory (e.g. "/workspace").
+    #[serde(default)]
+    pub cwd: Option<String>,
+    /// Optional numeric/named user override if supplied at launch.
+    #[serde(default)]
+    pub user: Option<String>,
+    /// Optional network mode/flag string if supplied at launch.
+    #[serde(default)]
+    pub network: Option<String>,
+    /// Optional resource limits mirrored from `HardwareProfile`.
+    #[serde(default)]
+    pub memory_mb: Option<u64>,
+    #[serde(default)]
+    pub cpu_count: Option<u64>,
+}
+
 /// Metadata describing a live or recently deceased session.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionMeta {
@@ -103,6 +130,15 @@ pub struct SessionMeta {
     /// Number of automatic restarts performed so far.
     #[serde(default)]
     pub restart_count: u32,
+    /// Persisted launch specification used by the daemon supervisor to respawn the session.
+    #[serde(default)]
+    pub launch_spec: Option<SessionLaunchSpec>,
+    /// True once the user explicitly stopped/killed this session (suppresses auto-restart).
+    #[serde(default)]
+    pub stop_requested: bool,
+    /// Unix timestamp (seconds) of the most recent start/restart attempt.
+    #[serde(default)]
+    pub last_started_at: u64,
 }
 
 /// File lock wrapper for atomic per-session operations.
@@ -258,6 +294,27 @@ impl SessionStore {
         Self::new().update(name, |m| {
             m.state = SessionState::Dead;
             m.exit_code = Some(exit_code);
+        })
+    }
+
+    pub fn record_restart(
+        name: &str,
+        command_pid: u32,
+        restart_count: u32,
+        now: u64,
+    ) -> Result<SessionMeta> {
+        Self::new().update(name, |m| {
+            m.command_pid = command_pid;
+            m.restart_count = restart_count;
+            m.last_started_at = now;
+            m.exit_code = None;
+            m.state = SessionState::Detached;
+        })
+    }
+
+    pub fn mark_stop_requested(name: &str) -> Result<SessionMeta> {
+        Self::new().update(name, |m| {
+            m.stop_requested = true;
         })
     }
 
@@ -443,6 +500,9 @@ mod tests {
             healthcheck: None,
             restart_policy: crate::healthcheck::RestartPolicy::No,
             restart_count: 0,
+            launch_spec: None,
+            stop_requested: false,
+            last_started_at: 1000,
         }
     }
 
@@ -548,5 +608,26 @@ mod tests {
 
         writer_handle.join().unwrap();
         reader_handle.join().unwrap();
+    }
+    #[test]
+    fn legacy_session_meta_without_launch_spec_deserializes() {
+        let legacy_json = r#"{
+            "name": "legacy-sess",
+            "image": "alpine",
+            "profile": "sandbox",
+            "daemon_pid": 1234,
+            "command_pid": 5678,
+            "socket": "/tmp/daemon_0.sock",
+            "pty": true,
+            "state": "running",
+            "created_at": 1700000000,
+            "last_attached": 1700000000
+        }"#;
+        let meta: SessionMeta = serde_json::from_str(legacy_json).expect("legacy json parses");
+        assert_eq!(meta.name, "legacy-sess");
+        assert!(meta.launch_spec.is_none());
+        assert!(!meta.stop_requested);
+        assert_eq!(meta.last_started_at, 0);
+        assert_eq!(meta.restart_count, 0);
     }
 }
