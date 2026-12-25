@@ -229,10 +229,19 @@ fn handle_session_exec(
     let chroot_cwd = validate_and_translate_cwd(&state.config, request.cwd.as_deref())?;
     validate_command_in_rootfs(&state.config, &request.command)?;
 
+    let restart_policy = match request.env.get(RESTART_POLICY_ENV) {
+        Some(raw) => crate::healthcheck::RestartPolicy::parse_str(raw)?,
+        None => crate::healthcheck::RestartPolicy::No,
+    };
+
+    let mut clean_env = request.env.clone();
+    clean_env.remove(PROFILE_ENV);
+    clean_env.remove(RESTART_POLICY_ENV);
+
     let launch_spec = crate::session::SessionLaunchSpec {
         command: request.command.clone(),
         args: request.args.clone(),
-        env: request.env.clone(),
+        env: clean_env,
         cwd: Some(chroot_cwd.clone()),
         user: None,
         network: None,
@@ -248,6 +257,7 @@ fn handle_session_exec(
 
     let mut mother_request = request.clone();
     mother_request.env.remove(PROFILE_ENV);
+    mother_request.env.remove(RESTART_POLICY_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());
@@ -331,7 +341,7 @@ fn handle_session_exec(
         checkpoint_dir: None,
         volumes: Vec::new(),
         healthcheck: None,
-        restart_policy: crate::healthcheck::RestartPolicy::No,
+        restart_policy,
         restart_count: 0,
         launch_spec: Some(launch_spec.clone()),
         stop_requested: false,
@@ -540,6 +550,7 @@ fn execute_command(
 
     let mut mother_request = request.clone();
     mother_request.env.remove(PROFILE_ENV);
+    mother_request.env.remove(RESTART_POLICY_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());

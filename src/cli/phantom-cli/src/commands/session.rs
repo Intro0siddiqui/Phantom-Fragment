@@ -2,7 +2,9 @@ use anyhow::{Context, Result};
 use std::collections::HashMap;
 
 use crate::commands::CommandContext;
-use crate::daemon::{ExecRequest, PROFILE_ENV, attach_session, exec_session_in_daemon};
+use crate::daemon::{
+    ExecRequest, PROFILE_ENV, RESTART_POLICY_ENV, attach_session, exec_session_in_daemon,
+};
 use crate::fragment_pool::{FragmentPool, pool_dir};
 use crate::session::{SessionState, SessionStore, session_is_alive};
 
@@ -27,6 +29,9 @@ pub enum SessionCommands {
         /// Run session detached in the background
         #[arg(long)]
         detach: bool,
+        /// Automatic restart policy when the session exits (no, on-failure, always)
+        #[arg(long, value_enum, default_value_t = crate::healthcheck::RestartPolicy::No)]
+        restart: crate::healthcheck::RestartPolicy,
     },
     /// List active sessions
     List,
@@ -94,7 +99,16 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
             profile,
             freeze_after,
             detach,
-        } => create(&image, &command, &name, &profile, freeze_after, detach),
+            restart,
+        } => create(
+            &image,
+            &command,
+            &name,
+            &profile,
+            freeze_after,
+            detach,
+            restart,
+        ),
         SessionCommands::List => list(),
         SessionCommands::Attach { name } => attach(&name),
         SessionCommands::Kill { name } => kill(&name),
@@ -123,6 +137,7 @@ pub fn create(
     profile: &str,
     freeze_after: Option<u64>,
     detach: bool,
+    restart: crate::healthcheck::RestartPolicy,
 ) -> Result<()> {
     SessionStore::validate_name(name)?;
 
@@ -190,6 +205,9 @@ pub fn create(
 
     let mut env = HashMap::new();
     env.insert(PROFILE_ENV.to_string(), profile.to_string());
+    if restart != crate::healthcheck::RestartPolicy::No {
+        env.insert(RESTART_POLICY_ENV.to_string(), restart.as_str().to_string());
+    }
 
     let request = ExecRequest {
         command: command_name,
@@ -228,8 +246,8 @@ pub fn list() -> Result<()> {
     }
 
     println!(
-        "{:<20} {:<15} {:<10} {:<12} {:<12}",
-        "NAME", "IMAGE", "STATE", "COMMAND PID", "DAEMON PID"
+        "{:<20} {:<15} {:<10} {:<12} {:<12} {:<14}",
+        "NAME", "IMAGE", "STATE", "COMMAND PID", "DAEMON PID", "RESTART"
     );
     for s in sessions {
         let state_str = match s.state {
@@ -239,9 +257,14 @@ pub fn list() -> Result<()> {
             SessionState::Checkpointed => "checkpointed",
             SessionState::Dead => "dead",
         };
+        let restart_str = if s.restart_count > 0 {
+            format!("{} ({})", s.restart_policy.as_str(), s.restart_count)
+        } else {
+            s.restart_policy.as_str().to_string()
+        };
         println!(
-            "{:<20} {:<15} {:<10} {:<12} {:<12}",
-            s.name, s.image, state_str, s.command_pid, s.daemon_pid
+            "{:<20} {:<15} {:<10} {:<12} {:<12} {:<14}",
+            s.name, s.image, state_str, s.command_pid, s.daemon_pid, restart_str
         );
     }
     Ok(())

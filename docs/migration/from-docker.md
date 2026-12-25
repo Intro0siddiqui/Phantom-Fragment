@@ -24,7 +24,7 @@ This guide covers what actually transfers. Several Docker features have **no equ
 | `docker logs` | `phantom logs` | reads `~/.phantom/logs/<name>.log` |
 | `docker run -d` / `docker attach` | `phantom session create --detach` / `phantom session attach` | detached named sessions with 64 KiB PTY replay |
 | `docker exec` | session exec | exec into a running *session*; no top-level `phantom exec` |
-| `--restart` / healthchecks | profile/`[services.*]` `healthcheck` + `restart` policy | `no`/`on-failure`/`always` with backoff in the session loop; image `HEALTHCHECK` instructions are not read |
+| `--restart` / healthchecks | `phantom session create --restart <no\|on-failure\|always>` | exponential backoff (1s–30s, 5-attempt cap, 60s healthy reset); image `HEALTHCHECK` instructions are not read |
 
 
 ## What Does Not Transfer

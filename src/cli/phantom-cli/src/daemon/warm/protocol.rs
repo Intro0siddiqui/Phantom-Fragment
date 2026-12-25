@@ -19,6 +19,11 @@ pub(super) const HEADER_SIZE: usize = 10;
 /// real field (see `docs/architecture/components/warm-exec-v2.md`).
 pub const PROFILE_ENV: &str = "PHANTOM_PROFILE";
 
+/// Reserved environment variable that carries the session restart policy
+/// (`no`, `on-failure`, or `always`) over the v1 wire format. Stripped before
+/// spawning the child process.
+pub const RESTART_POLICY_ENV: &str = "PHANTOM_RESTART_POLICY";
+
 /// Marker prefix for a pool/profile mismatch in an error response.
 ///
 /// The client must treat this as fatal instead of falling back to cold: a

@@ -15,7 +15,7 @@ fn default_hc_retries() -> u32 {
     3
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "kebab-case")]
 pub enum RestartPolicy {
     #[default]
@@ -29,6 +29,26 @@ pub const RESTART_BACKOFF_CAP_SECS: u64 = 30;
 pub const HEALTHY_RESET_SECS: u64 = 60;
 
 impl RestartPolicy {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::No => "no",
+            Self::OnFailure => "on-failure",
+            Self::Always => "always",
+        }
+    }
+
+    pub fn parse_str(raw: &str) -> anyhow::Result<Self> {
+        match raw.trim() {
+            "no" => Ok(Self::No),
+            "on-failure" => Ok(Self::OnFailure),
+            "always" => Ok(Self::Always),
+            other => anyhow::bail!(
+                "invalid restart policy '{}': expected 'no', 'on-failure', or 'always'",
+                other
+            ),
+        }
+    }
+
     /// Returns `true` if a session exiting with `exit_code` should restart
     /// (assuming it was not explicitly stopped by the user or daemon shutdown).
     pub fn should_restart(self, exit_code: i32, stopped_explicitly: bool) -> bool {
@@ -121,6 +141,14 @@ mod tests {
         assert_eq!(RestartPolicy::backoff_duration(4), Duration::from_secs(16));
         assert_eq!(RestartPolicy::backoff_duration(5), Duration::from_secs(30));
         assert_eq!(RestartPolicy::backoff_duration(10), Duration::from_secs(30));
+        for policy in [
+            RestartPolicy::No,
+            RestartPolicy::OnFailure,
+            RestartPolicy::Always,
+        ] {
+            assert_eq!(RestartPolicy::parse_str(policy.as_str()).unwrap(), policy);
+        }
+        assert!(RestartPolicy::parse_str("invalid").is_err());
     }
 
     #[test]

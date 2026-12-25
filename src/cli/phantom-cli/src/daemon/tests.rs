@@ -2946,6 +2946,7 @@ read dummy
             "sandbox",
             None,
             true,
+            crate::healthcheck::RestartPolicy::No,
         )
         .expect("session 1 create must succeed");
 
@@ -2956,6 +2957,7 @@ read dummy
             "sandbox",
             None,
             true,
+            crate::healthcheck::RestartPolicy::No,
         )
         .expect("session 2 create must succeed on same slot");
 
@@ -2992,6 +2994,7 @@ read dummy
             "sandbox",
             None,
             true,
+            crate::healthcheck::RestartPolicy::No,
         );
         assert!(third_res.is_err(), "third create must be rejected");
         let err_msg = third_res.unwrap_err().to_string();
@@ -3130,6 +3133,7 @@ read dummy
             "sandbox",
             None,
             true,
+            crate::healthcheck::RestartPolicy::No,
         )
         .expect("session 2 create must succeed");
 
@@ -3141,6 +3145,7 @@ read dummy
             "sandbox",
             None,
             true,
+            crate::healthcheck::RestartPolicy::No,
         )
         .expect("session 1 create must succeed");
 

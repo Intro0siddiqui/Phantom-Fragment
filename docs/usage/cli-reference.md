@@ -81,7 +81,7 @@ phantom run sh -c 'uname -a'                 # no image: host fork-exec
 Named sandboxed fragment sessions keep running after the client disconnects and can be reattached or paused on demand. Sessions run inside a dedicated warm mother fragment with a daemon-owned PTY and a 64 KiB bounded ring buffer scrollback.
 
 ```bash
-phantom session create <image> [cmd...] --name <name> [-p profile] [--freeze-after <secs>] [--detach]
+phantom session create <image> [cmd...] --name <name> [-p profile] [--freeze-after <secs>] [--detach] [--restart <no|on-failure|always>]
 phantom session list
 phantom session attach <name>
 phantom session pause <name>
