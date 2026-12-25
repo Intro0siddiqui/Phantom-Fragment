@@ -609,10 +609,6 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
             libc::setsid();
             let _ = kernel_rs::tty_set_ctty(libc::STDIN_FILENO);
         }
-
-        // The profile name is a daemon-only carrier; it must not leak into the
-        // command's environment even if the daemon itself was started with it.
-        libc::unsetenv(c"PHANTOM_PROFILE".as_ptr());
     }
 
     if let Some(ref cwd) = request.cwd {
@@ -625,6 +621,12 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
     }
 
     for (key, val) in &request.env {
+        if matches!(
+            key.as_str(),
+            PROFILE_ENV | RESTART_POLICY_ENV | HEALTHCHECK_ENV | VOLUMES_ENV
+        ) {
+            continue;
+        }
         let (Ok(c_key), Ok(c_val)) = (CString::new(key.as_str()), CString::new(val.as_str()))
         else {
             kernel_rs::exit_raw(127);
@@ -632,6 +634,20 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
         // SAFETY: setenv(3) with valid NUL-terminated strings; overwrite = 1.
         unsafe {
             libc::setenv(c_key.as_ptr(), c_val.as_ptr(), 1);
+        }
+    }
+
+    // Daemon-only wire carriers must never leak into the command's environment,
+    // even if inherited from the daemon itself.
+    for reserved in [
+        c"PHANTOM_PROFILE",
+        c"PHANTOM_RESTART_POLICY",
+        c"PHANTOM_HEALTHCHECK",
+        c"PHANTOM_VOLUMES",
+    ] {
+        // SAFETY: unsetenv(3) with static NUL-terminated ASCII key.
+        unsafe {
+            libc::unsetenv(reserved.as_ptr());
         }
     }
 

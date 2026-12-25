@@ -188,7 +188,11 @@ pub fn mount_and_seal_devices(devices: &[ChildDeviceBind]) -> Result<(), &'stati
             .ok_or("empty device target")?;
 
         for seg in parents {
-            let _ = mkdirat(&dir_fd, seg.as_c_str(), Mode::from_bits_truncate(0o755));
+            if let Err(e) = mkdirat(&dir_fd, seg.as_c_str(), Mode::from_bits_truncate(0o755))
+                && e != nix::errno::Errno::EEXIST
+            {
+                return Err("mkdir device parent");
+            }
             dir_fd = openat(
                 &dir_fd,
                 seg.as_c_str(),
@@ -217,15 +221,29 @@ pub fn mount_and_seal_devices(devices: &[ChildDeviceBind]) -> Result<(), &'stati
             None::<&str>,
         )
         .map_err(|_| "bind mount device")?;
+        drop(target_fd);
 
         if dev.read_only {
-            let _ = mount(
-                None::<&str>,
-                proc_cstr,
-                None::<&str>,
-                MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
-                None::<&str>,
-            );
+            let mounted_fd = openat(
+                &dir_fd,
+                leaf.as_c_str(),
+                OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                Mode::empty(),
+            )
+            .map_err(|_| "reopen mounted device for read-only seal")?;
+            let sealed = kernel_rs::mount_setattr_rdonly(mounted_fd.as_raw_fd()).is_ok();
+            if !sealed {
+                let mut remount_buf = [0u8; 48];
+                let remount_target = format_proc_fd(mounted_fd.as_raw_fd(), &mut remount_buf)?;
+                mount(
+                    None::<&str>,
+                    remount_target,
+                    None::<&str>,
+                    MsFlags::MS_BIND | MsFlags::MS_REMOUNT | MsFlags::MS_RDONLY,
+                    None::<&str>,
+                )
+                .map_err(|_| "remount device read-only")?;
+            }
         }
     }
     Ok(())

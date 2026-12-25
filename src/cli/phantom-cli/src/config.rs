@@ -425,6 +425,11 @@ impl Config {
             if svc.image.trim().is_empty() {
                 anyhow::bail!("service '{}' must declare a non-empty image", name);
             }
+            if let Some(ref hc) = svc.healthcheck
+                && crate::healthcheck::split_probe_command(&hc.test).is_none()
+            {
+                anyhow::bail!("service '{}' has invalid healthcheck probe command", name);
+            }
             for raw in &svc.volumes {
                 crate::volume_spec::parse_volume_spec(raw, volumes_dir).with_context(|| {
                     format!("service '{}' has invalid volume spec '{}'", name, raw)

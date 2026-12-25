@@ -174,6 +174,75 @@ pub fn parse_volume_spec(raw: &str, volumes_dir: &Path) -> Result<VolumeMount> {
     }
 }
 
+/// Re-validates a `VolumeMount` received over an IPC boundary (such as
+/// `PHANTOM_VOLUMES`) so the warm daemon never trusts unvalidated client JSON.
+pub fn revalidate_volume_mount(vol: &VolumeMount, volumes_dir: &Path) -> Result<VolumeMount> {
+    if vol.target.to_string_lossy().contains('\0') || vol.source.to_string_lossy().contains('\0') {
+        bail!("volume mount paths must not contain NUL bytes");
+    }
+    if !vol.target.is_absolute() {
+        bail!(
+            "volume destination '{}' must be an absolute path",
+            vol.target.display()
+        );
+    }
+    if vol.target == Path::new("/") {
+        bail!("volume destination must not be '/'");
+    }
+    if vol.target.components().any(|c| c == Component::ParentDir) {
+        bail!(
+            "volume destination '{}' must not contain '..'",
+            vol.target.display()
+        );
+    }
+
+    if let Some(ref name) = vol.volume_name {
+        crate::commands::volume::validate_volume_name(name)?;
+        let vol_path = volumes_dir.join(name);
+        let meta = std::fs::symlink_metadata(&vol_path).with_context(|| {
+            format!("named volume '{name}' not found at {}", vol_path.display())
+        })?;
+        if meta.file_type().is_symlink() {
+            bail!("named volume '{name}' must not be a symlink");
+        }
+        if !meta.file_type().is_dir() {
+            bail!("named volume '{name}' must be a directory");
+        }
+        let canon_volumes_dir = std::fs::canonicalize(volumes_dir).with_context(|| {
+            format!(
+                "volumes directory '{}' does not exist",
+                volumes_dir.display()
+            )
+        })?;
+        let canonical = std::fs::canonicalize(&vol_path)
+            .with_context(|| format!("failed to resolve named volume '{name}'"))?;
+        if !canonical.starts_with(&canon_volumes_dir) || canonical == canon_volumes_dir {
+            bail!("named volume '{name}' escapes volumes directory");
+        }
+        Ok(VolumeMount {
+            source: canonical,
+            target: vol.target.clone(),
+            read_only: vol.read_only,
+            volume_name: Some(name.clone()),
+        })
+    } else {
+        if !vol.source.is_absolute() {
+            bail!(
+                "volume source '{}' must be an absolute path",
+                vol.source.display()
+            );
+        }
+        let canonical = std::fs::canonicalize(&vol.source)
+            .with_context(|| format!("volume source '{}' does not exist", vol.source.display()))?;
+        Ok(VolumeMount {
+            source: canonical,
+            target: vol.target.clone(),
+            read_only: vol.read_only,
+            volume_name: None,
+        })
+    }
+}
+
 /// Format `/proc/self/fd/<fd>\0` into a stack buffer (zero heap allocation,
 /// async-signal-safe).
 fn format_proc_fd(fd: i32, buf: &mut [u8; 48]) -> Result<&CStr, &'static str> {

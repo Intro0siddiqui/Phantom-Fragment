@@ -246,7 +246,16 @@ fn handle_session_exec(
     };
 
     let volumes: Vec<crate::volume_spec::VolumeMount> = match request.env.get(VOLUMES_ENV) {
-        Some(raw) => serde_json::from_str(raw).context("invalid PHANTOM_VOLUMES payload")?,
+        Some(raw) => {
+            let parsed: Vec<crate::volume_spec::VolumeMount> =
+                serde_json::from_str(raw).context("invalid PHANTOM_VOLUMES payload")?;
+            let volumes_dir = crate::config::PhantomPaths::new().volumes();
+            parsed
+                .iter()
+                .map(|v| crate::volume_spec::revalidate_volume_mount(v, &volumes_dir))
+                .collect::<Result<Vec<_>>>()
+                .context("invalid PHANTOM_VOLUMES mount entry")?
+        }
         None => Vec::new(),
     };
 
@@ -1014,7 +1023,11 @@ fn handle_session_sibling_exec(
     payload: &[u8],
     fds: &[RawFd],
 ) -> Result<()> {
-    let request = parse_exec_request(payload)?;
+    let mut request = parse_exec_request(payload)?;
+    request.env.remove(PROFILE_ENV);
+    request.env.remove(RESTART_POLICY_ENV);
+    request.env.remove(HEALTHCHECK_ENV);
+    request.env.remove(VOLUMES_ENV);
     let Some(ref session_name) = request.session else {
         return send_error(stream, "SessionExec request requires a target session name");
     };

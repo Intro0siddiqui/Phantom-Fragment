@@ -117,28 +117,34 @@ pub fn resolve_gpu_spec(spec: &str, cdi_dirs: &[PathBuf]) -> Result<GpuResolutio
 
     if !gpu_specs.is_empty() {
         let mut res = GpuResolution::default();
-        let mut matched_any = false;
+        let mut matched_reqs: std::collections::HashSet<&str> = std::collections::HashSet::new();
         for cdi in gpu_specs {
             for req in &requested_names {
                 if let Some(dev) = cdi.devices.iter().find(|d| d.name == *req) {
                     apply_edits(&mut res, cdi.container_edits.as_ref())?;
                     apply_edits(&mut res, dev.container_edits.as_ref())?;
-                    matched_any = true;
+                    matched_reqs.insert(req.as_str());
                 } else if req == "all" && !cdi.devices.is_empty() {
                     apply_edits(&mut res, cdi.container_edits.as_ref())?;
                     for dev in &cdi.devices {
                         apply_edits(&mut res, dev.container_edits.as_ref())?;
                     }
-                    matched_any = true;
+                    matched_reqs.insert(req.as_str());
                 }
             }
         }
-        if matched_any {
+        let missing: Vec<&str> = requested_names
+            .iter()
+            .map(String::as_str)
+            .filter(|req| !matched_reqs.contains(req))
+            .collect();
+        if missing.is_empty() && !matched_reqs.is_empty() {
             dedup_resolution(&mut res);
             return Ok(res);
         }
         bail!(
-            "CDI GPU specs found, but no device matched '--gpus {}'",
+            "CDI GPU specs found, but requested device(s) [{}] did not match '--gpus {}'",
+            missing.join(", "),
             trimmed
         );
     }
@@ -218,6 +224,9 @@ fn apply_edits(res: &mut GpuResolution, edits: Option<&CdiContainerEdits>) -> Re
 
     for entry in &edits.env {
         if let Some((k, v)) = entry.split_once('=') {
+            if k.is_empty() || k.starts_with("PHANTOM_") || k.contains('\0') || v.contains('\0') {
+                continue;
+            }
             res.env.insert(k.to_string(), v.to_string());
         }
     }
@@ -236,10 +245,18 @@ fn apply_edits(res: &mut GpuResolution, edits: Option<&CdiContainerEdits>) -> Re
     }
 
     for m in &edits.mounts {
+        if m.host_path.contains('\0') || m.container_path.contains('\0') {
+            bail!("CDI mount paths must not contain NUL bytes");
+        }
         let canonical = std::fs::canonicalize(&m.host_path)
             .with_context(|| format!("CDI mount source '{}' does not exist", m.host_path))?;
         let target = PathBuf::from(&m.container_path);
-        if !target.is_absolute() || target == Path::new("/") {
+        if !target.is_absolute()
+            || target == Path::new("/")
+            || target
+                .components()
+                .any(|c| c == std::path::Component::ParentDir)
+        {
             bail!("invalid CDI mount containerPath '{}'", m.container_path);
         }
         let read_only = m.options.iter().any(|o| o == "ro");
