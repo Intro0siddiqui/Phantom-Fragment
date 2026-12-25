@@ -149,15 +149,17 @@ maps, fresh `/dev`/`/tmp`/`/proc`, chroot with rootfs `PATH` resolution, `pdeath
    user/mount/PID/IPC/UTS namespaces (+ net ns when disabled), chroot, `/proc`,
    `/dev`, `/tmp`, then Landlock → caps → seccomp → `execve`. ~9–11 ms measured
    (2026-12-23, release, `alpine`).
-2. **Warm (`phantom run --warm <image> <cmd>`)** — Pre-sandboxed mother fragment
-   (`daemon/warm/`): sets up sandbox once at pool fill, then `fork` + `exec` per
-   request over Unix socket (`SCM_RIGHTS` FD handoff or client PTY). Profile bound at
-   pool creation (`PHANTOM_PROFILE`). Shared pool upper `layers/pool-<image>`.
-   ~7.1 ms measured (2026-12-23, pool of 1).
+2. **Warm (`phantom run --warm <image> <cmd>`)** — Single-use pre-sandboxed mother
+   fragments (`daemon/warm/`, `MotherPool`): sets up sandbox once at pool fill with
+   isolated per-run `layers/warm-<image>-<daemon>-<seq>` overlays and cgroups, then
+   `fork` + `exec` per request over Unix socket (`SCM_RIGHTS` FD handoff or client PTY)
+   with async replenishment and transparent `POOL_BUSY_MARKER` cold fallback. Profile
+   bound at pool creation (`PHANTOM_PROFILE`). ~6.4–7.1 ms measured (pool of 1).
 3. **Sessions (`phantom session ...`)** — Not a start tier; persistence across
    disconnects:
    - Rung 1: live + `attach` (64 KiB PTY scrollback, per-session mother parallelism
-     up to `--max-sessions`, default 16).
+     up to `--max-sessions`, default 16) + optional `--restart <no|on-failure|always>`
+     auto-restart supervision (1s–30s backoff, 5-attempt cap, 60s healthy reset).
    - Rung 1.5: `pause`/`unpause` via cgroups v2 `cgroup.freeze` (read-back verified).
    - Rung 2: rootless zero-CRIU `checkpoint`/`restore`/`compact` (`checkpoint-rs`,
      Linux x86_64 kernel 5.6+, trusted-input bundles).
@@ -165,8 +167,9 @@ maps, fresh `/dev`/`/tmp`/`/proc`, chroot with rootfs `PATH` resolution, `pdeath
 Rules:
 - Resume is **not** a start tier.
 - A live/frozen session is **not** a snapshot; only a checkpoint bundle survives reboot.
-- `--zygote` is a pre-fork spawn accelerator with **no** security stack — never describe
-  it as frozen-state activation or resume.
+- `--zygote` was retired from `phantom-cli` (`src/core/zygote-rs` remains only for
+  `execution-rs`); it is a pre-fork spawn accelerator with **no** security stack — never
+  describe it as frozen-state activation or resume.
 - See `docs/architecture/components/warm-exec-v2.md`,
   `docs/architecture/components/checkpoint-restore-v1.md`, and
   `docs/CONFIGURATION_GUIDE.md` for canonical details.

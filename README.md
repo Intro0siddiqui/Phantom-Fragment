@@ -91,6 +91,11 @@ phantom run --memory 256 --cpus 1 --pids-limit 64 alpine sh
 # Bind mount a volume and publish a port
 phantom run --volume ./data:/data:rw --network --publish 8080:80/tcp alpine sh
 
+# Warm pool & supervised detached session with auto-restart
+phantom warm create alpine 2
+phantom run --warm alpine true
+phantom session create alpine --name worker --detach --restart on-failure -- sh -c 'sleep 60'
+
 # Search Docker Hub & build from a Fragmentfile
 phantom search ubuntu
 phantom build -t my-image:latest .

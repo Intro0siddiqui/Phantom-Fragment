@@ -11,6 +11,17 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 ## [Unreleased]
 
 ### Added
+- **Single-use warm mothers & `MotherPool`** (`7f9af74f`, 2026-12-25): replaced shared
+  `layers/pool-<image>` warm mother reuse with O(1) exclusive checkout, per-run isolated
+  `layers/warm-<image>-<daemon>-<seq>` overlays and `phantom_warm_mother_<daemon>_<seq>`
+  cgroups, async background replenishment with failure backoff, and transparent
+  `POOL_BUSY_MARKER` cold fallback without purging healthy daemons.
+- **Session auto-restart supervision & `--restart` CLI flag** (`7f9af74f`, `f5acbace`, 2026-12-25):
+  added `phantom session create --restart <no|on-failure|always>` (default `no`),
+  `PHANTOM_RESTART_POLICY` wire carrier (stripped before child exec), bounded exponential
+  backoff (`1s–30s`, 5-attempt cap, 60s healthy uptime reset), `stop_requested` suppression
+  on explicit `phantom session kill` or daemon shutdown, and a `RESTART` column in
+  `phantom session list`.
 - **Standalone Zig eBPF-LSM helper** (`871b60a`, 2026-12-25): Added zero-`libbpf`/zero-`vmlinux.h`
   Zig `0.17.1` + freestanding C helper in `src/security/bpf-lsm/bpf-lsm-zig/`
   (`phantom-bpf-helper` + `phantom_lsm.bpf.o`).
@@ -32,12 +43,12 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
     upper layer to `~/.phantom/checkpoints/<name>/`, with incremental deltas (`--parent`),
     `--tree` support, and sandbox re-confinement on restore. Linux x86_64, kernel 5.6+;
     bundles are trusted input; restore latency unmeasured on this host.
-- **Volumes, port publishing, healthchecks (Beta)**: `-v/--volume src:dst[:ro|:rw]` bind mounts
-  and named volumes (not supported with `--warm`/`--zygote`), `-p/--publish
+- **Volumes, port publishing, healthchecks**: `-v/--volume src:dst[:ro|:rw]` bind mounts
+  and named volumes (not supported with `--warm`), `-p/--publish
   host_port:guest_port[/tcp|/udp]` forwarding, healthcheck + restart policies
-  (`No`/`OnFailure`/`Always` with backoff) from profile/`[services.*]` config enforced in the
-  session loop, and `[services.*]` validation + `depends_on` ordering (no services up/down
-  command yet).
+  (`no`/`on-failure`/`always` with backoff via `phantom session create --restart` and
+  profile/`[services.*]` config) enforced in the session loop, and `[services.*]`
+  validation + `depends_on` ordering (no services up/down command yet).
 - **Per-fragment isolated storage** (three tiers; see `docs/architecture/components/warm-exec-v2.md`):
   - Ephemeral cold-run tier: normal cold runs use a per-run upper (`layers/run-<ts>`,
     `LayerKind::Tmpfs`), capped by the new `--upper-size` flag (default `512` MiB,
@@ -56,6 +67,13 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
   - Measured on this host (release build, `alpine` cached): cold start ~5.9 ms median
     (40 samples), warm start ~6.1 ms, overlay mount + umount ~0.12 ms (100 iters);
     `--upper-size 1` verified to cap the run upper (`dd` stops at ~1 MB).
+
+### Changed / Removed
+- **Retired `--zygote` CLI flag** (`7f9af74f`, 2026-12-25): removed `--zygote` from
+  `phantom run` and `phantom warm create` and dropped the direct `zygote-rs` dependency
+  from `phantom-cli` (`src/core/zygote-rs` remains in the workspace for `execution-rs`).
+- **Short-flag disambiguation** (`f1ee7367`, 2026-12-25): resolved `-p` collision on
+  `phantom run` (`-p` = `--publish`, `-P` = `--profile`) and added `cli_debug_assert` test.
 
 ### Fixed
 - **12 Medium audit findings** (`871b60a`, 2026-12-25):

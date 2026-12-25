@@ -1,6 +1,6 @@
 # CLI Reference
 
-Status: verified against `24ad3795`. `phantom <command> --help` is authoritative — this page documents the full command surface, feature gating, and non-obvious behavior.
+Status: verified against `f5acbace`. `phantom <command> --help` is authoritative — this page documents the full command surface, feature gating, and non-obvious behavior.
 
 ## Commands
 
@@ -94,12 +94,12 @@ phantom session compact <name>
 
 | Subcommand | Purpose |
 |---|---|
-| `create` | Start a named session inside a warm pool slot. `--detach` runs in the background; `--freeze-after <secs>` sets idle auto-freeze duration (requires writable cgroup v2 freezer) |
-| `list` | List active sessions (`running`, `detached`, `frozen`), command PID, and daemon PID; reaps dead records |
+| `create` | Start a named session inside a warm pool slot. `--detach` runs in the background; `--freeze-after <secs>` sets idle auto-freeze duration (requires writable cgroup v2 freezer); `--restart <no\|on-failure\|always>` enables auto-restart supervision (default `no`; 1s–30s backoff, 5-attempt cap, 60s healthy reset) |
+| `list` | List active sessions (`running`, `detached`, `frozen`), command PID, daemon PID, and `RESTART` policy/count (`no`, `on-failure (N)`, `always (N)`); reaps dead records |
 | `attach` | Connect to an active session, replaying up to 64 KiB of recent PTY output before streaming live stdio |
 | `pause` | Freeze a detached session's cgroup (`cgroup.freeze = 1`). Refused if attached; idempotent if already paused |
 | `unpause` | Thaw a frozen session's cgroup (`cgroup.freeze = 0`). Idempotent if already thawed |
-| `kill` | Terminate the session command, release the pool slot, and delete the session record |
+| `kill` | Suppress auto-restart, terminate the session command, release the pool slot, and delete the session record |
 | `checkpoint` | Dump process state (tree, memory, FDs, session upper layer) to `~/.phantom/checkpoints/<name>/` — rootless, zero-CRIU. `--leave-running` keeps the original alive; `--parent <bundle>` writes an incremental delta; `--tree` checkpoints the descendant fork tree |
 | `restore` | Restore a checkpointed session into a re-confined sandbox. `--user-pid-ns`/`--preserve-pid` restore into a fresh rootless PID namespace; `--tree` restores a `--tree` bundle |
 | `compact` | Compact an incremental checkpoint delta chain into a standalone bundle |
@@ -136,6 +136,7 @@ Rebuild with `--features full` (or the individual feature) to enable:
 ## Environment
 
 - `PHANTOM_PROFILE` — carries the requested profile to the warm daemon (stripped before exec).
+- `PHANTOM_RESTART_POLICY` — carries the requested session restart policy (`no`, `on-failure`, `always`) to the warm daemon (stripped before exec).
 - `PHANTOM_CONFIG` — overrides default config file discovery.
 - `PHANTOM_LOG_JSON` — set to `1` or `true` for JSON-formatted log lines.
 - `HOME` — preserved across `sudo -E` re-exec when elevated privileges are requested.

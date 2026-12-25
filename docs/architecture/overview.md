@@ -1,6 +1,6 @@
 # Technical Overview
 
-Status: index. Last verified against `24ad3795` (2026-12-24). License: `GPL-2.0-or-later`.
+Status: index. Last verified against `f5acbace` (2026-12-25). License: `GPL-2.0-or-later`.
 
 This page is a map, not a specification. Each claim below has a document behind it; if
 the two disagree, the component document is correct and this page is stale.
@@ -33,7 +33,7 @@ seccomp, `execve`); the image puller and store are built only inside `pull()`.
 ```text
 phantom run <image> <cmd>
 ├── --wasm / *.wasm   -> Wasmtime via execution-rs (optional Cargo feature `wasm`)
-├── --warm            -> warm daemon -> mother fragment -> fork + exec
+├── --warm            -> warm daemon -> single-use mother fragment (replenished async) -> fork + exec
 ├── --root            -> native engine as true host root (needs sudo; skips CLONE_NEWUSER)
 └── default           -> native engine (sole container engine: namespaces + overlayfs
                          + Landlock + caps + seccomp + optional delegated cgroup v2)
@@ -42,7 +42,7 @@ phantom build
 └── RUN instructions  -> native Linux namespaces via src/tools/phantom-build/src/sandbox.rs
 
 phantom session <subcommand>
-├── create|attach|pause|unpause|kill -> warm daemon -> dedicated session mother (pty + cgroup)
+├── create|attach|pause|unpause|kill -> warm daemon -> dedicated session mother (pty + cgroup + optional --restart)
 └── checkpoint|restore|compact       -> rootless zero-CRIU bundle in ~/.phantom/checkpoints/<name>/
 ```
 

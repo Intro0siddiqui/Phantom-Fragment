@@ -2,7 +2,7 @@
 
 > **Status: implemented.** This document describes the current warm daemon, session, and
 > storage architecture as implemented in `src/cli/phantom-cli/src/daemon/warm/`
-> (verified at commit `24ad3795`). Earlier pre-Phase-1 defect prose and superseded
+> (verified at commit `f5acbace`). Earlier pre-Phase-1 defect prose and superseded
 > roadmaps have been condensed into the historical defect table at the end.
 
 ## What warm is
@@ -46,10 +46,11 @@ tier. Three rungs, increasing cost and capability:
    re-applies sandbox confinement on restore. Linux x86_64, kernel 5.6+; bundles are
    trusted input. See [`checkpoint-restore-v1.md`](./checkpoint-restore-v1.md).
 
-`--zygote` (`src/core/zygote-rs`) is **not** resume and **not** a sandbox: it is a
-historical Zig pre-fork spawn accelerator (`CLONE_NEWNS` + bind-mounted rootfs +
-`pivot_root` only; no user/PID/net namespace, no seccomp, no Landlock, no capability
-drop) and is skipped whenever a security policy is requested.
+`--zygote` has been **retired** from `phantom run` and `phantom warm create` (and the
+direct `zygote-rs` dependency dropped from `phantom-cli`). `src/core/zygote-rs` remains
+in the workspace only for `execution-rs`; it is a pre-fork spawn accelerator
+(`CLONE_NEWNS` + bind-mounted rootfs + `pivot_root` only, with no security stack) and
+is never resume or a sandbox.
 
 ## Session state machine
 
@@ -57,7 +58,8 @@ drop) and is skipped whenever a security policy is requested.
 create ──► Running ──detach──► Detached ──idle/pause──► Frozen
              ▲                    ▲                        │
              └──── attach ────────┴────── unpause ─────────┘
-any ── command exits ──► Dead (reaped)
+any ── command exits (policy=no or stop_requested or cap hit) ──► Dead (reaped)
+any ── command exits (on-failure / always, backoff 1s..30s)   ──► Respawned
 attached ── pause refused ("cannot pause attached session: detach first")
 ```
 
@@ -73,8 +75,13 @@ Every fragment writes through its own overlay upper; the image rootfs is never m
 3. **Persistent session tier**: per-session on-disk `layers/session-<name>`
    (`LayerKind::Disk`), visible at `~/.phantom/layers/session-<name>/upper` while alive,
    removed on `session kill`, natural exit, startup reconcile, and `WarmDaemon::Drop`.
-4. **Warm pool tier**: shared sandbox upper `layers/pool-<image>` across commands in
-   the pool (sessions are isolated exceptions).
+4. **Single-use warm pool tier**: each pre-sandboxed mother in `MotherPool` gets its
+   own isolated per-run overlay `layers/warm-<image>-<daemon>-<seq>` and cgroup
+   `phantom_warm_mother_<daemon>_<seq>`. A mother serves exactly one `phantom run --warm`
+   request, then exits and tears down its layer while an async replenisher spawns a
+   fresh replacement (with exponential backoff on failure). If all slots are busy or
+   replenishing, the daemon returns `POOL_BUSY_MARKER` and the client transparently
+   falls back to a cold start without purging healthy daemons.
 
 **Fail closed.** If the overlay cannot be mounted, the fragment fails instead of
 falling back to a shared rootfs.
@@ -85,7 +92,7 @@ falling back to a shared rootfs.
 src/cli/phantom-cli/src/daemon/warm/
 ├── mod.rs         # Public re-exports, imports, unit tests
 ├── protocol.rs    # #![deny(unsafe_code)] Wire format, framing, SCM_RIGHTS FD passing
-├── state.rs       # DaemonState, SessionEntry, ring buffer, pool lifecycle
+├── state.rs       # DaemonState, MotherPool (O(1) checkout + async replenish), SessionEntry, ring buffer
 ├── handlers.rs    # Client dispatch, BorrowedFdsGuard, SessionExec forwarding
 ├── mother.rs      # Pre-sandboxed mother loop, fork/exec, sibling SessionExec, reaping
 ├── relay_loop.rs  # mother_waiter_loop, sandboxed session_healthcheck_loop
@@ -110,7 +117,9 @@ Binary header (`HEADER_SIZE = 10` bytes, little-endian):
 - `PROTOCOL_VERSION`: `2`
 - `MAX_MESSAGE_SIZE`: `1 MiB` (`1024 * 1024`), validated before payload allocation
 - `PROFILE_ENV`: `"PHANTOM_PROFILE"` (reserved env carrier stripped before child exec)
+- `RESTART_POLICY_ENV`: `"PHANTOM_RESTART_POLICY"` (reserved env carrier for session `--restart`, stripped before child exec)
 - `PROFILE_MISMATCH_MARKER`: `"warm profile mismatch:"` (fatal on client; no cold fallback)
+- `POOL_BUSY_MARKER`: signals the client to fall back cleanly to a cold run when all mother slots are replenishing
 
 | Code | `MessageType` | Direction / Role |
 |---|---|---|
@@ -170,6 +179,22 @@ Binary header (`HEADER_SIZE = 10` bytes, little-endian):
   checks `should_signal_mother_pid(daemon_running, current_mother_pid, expected_mother_pid)`
   before sending `SIGTERM`, preventing stale signals if the daemon is shutting down or
   the session entry was removed or replaced.
+
+### Session auto-restart supervision (`relay_loop.rs`, `healthcheck.rs`)
+
+- `phantom session create --restart <no|on-failure|always>` (default `no`) sends
+  `PHANTOM_RESTART_POLICY` on `ExecRequest.env` when non-default. `handle_session_exec`
+  parses it into `SessionMeta.restart_policy` / `ActiveSession.restart_policy` and
+  strips it (alongside `PHANTOM_PROFILE`) before child execution.
+- On primary process exit, `mother_waiter_loop` checks `RestartPolicy::should_restart`.
+  Respawns use bounded exponential backoff (`1s, 2s, 4s, 8s, 16s, 30s`;
+  `RESTART_BACKOFF_CAP_SECS = 30`), a 5-attempt cap (`MAX_RESTART_ATTEMPTS = 5`), and
+  reset the counter after 60 s of healthy uptime (`HEALTHY_RESET_SECS = 60`).
+- Respawned instances reuse the session's on-disk layer (`layers/session-<name>`) and
+  preserve the 64 KiB PTY ring buffer.
+- Explicit `phantom session kill` or daemon shutdown (`SIGTERM`/`SIGKILL`) sets
+  `stop_requested = true` both in memory and in `SessionMeta` on disk to suppress
+  respawn.
 
 ### Port forwarding caps (`port_forward.rs`)
 
