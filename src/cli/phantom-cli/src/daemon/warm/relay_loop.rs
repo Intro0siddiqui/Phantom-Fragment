@@ -132,6 +132,7 @@ fn spawn_session_instance(
     state: &Arc<DaemonState>,
     session_name: &str,
     launch_spec: &crate::session::SessionLaunchSpec,
+    volumes: &[crate::volume_spec::VolumeMount],
     generation: u32,
 ) -> Result<RespawnedSession> {
     let pty =
@@ -188,6 +189,7 @@ fn spawn_session_instance(
     env.remove(PROFILE_ENV);
     env.remove(RESTART_POLICY_ENV);
     env.remove(HEALTHCHECK_ENV);
+    env.remove(VOLUMES_ENV);
     env.insert("PHANTOM_WARM".to_string(), "1".to_string());
     env.insert("PHANTOM_DAEMON_ID".to_string(), state.daemon_id.to_string());
     let rootfs_str = state.config.rootfs_path.to_string_lossy();
@@ -212,11 +214,12 @@ fn spawn_session_instance(
         state.daemon_id, session_name, generation
     );
     let session_layer = crate::layer::session_layer_dir(&state.config.layers_path, session_name);
-    let (mother_pid, mother_stream, mother_cgroup) = spawn_mother_process(
+    let (mother_pid, mother_stream, mother_cgroup) = spawn_mother_process_with_volumes(
         &state.config,
         &session_cgroup_name,
         None,
         Some((session_layer, LayerKind::Disk)),
+        volumes,
     )?;
     let mut mother_guard = MotherGuard {
         pid: Some(mother_pid),
@@ -495,6 +498,7 @@ pub(super) fn mother_waiter_loop(
                     session.started_at,
                     Arc::clone(&session.ring_buffer),
                     session.healthcheck.clone(),
+                    session.volumes.clone(),
                 )
             })
         };
@@ -514,6 +518,7 @@ pub(super) fn mother_waiter_loop(
             started_at,
             ring_buffer,
             healthcheck,
+            session_volumes,
         )) = snapshot
         else {
             break exit_code;
@@ -589,7 +594,13 @@ pub(super) fn mother_waiter_loop(
         }
 
         generation = generation.wrapping_add(1);
-        let mut respawned = match spawn_session_instance(&state, &session_name, &spec, generation) {
+        let mut respawned = match spawn_session_instance(
+            &state,
+            &session_name,
+            &spec,
+            &session_volumes,
+            generation,
+        ) {
             Ok(r) => r,
             Err(e) => {
                 log::warn!(

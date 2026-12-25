@@ -19,7 +19,9 @@ This guide covers what actually transfers. Several Docker features have **no equ
 | `docker run --read-only` | `phantom run --profile hardened` | read-only rootfs, no network, tighter seccomp |
 | `docker run -m / --cpus / --pids-limit` | `phantom run --memory <mib> --cpus <n> --pids-limit <n>` | cgroup v2 limits (`0` disables a cap) |
 | `docker run -p host:guest` | `phantom run -p host_port:guest_port[/tcp\|/udp]` | TCP/UDP proxy into the fragment netns |
-| `docker run -v src:dst` | `phantom run --volume src:dst[:ro\|:rw]` | bind mounts and named volumes (not with `--warm`) |
+| `docker run -v src:dst` | `phantom run -v src:dst[:ro\|:rw]` / `phantom session create -v ...` | bind mounts and named volumes on cold runs, sessions, and `phantom services` (not with `run --warm`) |
+| `docker run --device /dev/...` | `phantom run --device /dev/src[:/dev/dst][:rwm]` | safe host char/block device passthrough on cold runs (fails closed with `--warm`) |
+| `docker run --gpus all` | `phantom run --gpus all` / `device=0` / `nvidia.com/gpu=all` | CDI spec resolution (`/etc/cdi`, `/var/run/cdi`) with `/dev/dri` fallback for `all` (fails closed with `--warm`) |
 | `docker ps` | `phantom list` | registry-backed, not a live process list |
 | `docker rm` | `phantom destroy` | removes registry entry |
 | `docker logs` | `phantom logs` | reads `~/.phantom/logs/<name>.log` |
@@ -37,7 +39,6 @@ This guide covers what actually transfers. Several Docker features have **no equ
 | `docker save` / `load` | no image export/import |
 | `--privileged`, `--cap-add` | no capability *addition*; the runtime only drops |
 | custom networks / DNS discovery | no bridge/ipvlan/macvlan lifecycle, no container-to-container name resolution |
-| GPU/device passthrough (`--gpus`, `--device`) | not supported |
 
 ## Dockerfile → Fragmentfile
 
@@ -73,7 +74,7 @@ phantom services status -f phantom.toml
 phantom services down -f phantom.toml
 ```
 
-`phantom services up` launches each service in `depends_on` topological order as a detached warm session with its configured `env`, `healthcheck`, and `restart` policy (rolling back on failure), and `down` tears them down in reverse order. Warm-session services currently fail closed on per-service `volumes` and `ports` (use `phantom run -v`/`-p` for those), and there is no custom bridge/DNS service discovery between fragments yet.
+`phantom services up` launches each service in `depends_on` topological order as a detached warm session with its configured `env`, `healthcheck`, and `restart` policy (rolling back on failure), and `down` tears them down in reverse order. Warm-session services mount per-service `volumes` (persisted across automatic restarts) and currently fail closed on per-service `ports` (use `phantom run -p` for port publishing); there is no custom bridge/DNS service discovery between fragments yet.
 
 ## Benchmarks
 

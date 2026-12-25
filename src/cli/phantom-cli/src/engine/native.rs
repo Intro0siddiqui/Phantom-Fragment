@@ -91,6 +91,8 @@ pub(crate) struct NativeSpec {
     pub(crate) resolv_conf: Option<PathBuf>,
     /// User-requested bind mounts and named volumes (`--volume src:dst[:ro|:rw]`).
     pub(crate) volumes: Vec<crate::volume_spec::VolumeMount>,
+    /// User-requested host device nodes (`--device` and `--gpus` / CDI).
+    pub(crate) devices: Vec<crate::device_spec::DeviceMount>,
     /// Run as real host root (`--root`) without `CLONE_NEWUSER`.
     pub(crate) privileged_root: bool,
     /// Per-fragment cgroup v2 resource limits (memory, CPU, PIDs).
@@ -160,6 +162,8 @@ struct RootSetup {
     resolv: Option<(CString, CString)>,
     /// User-requested bind mounts pre-resolved against `root`.
     binds: Vec<crate::volume_spec::ChildBindMount>,
+    /// User-requested device bind mounts pre-resolved against `root`.
+    devices: Vec<crate::device_spec::ChildDeviceBind>,
 }
 
 impl RootSetup {
@@ -211,6 +215,14 @@ impl RootSetup {
                 .map(|v| {
                     v.to_child_bind(root)
                         .map_err(|e| NativeFailure::Fatal(format!("prepare volume mount: {e}")))
+                })
+                .collect::<std::result::Result<Vec<_>, NativeFailure>>()?,
+            devices: spec
+                .devices
+                .iter()
+                .map(|d| {
+                    d.to_child_bind(root)
+                        .map_err(|e| NativeFailure::Fatal(format!("prepare device mount: {e}")))
                 })
                 .collect::<std::result::Result<Vec<_>, NativeFailure>>()?,
         })
@@ -798,6 +810,9 @@ fn run_reaper(
     // Apply user bind mounts / named volumes before sealing the rootfs read-only
     // so mount-point creation succeeds even under read-only profiles.
     if let Err(step) = crate::volume_spec::mount_and_seal_binds(&setup.binds) {
+        report(report_fd, b'F', step);
+    }
+    if let Err(step) = crate::device_spec::mount_and_seal_devices(&setup.devices) {
         report(report_fd, b'F', step);
     }
 

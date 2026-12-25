@@ -11,6 +11,10 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 ## [Unreleased]
 
 ### Added
+- **Session & service volumes, `--device`, and `--gpus` (CDI + `/dev/dri`)** (2026-12-25):
+  - Added `-v/--volume` to `phantom session create` and lifted the volume block in `phantom services up` via `PHANTOM_VOLUMES` wire carrier (stripped before exec), `MotherSetup` bind mounts before `chroot` + Landlock, and volume persistence across automatic session respawns.
+  - Added safe-Rust `--device <host>[:<container>][:<rwm>]` passthrough (`device_spec.rs`, `#![deny(unsafe_code)]`) for cold `phantom run` (verifies `/dev/` char/block nodes, symlink-safe target creation, fails closed with `--warm`).
+  - Added safe-Rust `--gpus <all|device=...|vendor/class=name>` passthrough (`cdi.rs`, `#![deny(unsafe_code)]`) parsing standard CDI JSON specs (`/etc/cdi`, `/var/run/cdi`) with `/dev/dri` fallback for `all` (fails closed with `--warm`).
 - **Standalone `phantom pull` command** (2026-12-25): added `phantom pull <image> [--verify] [-f/--force]`
   as a direct CLI wrapper around `image-puller` to pre-fetch or refresh cached rootfs images
   without starting a fragment.

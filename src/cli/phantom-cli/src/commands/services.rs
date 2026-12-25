@@ -107,13 +107,6 @@ pub(crate) fn service_session_name(project: &str, service: &str) -> Result<Strin
 }
 
 pub(crate) fn check_service_runtime_support(name: &str, svc: &ServiceConfig) -> Result<()> {
-    if !svc.volumes.is_empty() {
-        anyhow::bail!(
-            "service '{}' declares volumes ({}), which are not yet supported on warm-session services; use `phantom run --volume` for cold volume mounts",
-            name,
-            svc.volumes.join(", ")
-        );
-    }
     if !svc.ports.is_empty() {
         anyhow::bail!(
             "service '{}' declares ports ({}), which are not yet supported on warm-session services; use `phantom run -p` or `network = true`",
@@ -189,7 +182,7 @@ async fn up(
             let svc = &cfg.services[svc_name];
             let profile = svc.profile.as_deref().unwrap_or("sandbox");
             println!(
-                "  {}. {} -> session '{}' (image={}, profile={}, restart={}, env={}, healthcheck={})",
+                "  {}. {} -> session '{}' (image={}, profile={}, restart={}, env={}, volumes={}, healthcheck={})",
                 idx + 1,
                 svc_name,
                 sess_name,
@@ -197,6 +190,7 @@ async fn up(
                 profile,
                 svc.restart.as_str(),
                 svc.env.len(),
+                svc.volumes.len(),
                 svc.healthcheck.is_some()
             );
         }
@@ -249,6 +243,7 @@ async fn up(
             restart: svc.restart,
             env: &svc.env,
             healthcheck: svc.healthcheck.as_ref(),
+            volumes: &svc.volumes,
         };
 
         if let Err(e) = session::create_with_options(&opts) {
@@ -407,14 +402,13 @@ mod tests {
     }
 
     #[test]
-    fn runtime_support_fails_closed_on_volumes_and_ports() {
+    fn runtime_support_allows_volumes_and_fails_closed_on_ports() {
         let mut svc = sample_service();
         assert!(check_service_runtime_support("api", &svc).is_ok());
 
         svc.volumes.push("./data:/data:rw".to_string());
-        assert!(check_service_runtime_support("api", &svc).is_err());
+        assert!(check_service_runtime_support("api", &svc).is_ok());
 
-        svc.volumes.clear();
         svc.ports.push("8080:80/tcp".to_string());
         assert!(check_service_runtime_support("api", &svc).is_err());
     }

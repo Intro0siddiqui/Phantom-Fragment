@@ -35,6 +35,8 @@ struct MotherSetup {
     gid_map: CString,
     /// Highest capability number, read before the chroot hides procfs.
     last_cap: libc::c_int,
+    /// User-requested bind mounts and named volumes pre-resolved against `root_host`.
+    binds: Vec<crate::volume_spec::ChildBindMount>,
 }
 
 impl MotherSetup {
@@ -48,6 +50,7 @@ impl MotherSetup {
         config: &DaemonConfig,
         cgroup_name: &str,
         layer: Option<(PathBuf, LayerKind)>,
+        volumes: &[crate::volume_spec::VolumeMount],
     ) -> Result<(Self, Option<CgroupManager>)> {
         let policy = resolve_child_policy(&config.security_profile)?;
 
@@ -102,6 +105,14 @@ impl MotherSetup {
             .and_then(|s| s.trim().parse::<libc::c_int>().ok())
             .unwrap_or(63);
 
+        let binds = volumes
+            .iter()
+            .map(|v| {
+                v.to_child_bind(&root_host)
+                    .context("prepare session volume mount")
+            })
+            .collect::<Result<Vec<_>>>()?;
+
         Ok((
             Self {
                 policy,
@@ -115,6 +126,7 @@ impl MotherSetup {
                 gid_map: CString::new(format!("{} {} 1", gid, gid))
                     .expect("generated gid map cannot contain a NUL byte"),
                 last_cap,
+                binds,
             },
             cgroup_manager,
         ))
@@ -305,6 +317,16 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
     // returns quickly when the image already has them.
     for dir in ["proc", "tmp", "run", "var/tmp", "dev/shm"] {
         let _ = fs::create_dir_all(setup.root_host.join(dir));
+    }
+
+    // Apply user bind mounts / named volumes before sealing the rootfs read-only
+    // so mount-point creation succeeds even under read-only profiles.
+    if let Err(step) = crate::volume_spec::mount_and_seal_binds(&setup.binds) {
+        anyhow::bail!(
+            "warm mother: {} failed: {}",
+            step,
+            std::io::Error::last_os_error()
+        );
     }
 
     // A read-only profile got the image bind-mounted read-only. Sealing must
@@ -963,7 +985,17 @@ pub(super) fn spawn_mother_process(
     listener_fd: Option<RawFd>,
     layer: Option<(PathBuf, LayerKind)>,
 ) -> Result<(Pid, UnixStream, Option<CgroupManager>)> {
-    let (mother_setup, mother_cgroup) = MotherSetup::prepare(config, cgroup_name, layer)?;
+    spawn_mother_process_with_volumes(config, cgroup_name, listener_fd, layer, &[])
+}
+
+pub(super) fn spawn_mother_process_with_volumes(
+    config: &DaemonConfig,
+    cgroup_name: &str,
+    listener_fd: Option<RawFd>,
+    layer: Option<(PathBuf, LayerKind)>,
+    volumes: &[crate::volume_spec::VolumeMount],
+) -> Result<(Pid, UnixStream, Option<CgroupManager>)> {
+    let (mother_setup, mother_cgroup) = MotherSetup::prepare(config, cgroup_name, layer, volumes)?;
 
     let (daemon_sock, mother_sock) =
         UnixStream::pair().context("Failed to create daemon↔mother socketpair")?;

@@ -61,6 +61,7 @@ pub struct ActiveSession {
     pub mother_writer: Option<Arc<Mutex<UnixStream>>>,
     pub session_exec_pending: Arc<Mutex<HashMap<u64, std::sync::mpsc::SyncSender<ExecResponse>>>>,
     pub session_exec_next_id: Arc<AtomicU64>,
+    pub volumes: Vec<crate::volume_spec::VolumeMount>,
     pub healthcheck: Option<crate::healthcheck::HealthcheckConfig>,
     pub restart_policy: crate::healthcheck::RestartPolicy,
     pub restart_count: u32,

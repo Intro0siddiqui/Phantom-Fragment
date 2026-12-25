@@ -29,6 +29,10 @@ pub const RESTART_POLICY_ENV: &str = "PHANTOM_RESTART_POLICY";
 /// the child process.
 pub const HEALTHCHECK_ENV: &str = "PHANTOM_HEALTHCHECK";
 
+/// Reserved environment variable that carries JSON-serialized session
+/// `Vec<VolumeMount>` over the v1 wire format. Stripped before child exec.
+pub const VOLUMES_ENV: &str = "PHANTOM_VOLUMES";
+
 /// Marker prefix for a pool/profile mismatch in an error response.
 ///
 /// The client must treat this as fatal instead of falling back to cold: a

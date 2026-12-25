@@ -110,6 +110,14 @@ pub struct RunArgs {
     #[arg(short = 'v', long = "volume")]
     pub volumes: Vec<String>,
 
+    /// Pass through a host device node into the fragment (/dev/src[:/dev/dst][:rwm])
+    #[arg(long = "device")]
+    pub devices: Vec<String>,
+
+    /// Expose host GPUs via CDI specs or /dev/dri fallback (e.g. all, device=0, nvidia.com/gpu=all)
+    #[arg(long = "gpus")]
+    pub gpus: Option<String>,
+
     /// Publish a host port to the fragment (host_port:guest_port[/tcp|/udp] or host_ip:host_port:guest_port[/tcp|/udp])
     #[arg(short = 'p', long = "publish")]
     pub publish: Vec<String>,
@@ -208,6 +216,8 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         verify,
         network,
         volumes,
+        devices,
+        gpus,
         publish,
         root,
         upper_size,
@@ -225,10 +235,31 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
     if !volumes.is_empty() && warm {
         anyhow::bail!("--volume is not supported with --warm; re-run without --warm");
     }
-    let parsed_volumes: Vec<crate::volume_spec::VolumeMount> = volumes
+    if !devices.is_empty() && warm {
+        anyhow::bail!("--device is not supported with --warm; re-run without --warm");
+    }
+    if gpus.is_some() && warm {
+        anyhow::bail!("--gpus is not supported with --warm; re-run without --warm");
+    }
+    let mut parsed_volumes: Vec<crate::volume_spec::VolumeMount> = volumes
         .iter()
         .map(|raw| crate::volume_spec::parse_volume_spec(raw, &paths.volumes()))
         .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut parsed_devices: Vec<crate::device_spec::DeviceMount> = devices
+        .iter()
+        .map(|raw| crate::device_spec::parse_device_spec(raw))
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let mut gpu_env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    if let Some(ref gpu_spec) = gpus {
+        let cdi_dirs: Vec<PathBuf> = crate::cdi::DEFAULT_CDI_DIRS
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let resolved = crate::cdi::resolve_gpu_spec(gpu_spec, &cdi_dirs)?;
+        parsed_devices.extend(resolved.devices);
+        parsed_volumes.extend(resolved.volumes);
+        gpu_env.extend(resolved.env);
+    }
 
     let parsed_ports: Vec<network_rs::port_forward::PortForwardSpec> = publish
         .iter()
@@ -566,6 +597,10 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             "PATH".to_string(),
             "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
         ));
+        for (k, v) in &gpu_env {
+            env.retain(|(existing, _)| existing != k);
+            env.push((k.clone(), v.clone()));
+        }
 
         // The image's own resolv.conf is kept; with network access a file with
         // public resolvers is bound over it so DNS works without mutating the
@@ -647,6 +682,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             env,
             resolv_conf: resolv_conf.clone(),
             volumes: parsed_volumes.clone(),
+            devices: parsed_devices.clone(),
             privileged_root: root,
             limits: crate::config::ResourceLimits::resolve(
                 memory,

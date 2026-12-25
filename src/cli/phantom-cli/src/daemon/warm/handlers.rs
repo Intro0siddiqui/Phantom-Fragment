@@ -245,10 +245,16 @@ fn handle_session_exec(
         None => None,
     };
 
+    let volumes: Vec<crate::volume_spec::VolumeMount> = match request.env.get(VOLUMES_ENV) {
+        Some(raw) => serde_json::from_str(raw).context("invalid PHANTOM_VOLUMES payload")?,
+        None => Vec::new(),
+    };
+
     let mut clean_env = request.env.clone();
     clean_env.remove(PROFILE_ENV);
     clean_env.remove(RESTART_POLICY_ENV);
     clean_env.remove(HEALTHCHECK_ENV);
+    clean_env.remove(VOLUMES_ENV);
 
     let launch_spec = crate::session::SessionLaunchSpec {
         command: request.command.clone(),
@@ -271,6 +277,7 @@ fn handle_session_exec(
     mother_request.env.remove(PROFILE_ENV);
     mother_request.env.remove(RESTART_POLICY_ENV);
     mother_request.env.remove(HEALTHCHECK_ENV);
+    mother_request.env.remove(VOLUMES_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());
@@ -293,11 +300,12 @@ fn handle_session_exec(
     // the store says the session is dead, so its layer is garbage.
     let session_layer = crate::layer::session_layer_dir(&state.config.layers_path, session_name);
     crate::layer::remove(&session_layer);
-    let (mother_pid, mother_stream, mother_cgroup) = spawn_mother_process(
+    let (mother_pid, mother_stream, mother_cgroup) = spawn_mother_process_with_volumes(
         &state.config,
         &session_cgroup_name,
         None,
         Some((session_layer, LayerKind::Disk)),
+        &volumes,
     )?;
     let mut mother_guard = MotherGuard {
         pid: Some(mother_pid),
@@ -352,7 +360,7 @@ fn handle_session_exec(
         exit_code: None,
         freeze_after: request.freeze_after,
         checkpoint_dir: None,
-        volumes: Vec::new(),
+        volumes: volumes.clone(),
         healthcheck,
         restart_policy,
         restart_count: 0,
@@ -405,6 +413,7 @@ fn handle_session_exec(
         stop_requested: Arc::new(AtomicBool::new(false)),
         started_at: Instant::now(),
         restarting: false,
+        volumes,
     };
 
     {
@@ -565,6 +574,7 @@ fn execute_command(
     mother_request.env.remove(PROFILE_ENV);
     mother_request.env.remove(RESTART_POLICY_ENV);
     mother_request.env.remove(HEALTHCHECK_ENV);
+    mother_request.env.remove(VOLUMES_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());

@@ -3,7 +3,7 @@ use std::collections::HashMap;
 
 use crate::commands::CommandContext;
 use crate::daemon::{
-    ExecRequest, HEALTHCHECK_ENV, PROFILE_ENV, RESTART_POLICY_ENV, attach_session,
+    ExecRequest, HEALTHCHECK_ENV, PROFILE_ENV, RESTART_POLICY_ENV, VOLUMES_ENV, attach_session,
     exec_session_in_daemon,
 };
 use crate::fragment_pool::{FragmentPool, pool_dir};
@@ -33,6 +33,9 @@ pub enum SessionCommands {
         /// Automatic restart policy when the session exits (no, on-failure, always)
         #[arg(long, value_enum, default_value_t = crate::healthcheck::RestartPolicy::No)]
         restart: crate::healthcheck::RestartPolicy,
+        /// Bind-mount host path or named volume into the session (src:dst[:ro|:rw])
+        #[arg(short = 'v', long = "volume")]
+        volumes: Vec<String>,
     },
     /// List active sessions
     List,
@@ -101,15 +104,22 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
             freeze_after,
             detach,
             restart,
-        } => create(
-            &image,
-            &command,
-            &name,
-            &profile,
-            freeze_after,
-            detach,
-            restart,
-        ),
+            volumes,
+        } => {
+            let empty_env = HashMap::new();
+            create_with_options(&SessionCreateOptions {
+                image: &image,
+                cmd: &command,
+                name: &name,
+                profile: &profile,
+                freeze_after,
+                detach,
+                restart,
+                env: &empty_env,
+                healthcheck: None,
+                volumes: &volumes,
+            })
+        }
         SessionCommands::List => list(),
         SessionCommands::Attach { name } => attach(&name),
         SessionCommands::Kill { name } => kill(&name),
@@ -141,8 +151,10 @@ pub struct SessionCreateOptions<'a> {
     pub restart: crate::healthcheck::RestartPolicy,
     pub env: &'a HashMap<String, String>,
     pub healthcheck: Option<&'a crate::healthcheck::HealthcheckConfig>,
+    pub volumes: &'a [String],
 }
 
+#[cfg(test)]
 pub fn create(
     image: &str,
     cmd: &[String],
@@ -163,6 +175,7 @@ pub fn create(
         restart,
         env: &empty_env,
         healthcheck: None,
+        volumes: &[],
     })
 }
 
@@ -239,10 +252,18 @@ pub fn create_with_options(opts: &SessionCreateOptions<'_>) -> Result<()> {
         Vec::new()
     };
 
+    let volumes_dir = crate::config::PhantomPaths::new().volumes();
+    let parsed_volumes: Vec<crate::volume_spec::VolumeMount> = opts
+        .volumes
+        .iter()
+        .map(|raw| crate::volume_spec::parse_volume_spec(raw, &volumes_dir))
+        .collect::<Result<Vec<_>>>()?;
+
     let mut env = opts.env.clone();
     env.remove(PROFILE_ENV);
     env.remove(RESTART_POLICY_ENV);
     env.remove(HEALTHCHECK_ENV);
+    env.remove(VOLUMES_ENV);
     env.insert(PROFILE_ENV.to_string(), profile.to_string());
     if restart != crate::healthcheck::RestartPolicy::No {
         env.insert(RESTART_POLICY_ENV.to_string(), restart.as_str().to_string());
@@ -251,6 +272,11 @@ pub fn create_with_options(opts: &SessionCreateOptions<'_>) -> Result<()> {
         let serialized =
             serde_json::to_string(hc).context("failed to serialize healthcheck config")?;
         env.insert(HEALTHCHECK_ENV.to_string(), serialized);
+    }
+    if !parsed_volumes.is_empty() {
+        let serialized =
+            serde_json::to_string(&parsed_volumes).context("failed to serialize volume mounts")?;
+        env.insert(VOLUMES_ENV.to_string(), serialized);
     }
 
     let request = ExecRequest {

@@ -1,9 +1,13 @@
 use clap::{Parser, Subcommand};
 use colored::Colorize;
 
+#[deny(unsafe_code)]
+mod cdi;
 mod commands;
 mod config;
 mod daemon;
+#[deny(unsafe_code)]
+mod device_spec;
 mod engine;
 mod fragment_pool;
 mod fragment_registry;
