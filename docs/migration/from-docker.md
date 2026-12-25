@@ -10,6 +10,7 @@ This guide covers what actually transfers. Several Docker features have **no equ
 |---|---|---|
 | Dockerfile | Fragmentfile | accepts a Dockerfile subset (see below) |
 | `docker build -t x .` | `phantom build -t x .` | multi-stage builds work; native namespace sandbox (no `bwrap`) |
+| `docker pull image` | `phantom pull image [--verify] [-f/--force]` | pre-populates local rootfs cache (`phantom run` also auto-pulls) |
 | `docker run image cmd` | `phantom run image cmd` | rootless, no daemon, native Linux sandbox |
 | `docker run --rm` | `phantom run` | cold runs are already ephemeral |
 | `docker run -e K=V` | pass via process environment | no `-e` flag yet |
@@ -31,7 +32,6 @@ This guide covers what actually transfers. Several Docker features have **no equ
 
 | Docker | Status here |
 |---|---|
-| `docker pull` | no `pull` subcommand; `phantom run` pulls on demand (`--no-pull` to disable) |
 | `docker compose` | native format is TOML (`phantom services up\|down\|status\|validate`); convert YAML with `phantom migrate compose docker-compose.yml -o phantom.toml` (`--features migrate`) |
 | `docker commit` | no commit |
 | `docker save` / `load` | no image export/import |

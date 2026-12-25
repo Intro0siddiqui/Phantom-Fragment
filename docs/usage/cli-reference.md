@@ -18,6 +18,7 @@ Status: verified against `f5acbace`. `phantom <command> --help` is authoritative
 | `health` | default | system health checks |
 | `metrics` | default | `show` system metrics or `serve` Prometheus/JSON endpoint |
 | `clean` | default | remove rootfs images and cached state |
+| `pull` | default | pre-pull an OCI image into the local rootfs cache (`--verify`, `-f/--force`) |
 | `images`, `search` (alias `s`) | default | local images; Docker Hub search |
 | `build` | default | build an image from a Fragmentfile |
 | `migrate` | `--features migrate` (or `full`) | import from Docker/Podman/disk images (`phantom-migrate`) |

@@ -17,6 +17,7 @@ pub mod metrics;
 pub mod monitor;
 pub mod network;
 pub mod profile;
+pub mod pull;
 pub mod registry;
 pub mod restart;
 pub mod run;

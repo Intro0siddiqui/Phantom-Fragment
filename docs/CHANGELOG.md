@@ -11,6 +11,9 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 ## [Unreleased]
 
 ### Added
+- **Standalone `phantom pull` command** (2026-12-25): added `phantom pull <image> [--verify] [-f/--force]`
+  as a direct CLI wrapper around `image-puller` to pre-fetch or refresh cached rootfs images
+  without starting a fragment.
 - **TOML-native `phantom services` & `phantom migrate compose`** (2026-12-25):
   - Added `phantom services up|down|status|validate` (`commands/services.rs`) launching
     `[services.*]` in `depends_on` topological order as project-scoped detached sessions

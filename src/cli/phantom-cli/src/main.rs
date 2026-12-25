@@ -102,6 +102,8 @@ enum Commands {
     Migrate(phantom_migrate::Args),
     /// Build images from Fragmentfiles
     Build(phantom_build::Args),
+    /// Pull an OCI image into the local rootfs cache
+    Pull(commands::pull::PullArgs),
     /// List available images
     Images(commands::images::ImagesArgs),
     /// Network management commands
@@ -260,6 +262,7 @@ fn run_cli() -> anyhow::Result<()> {
             }
             return block_on(phantom_build::run(args))?;
         }
+        Commands::Pull(args) => return block_on(commands::pull::exec(args))?,
         Commands::Explain(args) => return commands::explain::exec(args),
         other => {
             let (app_config, mut registry) = load_config_and_registry()?;
@@ -301,7 +304,7 @@ fn run_cli() -> anyhow::Result<()> {
                 Commands::Status(args) => commands::status::exec(ctx, args)?,
                 #[cfg(feature = "migrate")]
                 Commands::Migrate(_) => unreachable!(),
-                Commands::Build(_) | Commands::Explain(_) => unreachable!(),
+                Commands::Build(_) | Commands::Pull(_) | Commands::Explain(_) => unreachable!(),
             }
         }
     }
