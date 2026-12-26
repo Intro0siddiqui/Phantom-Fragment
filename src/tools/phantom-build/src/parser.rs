@@ -70,6 +70,21 @@ pub struct Fragmentfile {
     pub instructions: Vec<Instruction>,
 }
 
+/// Validate a build stage name (non-empty ASCII alphanumeric, `_`, or `-`).
+pub fn validate_stage_name(name: &str) -> anyhow::Result<()> {
+    if name.is_empty()
+        || !name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        anyhow::bail!(
+            "Invalid stage name {:?}: must be non-empty and contain only ASCII alphanumeric characters, '_', or '-'",
+            name
+        );
+    }
+    Ok(())
+}
+
 impl Fragmentfile {
     /// Parse from file
     pub fn from_file<P: AsRef<Path>>(path: P) -> anyhow::Result<Self> {
@@ -79,8 +94,6 @@ impl Fragmentfile {
 
     /// Parse from string
     pub fn from_string(content: &str) -> anyhow::Result<Self> {
-        // use pest::iterators::Pair; // Removed unused import
-
         let pairs = FragmentfileParser::parse(Rule::fragmentfile, content)
             .map_err(|e| anyhow::anyhow!("Parse error: {}", e))?;
 
@@ -94,7 +107,42 @@ impl Fragmentfile {
             }
         }
 
-        Ok(Fragmentfile { instructions })
+        let fragmentfile = Fragmentfile { instructions };
+        fragmentfile.validate_stages()?;
+        Ok(fragmentfile)
+    }
+
+    /// Validate stage names, uniqueness, and `COPY --from=<stage>` references.
+    pub fn validate_stages(&self) -> anyhow::Result<()> {
+        let mut defined_stages = std::collections::HashSet::new();
+        for instruction in &self.instructions {
+            match instruction {
+                Instruction::From {
+                    stage_name: Some(name),
+                    ..
+                } => {
+                    validate_stage_name(name)?;
+                    if !defined_stages.insert(name.as_str()) {
+                        anyhow::bail!("Duplicate stage name '{}'", name);
+                    }
+                }
+                Instruction::Copy {
+                    from_stage: Some(stage),
+                    ..
+                } => {
+                    validate_stage_name(stage)?;
+                    if !defined_stages.contains(stage.as_str()) {
+                        anyhow::bail!(
+                            "COPY --from={} references undefined build stage '{}'",
+                            stage,
+                            stage
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(())
     }
 
     fn parse_instruction(pair: Pair<Rule>) -> anyhow::Result<Option<Instruction>> {
@@ -382,5 +430,72 @@ CMD ["app"]
         let stages = fragmentfile.stages();
         assert_eq!(stages.len(), 2);
         assert_eq!(stages[0].name, Some("builder".to_string()));
+    }
+
+    #[test]
+    fn test_parse_multistage_case_insensitive_as_and_hyphen_name() {
+        let content = r#"
+FROM rust:1.75 as my-builder_1
+WORKDIR /build
+RUN cargo build --release
+
+FROM alpine:3.18 As runtime-stage
+COPY --from=my-builder_1 /build/app /usr/local/bin/app
+"#;
+
+        let fragmentfile = Fragmentfile::from_string(content).unwrap();
+        let stages = fragmentfile.stages();
+        assert_eq!(stages.len(), 2);
+        assert_eq!(stages[0].name.as_deref(), Some("my-builder_1"));
+        assert_eq!(stages[1].name.as_deref(), Some("runtime-stage"));
+        match &stages[1].instructions[0] {
+            Instruction::Copy {
+                from_stage,
+                sources,
+                destination,
+            } => {
+                assert_eq!(from_stage.as_deref(), Some("my-builder_1"));
+                assert_eq!(sources, &vec!["/build/app".to_string()]);
+                assert_eq!(destination, "/usr/local/bin/app");
+            }
+            other => panic!("expected Copy instruction, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_rejects_duplicate_stage_names() {
+        let content = r#"
+FROM alpine:3.18 AS dup
+RUN true
+
+FROM alpine:3.18 as dup
+RUN true
+"#;
+        let err = Fragmentfile::from_string(content).unwrap_err();
+        assert!(err.to_string().contains("Duplicate stage name 'dup'"));
+    }
+
+    #[test]
+    fn test_parse_rejects_unknown_copy_from_stage() {
+        let content = r#"
+FROM alpine:3.18 AS runtime
+COPY --from=nonexistent /app /app
+"#;
+        let err = Fragmentfile::from_string(content).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("undefined build stage 'nonexistent'"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_validate_stage_name_rules() {
+        assert!(validate_stage_name("builder").is_ok());
+        assert!(validate_stage_name("stage-1_a").is_ok());
+        assert!(validate_stage_name("").is_err());
+        assert!(validate_stage_name("bad.name").is_err());
+        assert!(validate_stage_name("bad/name").is_err());
+        assert!(validate_stage_name("../evil").is_err());
     }
 }

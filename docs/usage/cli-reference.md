@@ -20,7 +20,8 @@ Status: verified against `0c0b215`. `phantom <command> --help` is authoritative 
 | `clean` | default | remove rootfs images and cached state |
 | `pull` | default | pre-pull an OCI image into the local rootfs cache (`--verify`, `-f/--force`) |
 | `images`, `rmi`, `search` (alias `s`) | default | list/stats/remove/prune cached local images; Docker Hub search |
-| `build` | default | build an image from a Fragmentfile |
+| `save`, `load` | default | export (`-o <file.tar[.gz]>`) and import (`-i <file.tar[.gz]> [-t <tag>]`) OCI Image Layout tarballs |
+| `build` | default | build an image from a Fragmentfile (supports multi-stage `FROM <image> AS <stage>` and `COPY --from=<stage>`) |
 | `migrate` | `--features migrate` (or `full`) | import from Docker/Podman/disk images (`phantom-migrate`) |
 | `network` | default | `list`, `up`, `add-ip`, `create-veth` |
 | `volume` | default | `create`, `list`, `inspect`, `remove`, `prune` |
@@ -71,6 +72,7 @@ phantom run [OPTIONS] COMMAND...          # no image: host fork-exec
 - **Command:** `--entrypoint` + CLI args override image `Entrypoint`/`Cmd` via standard OCI rules; falls back to `/bin/sh` if empty.
 - **Workdir & User:** `-w/--workdir` overrides image `WorkingDir`; `-u/--user` overrides image `User` (and `-r/--root` clears it).
 - **`--warm` restrictions:** `--volume`, `--device`, `--cap-add`, `--gpus`, `--entrypoint`, `--workdir`, and `--user` fail closed with `--warm`. `--env-file` and `-e/--env` are forwarded to the warm daemon (with reserved wire-carrier keys stripped).
+- **Rootless user namespaces:** Automatically configures multi-UID `subuid`/`subgid` mapping via `newuidmap`/`newgidmap` when available, falling back to single-UID mapping otherwise.
 
 The hidden `--engine` flag is a deprecated no-op — the native Linux sandbox (namespaces, `pivot_root`/`chroot`, Seccomp, Landlock, capabilities, cgroups v2) is the only engine. There is no `bwrap`, `proot`, `fuse-overlayfs`, or external OCI `--runtime` path.
 
@@ -137,7 +139,7 @@ phantom services validate [-f/--file <phantom.toml>]
 
 | Subcommand | Purpose |
 |---|---|
-| `up` | Validate and start services in `depends_on` topological order as detached sessions (auto-creating missing warm pools; rolls back started sessions on failure). `--dry-run` prints the startup plan without launching. `--foreground` stays attached until `SIGINT`/`SIGTERM` and stops services in reverse order within `--stop-timeout` seconds (default `10`, must be `> 0`). `--supervised` overrides per-service `restart` to `no` so an external init (`runit`/`s6`/`dinit`/`systemd`) owns restarts and exits non-zero if a supervised session exits unexpectedly. `--ready-fd <FD>` (must be `>= 3`) writes a readiness newline (`\n`) to `/proc/self/fd/<FD>` for `s6` `notification-fd` / `dinit` `pipefd` |
+| `up` | Validate and start services in `depends_on` topological order as detached sessions (auto-creating missing warm pools; rolls back started sessions on failure). `--dry-run` prints the startup plan without launching. `--foreground` stays attached until `SIGINT`/`SIGTERM`, enables stack IPAM (`10.89.0.0/24`) with an embedded zero-dep UDP DNS server (`*.phantom.local`), and stops services in reverse order within `--stop-timeout` seconds (default `10`, must be `> 0`). `--supervised` overrides per-service `restart` to `no` so an external init (`runit`/`s6`/`dinit`/`systemd`) owns restarts and exits non-zero if a supervised session exits unexpectedly. `--ready-fd <FD>` (must be `>= 3`) writes a readiness newline (`\n`) to `/proc/self/fd/<FD>` for `s6` `notification-fd` / `dinit` `pipefd` |
 | `down` | Stop and remove service sessions in reverse dependency order |
 | `status` | Show each service's session name, image, state, PID, and restart policy/count. `--check` exits `0` only when all declared services are alive and in `running` or `detached` state (for `runit` `check` scripts) |
 | `logs` | View logs for one `[service]` or all services in the stack (prefixed with `[service]`). `-n`/`--tail` defaults to `50` lines; `-t`/`--timestamps` keeps timestamps; `--follow` streams a single service's log |
@@ -176,6 +178,15 @@ phantom rmi <IMAGE>
 | `phantom rmi <IMAGE>` | Top-level shorthand for `phantom images --remove <IMAGE>` |
 
 `--list`, `--stats`, `--remove`, and `--prune` are mutually exclusive.
+
+## `phantom save` & `phantom load`
+
+```bash
+phantom save <image> -o <file.tar[.gz]>
+phantom load -i <file.tar[.gz]> [-t <tag>]
+```
+
+Exports and imports standard OCI Image Layout tarballs (`oci-layout`, `index.json`, `blobs/sha256/*`). `save` writes gzipped output when the path ends with `.gz` or `.tgz` (plain `.tar` otherwise) atomically via a temporary file and rename, printing the saved path, byte size, and layer digest. `load` auto-detects gzip compression, verifies SHA256 digests for the manifest, config, and every layer, rejects path traversal and escaping symlinks, and optionally overrides the target image reference with `-t`/`--tag`.
 
 ## `phantom warm`
 

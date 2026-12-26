@@ -8,8 +8,10 @@
 //! - SHA256 verification of downloaded layers
 
 pub mod image_config;
+pub mod oci_archive;
 pub mod user_resolve;
 pub use image_config::OciImageConfig;
+pub use oci_archive::{LoadReport, SaveReport, load_image_tar, save_image_tar};
 pub use user_resolve::resolve_uid_gid;
 
 use anyhow::{Context, Result};

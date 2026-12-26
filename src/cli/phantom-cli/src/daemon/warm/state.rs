@@ -44,7 +44,7 @@ impl RingBuffer {
 /// Dropping this value signals the dedicated single-threaded Tokio runtime to
 /// shut down all listeners cleanly and waits for teardown.
 pub struct SessionPortForwarder {
-    shutdown_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
@@ -66,7 +66,7 @@ impl SessionPortForwarder {
 
         let specs_owned = specs.to_vec();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
-        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
         let thread = std::thread::Builder::new()
             .name("warm-port-fwd".to_string())
             .spawn(move || {
@@ -93,9 +93,7 @@ impl SessionPortForwarder {
                         }
                     };
                     let _ = ready_tx.send(Ok(()));
-                    while shutdown_rx.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
-                        tokio::time::sleep(Duration::from_millis(50)).await;
-                    }
+                    let _ = shutdown_rx.await;
                     group.wait_and_shutdown().await;
                 });
             })
@@ -121,7 +119,7 @@ impl SessionPortForwarder {
 impl Drop for SessionPortForwarder {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown_tx.take() {
-            let _ = tx.try_send(());
+            let _ = tx.send(());
         }
         if let Some(handle) = self.thread.take() {
             let _ = handle.join();
@@ -155,6 +153,7 @@ pub struct ActiveSession {
     pub cap_add: Vec<String>,
     pub ports: Vec<network_rs::PortForwardSpec>,
     pub port_forwarder: Option<SessionPortForwarder>,
+    pub service_ip: Option<std::net::Ipv4Addr>,
     pub healthcheck: Option<crate::healthcheck::HealthcheckConfig>,
     pub restart_policy: crate::healthcheck::RestartPolicy,
     pub restart_count: u32,
@@ -448,6 +447,7 @@ pub struct DaemonState {
     pub cgroup_active: Arc<AtomicBool>,
     pub mother_pool: Arc<MotherPool>,
     pub active_sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
+    pub ipam: Arc<Mutex<network_rs::SubnetAllocator>>,
 }
 
 impl DaemonState {
@@ -673,6 +673,9 @@ impl WarmDaemon {
             cgroup_active: Arc::new(AtomicBool::new(false)),
             mother_pool,
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
+            ipam: Arc::new(Mutex::new(
+                network_rs::SubnetAllocator::default_stack_subnet(),
+            )),
         });
 
         let mut daemon = Self {
@@ -983,6 +986,9 @@ impl WarmDaemon {
             locked_sessions.drain().map(|(_, s)| s).collect()
         };
         for session in sessions {
+            if session.service_ip.is_some() {
+                self.state.ipam.lock().unwrap().release(&session.name);
+            }
             let _ = kill(session.mother_pid, Signal::SIGKILL);
             let _ = nix::sys::wait::waitpid(session.mother_pid, None);
             if let Some(cgroup) = session.mother_cgroup {

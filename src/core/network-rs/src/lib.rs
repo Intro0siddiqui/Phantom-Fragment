@@ -3,8 +3,15 @@
 //!
 //! Handles network namespace isolation and configuration.
 
+pub mod dns;
+pub mod ipam;
 pub mod port_forward;
 
+pub use dns::{DEFAULT_DNS_TTL_SECS, StackDnsHandle, StackDnsServer};
+pub use ipam::{
+    DEFAULT_SUBNET_NETWORK, DEFAULT_SUBNET_PREFIX_LEN, MAX_PREFIX_LEN, MIN_PREFIX_LEN,
+    SubnetAllocator,
+};
 pub use port_forward::{
     DEFAULT_UDP_IDLE_TTL, ParsePortSpecError, PortForwardGroup, PortForwardHandle, PortForwardSpec,
     Protocol, parse_port_specs, start_forwards, validate_port_specs,

@@ -11,6 +11,11 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 ## [Unreleased]
 
 ### Added
+- **OCI image archives, multi-stage builds, rootless multi-UID mapping, and stack IPAM/DNS** (2026-12-26):
+  - Added `phantom save <image> -o <file.tar[.gz]>` and `phantom load -i <file.tar[.gz]> [-t <tag>]` backed by `image_puller::oci_archive` (standard OCI Image Layout archives with SHA256 digest verification, atomic writes, and symlink/traversal rejection).
+  - Enabled multi-stage `FROM <image> AS <stage>` and `COPY --from=<stage>` builds in `phantom-build`.
+  - Added automatic rootless multi-UID `subuid`/`subgid` mapping via `newuidmap`/`newgidmap` with single-UID fallback when subid ranges or helper binaries are unavailable.
+  - Added stack IPAM (`10.89.0.0/24`) and embedded zero-dependency UDP DNS (`*.phantom.local`) in `phantom services up --foreground`.
 - **OCI runtime parity, service ports, init-agnostic supervision, and image pruning** (`0c0b215`, 2026-12-26):
   - Persisted full OCI image runtime config (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`, `ExposedPorts`) to `phantom-config.json` on `phantom pull`, and added `-e/--env`, `--env-file`, `-w/--workdir`, `-u/--user`, and `--entrypoint` to `phantom run` (`--workdir`, `--user`, and `--entrypoint` fail closed with `--warm`; reserved wire-carrier keys stripped).
   - Added `-e/--env`, `--env-file`, and `-p/--publish` to `phantom session create` (alongside `-P/--profile`), wired through the daemon-side `PHANTOM_PORTS` carrier.

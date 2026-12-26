@@ -233,6 +233,123 @@ fn validate(ctx: &CommandContext<'_>, file: &Path) -> Result<()> {
     Ok(())
 }
 
+const STACK_DNS_DOMAIN: &str = "phantom.local";
+
+struct ForegroundDnsServer {
+    local_addr: std::net::SocketAddr,
+    shutdown_tx: Option<tokio::sync::oneshot::Sender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl ForegroundDnsServer {
+    fn start(domain: &str, records: &[(String, std::net::Ipv4Addr)]) -> Result<Self> {
+        let domain_owned = domain.to_string();
+        let records_owned = records.to_vec();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<std::net::SocketAddr>>(1);
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+
+        let thread = std::thread::Builder::new()
+            .name("services-stack-dns".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(anyhow::anyhow!(
+                            "failed to build stack DNS Tokio runtime: {e}"
+                        )));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let bind_addr: std::net::SocketAddr =
+                        std::net::SocketAddr::from(([127, 0, 0, 1], 0));
+                    let handle =
+                        match network_rs::StackDnsHandle::start(bind_addr, domain_owned).await {
+                            Ok(h) => h,
+                            Err(e) => {
+                                let _ = ready_tx.send(Err(e));
+                                return;
+                            }
+                        };
+                    for (name, ip) in &records_owned {
+                        handle.register(name, std::net::IpAddr::V4(*ip));
+                    }
+                    let addr = handle.local_addr();
+                    let _ = ready_tx.send(Ok(addr));
+                    let _ = shutdown_rx.await;
+                    handle.wait_and_shutdown().await;
+                });
+            })
+            .context("failed to spawn stack DNS thread")?;
+
+        match ready_rx.recv() {
+            Ok(Ok(local_addr)) => Ok(Self {
+                local_addr,
+                shutdown_tx: Some(shutdown_tx),
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                anyhow::bail!("stack DNS thread exited before reporting readiness")
+            }
+        }
+    }
+
+    fn local_addr(&self) -> std::net::SocketAddr {
+        self.local_addr
+    }
+}
+
+impl Drop for ForegroundDnsServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.send(());
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+pub(crate) fn allocate_stack_ips(
+    order: &[String],
+) -> Result<(
+    network_rs::SubnetAllocator,
+    std::collections::HashMap<String, std::net::Ipv4Addr>,
+)> {
+    let mut ipam = network_rs::SubnetAllocator::default_stack_subnet();
+    let mut assigned = std::collections::HashMap::with_capacity(order.len());
+    for svc_name in order {
+        let ip = ipam
+            .allocate(svc_name)
+            .with_context(|| format!("failed to allocate stack IP for service '{}'", svc_name))?;
+        assigned.insert(svc_name.clone(), ip);
+    }
+    Ok((ipam, assigned))
+}
+
+pub(crate) fn build_service_env(
+    base_env: &std::collections::HashMap<String, String>,
+    service_ip: std::net::Ipv4Addr,
+    stack_hosts: &str,
+    dns_addr: Option<std::net::SocketAddr>,
+) -> std::collections::HashMap<String, String> {
+    let mut env = base_env.clone();
+    env.insert("PHANTOM_SERVICE_IP".to_string(), service_ip.to_string());
+    env.insert("PHANTOM_STACK_HOSTS".to_string(), stack_hosts.to_string());
+    if let Some(addr) = dns_addr {
+        env.insert("PHANTOM_DNS_ADDR".to_string(), addr.to_string());
+    }
+    env
+}
+
 async fn up(
     ctx: &mut CommandContext<'_>,
     file: &Path,
@@ -249,14 +366,17 @@ async fn up(
     let cfg = load_services_file(file)?;
     let order = cfg.validate_services(&ctx.paths.volumes())?;
     let project = derive_project_name(file, project_arg)?;
+    let (ipam, service_ips) = allocate_stack_ips(&order)?;
+    let stack_hosts = ipam.render_hosts_entries(STACK_DNS_DOMAIN);
 
     // Pre-validate session names and runtime constraints before starting anything.
-    let mut plan: Vec<(String, String)> = Vec::with_capacity(order.len());
+    let mut plan: Vec<(String, String, std::net::Ipv4Addr)> = Vec::with_capacity(order.len());
     for svc_name in &order {
         let svc = &cfg.services[svc_name];
         check_service_runtime_support(svc_name, svc)?;
         let sess_name = service_session_name(&project, svc_name)?;
-        plan.push((svc_name.clone(), sess_name));
+        let ip = service_ips[svc_name];
+        plan.push((svc_name.clone(), sess_name, ip));
     }
 
     if dry_run {
@@ -266,7 +386,7 @@ async fn up(
             plan.len(),
             file.display()
         );
-        for (idx, (svc_name, sess_name)) in plan.iter().enumerate() {
+        for (idx, (svc_name, sess_name, ip)) in plan.iter().enumerate() {
             let svc = &cfg.services[svc_name];
             let profile = svc.profile.as_deref().unwrap_or("sandbox");
             let effective_restart = if sup_cfg.supervised {
@@ -275,12 +395,13 @@ async fn up(
                 svc.restart
             };
             println!(
-                "  {}. {} -> session '{}' (image={}, profile={}, restart={}, env={}, volumes={}, ports={}, cap_add={}, healthcheck={})",
+                "  {}. {} -> session '{}' (image={}, profile={}, ip={}, restart={}, env={}, volumes={}, ports={}, cap_add={}, healthcheck={})",
                 idx + 1,
                 svc_name,
                 sess_name,
                 svc.image,
                 profile,
+                ip,
                 effective_restart.as_str(),
                 svc.env.len(),
                 svc.volumes.len(),
@@ -292,8 +413,29 @@ async fn up(
         return Ok(());
     }
 
+    let dns_server = if sup_cfg.foreground {
+        let dns_records: Vec<(String, std::net::Ipv4Addr)> = plan
+            .iter()
+            .map(|(name, _, ip)| (name.clone(), *ip))
+            .collect();
+        let server = ForegroundDnsServer::start(STACK_DNS_DOMAIN, &dns_records)
+            .context("failed to start foreground stack DNS server")?;
+        ui::info(
+            "Stack DNS",
+            &format!(
+                "Listening on {} (domain '{}')",
+                server.local_addr(),
+                STACK_DNS_DOMAIN
+            ),
+        );
+        Some(server)
+    } else {
+        None
+    };
+    let dns_addr = dns_server.as_ref().map(ForegroundDnsServer::local_addr);
+
     let mut started: Vec<String> = Vec::new();
-    for (svc_name, sess_name) in &plan {
+    for (svc_name, sess_name, service_ip) in &plan {
         let svc = &cfg.services[svc_name];
         let profile = svc.profile.as_deref().unwrap_or("sandbox");
         let effective_restart = if sup_cfg.supervised {
@@ -333,6 +475,7 @@ async fn up(
             }
         }
 
+        let service_env = build_service_env(&svc.env, *service_ip, &stack_hosts, dns_addr);
         let opts = SessionCreateOptions {
             image: &svc.image,
             cmd: &svc.command,
@@ -341,7 +484,7 @@ async fn up(
             freeze_after: None,
             detach: true,
             restart: effective_restart,
-            env: &svc.env,
+            env: &service_env,
             healthcheck: svc.healthcheck.as_ref(),
             volumes: &svc.volumes,
             cap_add: &svc.cap_add,
@@ -368,7 +511,9 @@ async fn up(
     ));
 
     if sup_cfg.foreground {
-        run_foreground_loop(&started, sup_cfg)?;
+        let res = run_foreground_loop(&started, sup_cfg);
+        drop(dns_server);
+        res?;
     }
 
     Ok(())
@@ -766,5 +911,48 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn stack_ipam_allocation_and_env_wiring() {
+        let order = vec!["db".to_string(), "api".to_string(), "web".to_string()];
+        let (ipam, ips) = allocate_stack_ips(&order).expect("allocate stack IPs");
+
+        assert_eq!(ips["db"], std::net::Ipv4Addr::new(10, 89, 0, 2));
+        assert_eq!(ips["api"], std::net::Ipv4Addr::new(10, 89, 0, 3));
+        assert_eq!(ips["web"], std::net::Ipv4Addr::new(10, 89, 0, 4));
+
+        let hosts = ipam.render_hosts_entries(STACK_DNS_DOMAIN);
+        assert_eq!(
+            hosts,
+            "10.89.0.3 api api.phantom.local\n\
+             10.89.0.2 db db.phantom.local\n\
+             10.89.0.4 web web.phantom.local\n"
+        );
+
+        let mut base_env = HashMap::new();
+        base_env.insert("FOO".to_string(), "bar".to_string());
+        let dns_addr: std::net::SocketAddr = "127.0.0.1:5353".parse().unwrap();
+        let env = build_service_env(&base_env, ips["api"], &hosts, Some(dns_addr));
+        assert_eq!(env.get("FOO").map(String::as_str), Some("bar"));
+        assert_eq!(
+            env.get("PHANTOM_SERVICE_IP").map(String::as_str),
+            Some("10.89.0.3")
+        );
+        assert_eq!(
+            env.get("PHANTOM_STACK_HOSTS").map(String::as_str),
+            Some(hosts.as_str())
+        );
+        assert_eq!(
+            env.get("PHANTOM_DNS_ADDR").map(String::as_str),
+            Some("127.0.0.1:5353")
+        );
+
+        let env_no_dns = build_service_env(&base_env, ips["db"], &hosts, None);
+        assert_eq!(
+            env_no_dns.get("PHANTOM_SERVICE_IP").map(String::as_str),
+            Some("10.89.0.2")
+        );
+        assert!(!env_no_dns.contains_key("PHANTOM_DNS_ADDR"));
     }
 }

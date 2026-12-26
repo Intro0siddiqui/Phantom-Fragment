@@ -159,14 +159,39 @@ fn close_inherited_fds(keep: RawFd) {
     }
 }
 
+fn read_one_byte_eintr(fd: &OwnedFd, buf: &mut [u8; 1]) -> usize {
+    loop {
+        match nix::unistd::read(fd, buf) {
+            Ok(n) => return n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return 0,
+        }
+    }
+}
+
+fn write_one_byte_eintr(fd: &OwnedFd, byte: u8) -> bool {
+    let buf = [byte];
+    loop {
+        match nix::unistd::write(fd, &buf) {
+            Ok(n) => return n == 1,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return false,
+        }
+    }
+}
+
 /// Apply the sandbox to the mother process, once, before it starts serving.
 ///
 /// This is the per-request setup previously executed in `execute_command`'s
 /// child branch, moved verbatim into the long-lived mother. Every failure is
 /// fatal: the caller `_exit(127)`s, so a request can never be served without
 /// the profile's confinement.
-fn sandbox_mother(config: &DaemonConfig, setup: &MotherSetup) -> ! {
-    if let Err(e) = prepare_namespaces(setup) {
+fn sandbox_mother(
+    config: &DaemonConfig,
+    setup: &MotherSetup,
+    subid_sync: Option<(OwnedFd, OwnedFd)>,
+) -> ! {
+    if let Err(e) = prepare_namespaces(setup, subid_sync) {
         log::error!("warm mother: namespace setup failed: {:#}", e);
         // Fail closed: never serve a request without the sandbox.
         kernel_rs::exit_raw(127);
@@ -211,7 +236,7 @@ fn sandbox_mother(config: &DaemonConfig, setup: &MotherSetup) -> ! {
 
 /// Namespace and identity setup that must happen before the PID-namespace init
 /// exists: user/mount/PID/IPC/UTS namespaces, uid/gid maps, private mounts.
-fn prepare_namespaces(setup: &MotherSetup) -> Result<()> {
+fn prepare_namespaces(setup: &MotherSetup, subid_sync: Option<(OwnedFd, OwnedFd)>) -> Result<()> {
     // Open the host's /dev/null before the root switch: the image is not
     // guaranteed to have one, and every exec child redirects 0/1/2 from it.
     // The fixed fd number keeps the loop free of bookkeeping.
@@ -264,18 +289,40 @@ fn prepare_namespaces(setup: &MotherSetup) -> Result<()> {
         anyhow::bail!("unshare(user|mount|pid|ipc|uts) failed: {}", e);
     }
 
-    // `setgroups` does not exist on older kernels; anything else is fatal
-    // because gid_map would then be unusable.
-    if let Err(e) = write_proc_file("/proc/self/setgroups", b"deny")
-        && e.kind() != std::io::ErrorKind::NotFound
-    {
-        anyhow::bail!("Failed to write /proc/self/setgroups: {}", e);
+    let had_subid_sync = subid_sync.is_some();
+    let mapped_by_parent = if let Some((ready_w, done_r)) = subid_sync {
+        let sent = write_one_byte_eintr(&ready_w, b'M');
+        drop(ready_w);
+        let mut reply = [0u8; 1];
+        let got = if sent {
+            read_one_byte_eintr(&done_r, &mut reply)
+        } else {
+            0
+        };
+        drop(done_r);
+        got == 1 && reply[0] == b'O'
+    } else {
+        false
+    };
+
+    if had_subid_sync {
+        close_inherited_fds(MOTHER_DEVNULL_FD);
     }
-    if let Err(e) = write_proc_file("/proc/self/uid_map", setup.uid_map.as_bytes()) {
-        anyhow::bail!("Failed to write /proc/self/uid_map: {}", e);
-    }
-    if let Err(e) = write_proc_file("/proc/self/gid_map", setup.gid_map.as_bytes()) {
-        anyhow::bail!("Failed to write /proc/self/gid_map: {}", e);
+
+    if !mapped_by_parent {
+        // `setgroups` does not exist on older kernels; anything else is fatal
+        // because gid_map would then be unusable.
+        if let Err(e) = write_proc_file("/proc/self/setgroups", b"deny")
+            && e.kind() != std::io::ErrorKind::NotFound
+        {
+            anyhow::bail!("Failed to write /proc/self/setgroups: {}", e);
+        }
+        if let Err(e) = write_proc_file("/proc/self/uid_map", setup.uid_map.as_bytes()) {
+            anyhow::bail!("Failed to write /proc/self/uid_map: {}", e);
+        }
+        if let Err(e) = write_proc_file("/proc/self/gid_map", setup.gid_map.as_bytes()) {
+            anyhow::bail!("Failed to write /proc/self/gid_map: {}", e);
+        }
     }
 
     // Make all mounts private so they do not propagate to the parent.
@@ -1032,6 +1079,19 @@ pub(super) fn spawn_mother_process_with_volumes(
     let daemon_fd = daemon_sock.into_raw_fd();
     let mother_fd = mother_sock.into_raw_fd();
 
+    let host_uid = nix::unistd::getuid().as_raw();
+    let host_gid = nix::unistd::getgid().as_raw();
+    let subid_sync_pipes =
+        if let Some((uid_map, gid_map)) = crate::subid::resolve_subid_pair(host_uid, host_gid) {
+            let (ready_r, ready_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+                .context("Failed to create subid ready pipe")?;
+            let (done_r, done_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+                .context("Failed to create subid done pipe")?;
+            Some((ready_r, ready_w, done_r, done_w, uid_map, gid_map))
+        } else {
+            None
+        };
+
     let mother_pid = match unsafe { fork() } {
         Ok(ForkResult::Child) => {
             let _ = nix::unistd::close(daemon_fd);
@@ -1049,17 +1109,52 @@ pub(super) fn spawn_mother_process_with_volumes(
             } else {
                 let _ = kernel_rs::set_cloexec(MOTHER_SOCKET_FD);
             }
-            close_inherited_fds(MOTHER_SOCKET_FD);
+            let child_subid_sync =
+                subid_sync_pipes.map(|(ready_r, ready_w, done_r, done_w, _, _)| {
+                    drop(ready_r);
+                    drop(done_w);
+                    (ready_w, done_r)
+                });
+            if child_subid_sync.is_none() {
+                close_inherited_fds(MOTHER_SOCKET_FD);
+            }
             // Do not set PR_SET_PDEATHSIG here: in multithreaded daemon,
             // PDEATHSIG fires when the creating thread terminates, killing
             // the mother prematurely. Socket EOF handles daemon death cleanly.
             if nix::unistd::getppid().as_raw() == 1 {
                 kernel_rs::exit_raw(127);
             }
-            sandbox_mother(config, &mother_setup)
+            sandbox_mother(config, &mother_setup, child_subid_sync)
         }
         Ok(ForkResult::Parent { child }) => {
             let _ = nix::unistd::close(mother_fd);
+            if let Some((ready_r, ready_w, done_r, done_w, uid_map, gid_map)) = subid_sync_pipes {
+                drop(ready_w);
+                drop(done_r);
+                let mut sig = [0u8; 1];
+                if read_one_byte_eintr(&ready_r, &mut sig) == 1 && sig[0] == b'M' {
+                    let reply = match crate::subid::apply_newidmap(
+                        child.as_raw() as u32,
+                        host_uid,
+                        host_gid,
+                        &uid_map,
+                        &gid_map,
+                    ) {
+                        Ok(()) => b'O',
+                        Err(e) => {
+                            log::debug!(
+                                "warm mother: apply_newidmap failed for pid {}: {:#}; falling back to single-UID map",
+                                child,
+                                e
+                            );
+                            b'F'
+                        }
+                    };
+                    let _ = write_one_byte_eintr(&done_w, reply);
+                }
+                drop(ready_r);
+                drop(done_w);
+            }
             child
         }
         Err(e) => {

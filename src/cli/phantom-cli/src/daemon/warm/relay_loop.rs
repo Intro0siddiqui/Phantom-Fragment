@@ -719,6 +719,9 @@ pub(super) fn mother_waiter_loop(
     };
 
     if let Some(mut session) = session_opt {
+        if session.service_ip.is_some() {
+            state.ipam.lock().unwrap().release(&session_name);
+        }
         session.mother_writer.take();
         if let Some(cgroup) = session.mother_cgroup.take() {
             let _ = cgroup.destroy();

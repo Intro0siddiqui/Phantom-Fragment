@@ -12,7 +12,8 @@ This guide covers what actually transfers. Several Docker features have **no equ
 | `docker build -t x .` | `phantom build -t x .` | multi-stage builds work; native namespace sandbox (no `bwrap`) |
 | `docker pull image` | `phantom pull image [--verify] [-f/--force]` | pre-populates local rootfs cache (`phantom run` also auto-pulls) |
 | `docker rmi image` / `image prune` | `phantom rmi <IMAGE>` / `phantom images --remove <IMAGE>` / `phantom images --prune` | symlink-safe removal of cached local images |
-| `docker run image cmd` | `phantom run image cmd` | rootless, no daemon, native Linux sandbox |
+| `docker save` / `docker load` | `phantom save <image> -o <file.tar[.gz]>` / `phantom load -i <file.tar[.gz]> [-t <tag>]` | standard OCI Image Layout archives (`.tar` / gzipped `.tar.gz`); verifies SHA256 digests and rejects path traversal/symlinks |
+| `docker run image cmd` | `phantom run image cmd` | rootless (auto `subuid`/`subgid` multi-UID via `newuidmap`/`newgidmap` with single-UID fallback), no daemon, native Linux sandbox |
 | `docker run --rm` | `phantom run` | cold runs are already ephemeral |
 | `docker run -e K=V` / `--env-file` | `phantom run -e K=V --env-file app.env` / `phantom session create -e/--env-file` | repeatable; `-e` overrides `--env-file`, which overrides image `Env` |
 | `docker run -w / -u / --entrypoint` | `phantom run -w <dir> -u <user> --entrypoint <cmd>` | overrides `phantom-config.json` defaults on cold runs (fails closed with `--warm`) |
@@ -39,9 +40,8 @@ This guide covers what actually transfers. Several Docker features have **no equ
 |---|---|
 | `docker compose` | native format is TOML (`phantom services up\|down\|status\|logs\|validate`); convert YAML with `phantom migrate compose docker-compose.yml -o phantom.toml` (`--features migrate`) |
 | `docker commit` | no commit |
-| `docker save` / `load` | no image export/import |
 | `--privileged`, `--cap-add ALL`, host-dangerous caps | rejected fail-closed; only rootless-safe capabilities can be retained |
-| custom networks / DNS discovery | no bridge/ipvlan/macvlan lifecycle, no container-to-container name resolution |
+| custom bridge/ipvlan/macvlan networks | no general custom network lifecycle; `phantom services up --foreground` provides stack IPAM (`10.89.0.0/24`) + embedded UDP DNS (`*.phantom.local`) |
 
 ## Dockerfile → Fragmentfile
 
@@ -55,7 +55,7 @@ phantom migrate docker Dockerfile --compat
 
 `--optimize` merges adjacent `RUN` lines and appends cache cleanup. `--compat` preserves strict Docker-compatible behavior.
 
-Supported instructions: `FROM`, `RUN`, `COPY`, `ADD`, `WORKDIR`, `ENV`, `ARG`, `CMD`, `ENTRYPOINT`, `EXPOSE` (parsed and recorded, not published), `USER`, `LABEL`, `VOLUME` (recorded, not mounted). Multi-stage `COPY --from=` works. Unknown instructions fail the build rather than being skipped.
+Supported instructions: `FROM`, `RUN`, `COPY`, `ADD`, `WORKDIR`, `ENV`, `ARG`, `CMD`, `ENTRYPOINT`, `EXPOSE` (parsed and recorded, not published), `USER`, `LABEL`, `VOLUME` (recorded, not mounted). Multi-stage `FROM <image> AS <stage>` and `COPY --from=<stage>` work in `phantom-build`. Unknown instructions fail the build rather than being skipped.
 
 ## Building
 
@@ -78,7 +78,7 @@ phantom services logs -f phantom.toml --tail 50
 phantom services down -f phantom.toml
 ```
 
-`phantom services up` launches each service in `depends_on` topological order as a detached warm session with its configured `env`, `volumes`, `ports` (requires `network = true`; cross-service host port collisions fail closed), `cap_add`, `healthcheck`, and `restart` policy (rolling back on failure), and `down` tears them down in reverse order. For init-agnostic supervision under `runit`, `s6`, `dinit`, or `systemd`, run `phantom services up --foreground --supervised [--ready-fd <FD>] [--stop-timeout <SECS>]` (with optional `NOTIFY_SOCKET` best-effort notifications) and pair with `phantom services status --check`. There is no custom bridge/DNS service discovery between fragments yet.
+`phantom services up` launches each service in `depends_on` topological order as a detached warm session with its configured `env`, `volumes`, `ports` (requires `network = true`; cross-service host port collisions fail closed), `cap_add`, `healthcheck`, and `restart` policy (rolling back on failure), and `down` tears them down in reverse order. For init-agnostic supervision under `runit`, `s6`, `dinit`, or `systemd`, run `phantom services up --foreground --supervised [--ready-fd <FD>] [--stop-timeout <SECS>]` (with optional `NOTIFY_SOCKET` best-effort notifications) and pair with `phantom services status --check`. Foreground stacks also allocate stack IPAM addresses (`10.89.0.0/24`) and serve embedded zero-dependency UDP DNS (`*.phantom.local`).
 
 ## Benchmarks
 

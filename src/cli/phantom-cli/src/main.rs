@@ -17,6 +17,7 @@ mod io_utils;
 mod layer;
 mod permission_prompt;
 pub mod session;
+mod subid;
 mod supervision;
 mod ui;
 #[deny(unsafe_code)]
@@ -115,6 +116,23 @@ enum Commands {
     Rmi {
         /// Image reference to remove
         image: String,
+    },
+    /// Export a cached local image to an OCI archive tarball (.tar or .tar.gz)
+    Save {
+        /// Image reference to export
+        image: String,
+        /// Output tarball path (.tar or .tar.gz)
+        #[arg(short = 'o', long = "output")]
+        output: std::path::PathBuf,
+    },
+    /// Import an OCI archive tarball (.tar or .tar.gz) into the local image cache
+    Load {
+        /// Input tarball path (.tar or .tar.gz)
+        #[arg(short = 'i', long = "input")]
+        input: std::path::PathBuf,
+        /// Optional image reference override
+        #[arg(short = 't', long = "tag")]
+        tag: Option<String>,
     },
     /// Network management commands
     Network {
@@ -273,6 +291,8 @@ fn run_cli() -> anyhow::Result<()> {
             return block_on(phantom_build::run(args))?;
         }
         Commands::Pull(args) => return block_on(commands::pull::exec(args))?,
+        Commands::Save { image, output } => return commands::images::save(&image, &output),
+        Commands::Load { input, tag } => return commands::images::load(&input, tag.as_deref()),
         Commands::Explain(args) => return commands::explain::exec(args),
         other => {
             let (app_config, mut registry) = load_config_and_registry()?;
@@ -323,7 +343,11 @@ fn run_cli() -> anyhow::Result<()> {
                 Commands::Status(args) => commands::status::exec(ctx, args)?,
                 #[cfg(feature = "migrate")]
                 Commands::Migrate(_) => unreachable!(),
-                Commands::Build(_) | Commands::Pull(_) | Commands::Explain(_) => unreachable!(),
+                Commands::Build(_)
+                | Commands::Pull(_)
+                | Commands::Save { .. }
+                | Commands::Load { .. }
+                | Commands::Explain(_) => unreachable!(),
             }
         }
     }

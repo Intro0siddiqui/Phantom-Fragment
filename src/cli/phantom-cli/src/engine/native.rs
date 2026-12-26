@@ -378,6 +378,33 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
 
     let command = Command::new(spec)?;
 
+    let subid_pair = if !spec.privileged_root {
+        crate::subid::resolve_subid_pair(host_uid, host_gid)
+    } else {
+        None
+    };
+
+    let subid_sync_pipes = if let Some((sub_uid_map, sub_gid_map)) = subid_pair {
+        let (ready_r, ready_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+            .map_err(|e| NativeFailure::Fatal(format!("subid ready pipe failed: {}", e)))?;
+        let (done_r, done_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+            .map_err(|e| NativeFailure::Fatal(format!("subid done pipe failed: {}", e)))?;
+        Some((ready_r, ready_w, done_r, done_w, sub_uid_map, sub_gid_map))
+    } else {
+        None
+    };
+    let child_subid_sync =
+        subid_sync_pipes
+            .as_ref()
+            .map(|(ready_r, ready_w, done_r, done_w, _, _)| {
+                (
+                    ready_r.as_raw_fd(),
+                    ready_w.as_raw_fd(),
+                    done_r.as_raw_fd(),
+                    done_w.as_raw_fd(),
+                )
+            });
+
     let (read_pipe, write_pipe) =
         std::io::pipe().map_err(|e| NativeFailure::Fatal(format!("pipe failed: {}", e)))?;
     let write_fd = write_pipe.as_raw_fd();
@@ -393,20 +420,28 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
                 std::io::Error::last_os_error()
             )));
         }
-        0 => run_sandbox(
-            cli_pid,
-            write_fd,
-            setup,
-            child_layer,
-            cgroup_procs,
-            uid_map,
-            gid_map,
-            &SandboxCtx {
-                command: &command,
-                spec,
-                last_cap,
-            },
-        ),
+        0 => {
+            let sync_for_child = child_subid_sync.map(|(ready_r, ready_w, done_r, done_w)| {
+                let _ = nix::unistd::close(ready_r);
+                let _ = nix::unistd::close(done_w);
+                (ready_w, done_r)
+            });
+            run_sandbox(
+                cli_pid,
+                write_fd,
+                setup,
+                child_layer,
+                cgroup_procs,
+                uid_map,
+                gid_map,
+                &SandboxCtx {
+                    command: &command,
+                    spec,
+                    last_cap,
+                    subid_sync: sync_for_child,
+                },
+            )
+        }
         pid => pid,
     };
 
@@ -414,6 +449,34 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
 
     // Closing our copy of the write end is required for EOF detection.
     drop(write_pipe);
+
+    if let Some((ready_r, ready_w, done_r, done_w, sub_uid_map, sub_gid_map)) = subid_sync_pipes {
+        drop(ready_w);
+        drop(done_r);
+        let mut sig = [0u8; 1];
+        if read_one_byte_raw(ready_r.as_raw_fd(), &mut sig) == 1 && sig[0] == b'M' {
+            let reply = match crate::subid::apply_newidmap(
+                child as u32,
+                spec.inside_uid,
+                spec.inside_gid,
+                &sub_uid_map,
+                &sub_gid_map,
+            ) {
+                Ok(()) => b'O',
+                Err(e) => {
+                    log::debug!(
+                        "native: apply_newidmap failed for pid {}: {:#}; falling back to single-UID map",
+                        child,
+                        e
+                    );
+                    b'F'
+                }
+            };
+            write_raw(done_w.as_raw_fd(), &[reply]);
+        }
+        drop(ready_r);
+        drop(done_w);
+    }
 
     let message = read_all(read_pipe);
 
@@ -499,6 +562,17 @@ fn read_all(mut reader: impl Read) -> Vec<u8> {
     out
 }
 
+fn read_one_byte_raw(fd: RawFd, buf: &mut [u8; 1]) -> isize {
+    loop {
+        // SAFETY: reading 1 byte from a valid pipe fd created before fork.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast(), 1) };
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return n;
+    }
+}
+
 fn write_raw(fd: RawFd, bytes: &[u8]) {
     // SAFETY: writing to the pipe created before the fork; caller owns the slice.
     unsafe {
@@ -529,6 +603,7 @@ struct SandboxCtx<'a> {
     command: &'a Command,
     spec: &'a NativeSpec,
     last_cap: libc::c_int,
+    subid_sync: Option<(RawFd, RawFd)>,
 }
 
 /// Body of the sandbox child: namespaces, maps, then fork the reaper.
@@ -595,22 +670,35 @@ fn run_sandbox(
     }
 
     if !ctx.spec.privileged_root {
-        // Supplementary groups inherited from the host cannot be cleared here:
-        // `setgroups(2)` is only allowed once `gid_map` exists, and an unprivileged
-        // `gid_map` write requires `setgroups=deny`, which permanently blocks
-        // `setgroups(2)`. They stay in the group list but none of them is mapped in
-        // the new namespace, so they appear as the overflow gid (65534) and grant
-        // nothing on the host. This matches the warm mother's behaviour.
-        if let Err(e) = write_proc_file("/proc/self/setgroups", b"deny")
-            && e.kind() != std::io::ErrorKind::NotFound
-        {
-            report(report_fd, b'U', "write /proc/self/setgroups");
-        }
-        if write_proc_file("/proc/self/uid_map", uid_map.as_bytes()).is_err() {
-            report(report_fd, b'U', "write /proc/self/uid_map");
-        }
-        if write_proc_file("/proc/self/gid_map", gid_map.as_bytes()).is_err() {
-            report(report_fd, b'U', "write /proc/self/gid_map");
+        let mapped_by_parent = if let Some((ready_w, done_r)) = ctx.subid_sync {
+            write_raw(ready_w, b"M");
+            let _ = nix::unistd::close(ready_w);
+            let mut reply = [0u8; 1];
+            let got = read_one_byte_raw(done_r, &mut reply);
+            let _ = nix::unistd::close(done_r);
+            got == 1 && reply[0] == b'O'
+        } else {
+            false
+        };
+
+        if !mapped_by_parent {
+            // Supplementary groups inherited from the host cannot be cleared here:
+            // `setgroups(2)` is only allowed once `gid_map` exists, and an unprivileged
+            // `gid_map` write requires `setgroups=deny`, which permanently blocks
+            // `setgroups(2)`. They stay in the group list but none of them is mapped in
+            // the new namespace, so they appear as the overflow gid (65534) and grant
+            // nothing on the host. This matches the warm mother's behaviour.
+            if let Err(e) = write_proc_file("/proc/self/setgroups", b"deny")
+                && e.kind() != std::io::ErrorKind::NotFound
+            {
+                report(report_fd, b'U', "write /proc/self/setgroups");
+            }
+            if write_proc_file("/proc/self/uid_map", uid_map.as_bytes()).is_err() {
+                report(report_fd, b'U', "write /proc/self/uid_map");
+            }
+            if write_proc_file("/proc/self/gid_map", gid_map.as_bytes()).is_err() {
+                report(report_fd, b'U', "write /proc/self/gid_map");
+            }
         }
     }
 

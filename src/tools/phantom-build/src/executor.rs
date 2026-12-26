@@ -524,6 +524,7 @@ impl BuildExecutor {
         let destination = self.substitute_vars(destination);
 
         if let Some(stage_name) = from_stage {
+            crate::parser::validate_stage_name(stage_name)?;
             log::info!("    COPY --from={} {} {}", stage_name, source, destination);
 
             // Multi-stage copy: get source from previous stage output
@@ -536,7 +537,7 @@ impl BuildExecutor {
             })?;
 
             let source_path = resolve_within(source_dir, &source)?;
-            let dest_path = resolve_within(&self.context.build_rootfs, &destination)?;
+            let mut dest_path = resolve_within(&self.context.build_rootfs, &destination)?;
 
             if !source_path.exists() {
                 anyhow::bail!(
@@ -545,6 +546,31 @@ impl BuildExecutor {
                     stage_name,
                     source_path.display()
                 );
+            }
+
+            // Ensure resolved source cannot escape the stage rootfs via symlinks.
+            let canonical_stage = source_dir.canonicalize().with_context(|| {
+                format!("Failed to canonicalize stage dir: {}", source_dir.display())
+            })?;
+            let canonical_source = source_path.canonicalize().with_context(|| {
+                format!(
+                    "Failed to canonicalize stage source '{}'",
+                    source_path.display()
+                )
+            })?;
+            if !canonical_source.starts_with(&canonical_stage) {
+                anyhow::bail!(
+                    "Source '{}' in stage '{}' escapes stage rootfs via symlink",
+                    source,
+                    stage_name
+                );
+            }
+
+            // If destination ends with '/', treat as directory and append source filename
+            if destination.ends_with('/')
+                && let Some(file_name) = source_path.file_name()
+            {
+                dest_path = dest_path.join(file_name);
             }
 
             // Create parent directories
@@ -556,8 +582,8 @@ impl BuildExecutor {
             }
 
             // Copy file or directory
-            if source_path.is_dir() {
-                copy_dir_recursive(&source_path, &dest_path)?;
+            if canonical_source.is_dir() {
+                copy_dir_recursive(&canonical_source, &dest_path)?;
                 log::info!(
                     "      → Copied directory from stage '{}': {} -> {}",
                     stage_name,
@@ -565,7 +591,7 @@ impl BuildExecutor {
                     destination
                 );
             } else {
-                std::fs::copy(&source_path, &dest_path).context(format!(
+                std::fs::copy(&canonical_source, &dest_path).context(format!(
                     "Failed to copy {} from stage '{}' to {}",
                     source, stage_name, destination
                 ))?;
@@ -799,11 +825,31 @@ impl BuildExecutor {
     /// Finalize stage - save stage output directory for multi-stage copies
     fn finalize_stage(&mut self) -> Result<()> {
         if let Some(stage_name) = self.current_stage.take() {
-            // Create stage output path
-            let stage_output = resolve_within(
-                &self.context.build_rootfs,
-                &format!("stages/{}", stage_name),
-            )?;
+            crate::parser::validate_stage_name(&stage_name)?;
+            // Store stage snapshot as a sibling directory outside build_rootfs
+            // so copying does not recurse into itself.
+            let parent = self
+                .context
+                .build_rootfs
+                .parent()
+                .ok_or_else(|| anyhow::anyhow!("Build rootfs has no parent directory"))?;
+            let stage_output = parent.join(format!(
+                "{}-stage-{}",
+                self.context
+                    .build_rootfs
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or("build"),
+                stage_name
+            ));
+            if stage_output.exists() {
+                fs::remove_dir_all(&stage_output).with_context(|| {
+                    format!(
+                        "Failed to clean existing stage output directory: {}",
+                        stage_output.display()
+                    )
+                })?;
+            }
             fs::create_dir_all(&stage_output).context(format!(
                 "Failed to create stage output directory: {}",
                 stage_output.display()
@@ -1124,5 +1170,54 @@ mod tests {
         // Exercise the same resolution used by COPY/ADD destinations.
         let root = Path::new("/build/rootfs");
         assert!(resolve_within(root, "../../../home/user/.ssh/authorized_keys").is_err());
+    }
+
+    #[tokio::test]
+    async fn test_copy_from_stage_copies_safely_and_rejects_unknown_or_traversal() {
+        let base = std::env::temp_dir().join(format!(
+            "phantom-build-multistage-test-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let stage_dir = base.join("stage-builder");
+        let rootfs_dir = base.join("final-rootfs");
+        fs::create_dir_all(stage_dir.join("out")).unwrap();
+        fs::create_dir_all(&rootfs_dir).unwrap();
+        fs::write(stage_dir.join("out/app"), b"compiled-binary").unwrap();
+
+        let mut ctx = BuildContext::new(&base);
+        ctx.build_rootfs = rootfs_dir.clone();
+        let mut executor = BuildExecutor::new(ctx);
+        executor
+            .stages
+            .insert("builder".to_string(), stage_dir.clone());
+
+        // Happy path with trailing slash
+        executor
+            .execute_copy(Some("builder"), "/out/app", "/usr/local/bin/")
+            .await
+            .unwrap();
+        assert_eq!(
+            fs::read(rootfs_dir.join("usr/local/bin/app")).unwrap(),
+            b"compiled-binary"
+        );
+
+        // Unknown stage fails closed
+        let err = executor
+            .execute_copy(Some("missing"), "/out/app", "/app")
+            .await
+            .unwrap_err();
+        assert!(err.to_string().contains("Stage 'missing' not found"));
+
+        // Source traversal fails closed
+        assert!(
+            executor
+                .execute_copy(Some("builder"), "../../etc/passwd", "/passwd")
+                .await
+                .is_err()
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

@@ -282,6 +282,127 @@ pub(crate) fn prune_cached_images(base_dir: &Path) -> Result<(usize, u64)> {
     Ok((removed_count, freed_bytes))
 }
 
+/// Resolve the default cached images directory without requiring a `CommandContext`.
+fn resolve_default_images_dir() -> PathBuf {
+    if nix::unistd::Uid::effective().is_root() {
+        PathBuf::from("/var/lib/phantom/rootfs")
+    } else {
+        crate::config::PhantomPaths::new().rootfs()
+    }
+}
+
+/// Safely export a cached local image inside `base_dir` to an OCI archive tarball.
+pub(crate) fn save_cached_image(
+    base_dir: &Path,
+    image: &str,
+    output: &Path,
+) -> Result<image_puller::SaveReport> {
+    let simple_name = validate_image_name(image)?;
+
+    if !base_dir.exists() {
+        anyhow::bail!("Image '{}' not found", image);
+    }
+    let base_meta = fs::symlink_metadata(base_dir).with_context(|| {
+        format!(
+            "Failed to inspect images directory '{}'",
+            base_dir.display()
+        )
+    })?;
+    if base_meta.file_type().is_symlink() {
+        anyhow::bail!(
+            "Refusing to read symlinked images directory '{}'",
+            base_dir.display()
+        );
+    }
+    let canon_base = base_dir.canonicalize().with_context(|| {
+        format!(
+            "Failed to canonicalize images directory '{}'",
+            base_dir.display()
+        )
+    })?;
+
+    let normalized_candidate = base_dir.join(&simple_name);
+    let target = if fs::symlink_metadata(&normalized_candidate).is_ok() {
+        normalized_candidate
+    } else if image != simple_name {
+        let direct_candidate = base_dir.join(image);
+        if fs::symlink_metadata(&direct_candidate).is_ok() {
+            direct_candidate
+        } else {
+            anyhow::bail!("Image '{}' not found", image);
+        }
+    } else {
+        anyhow::bail!("Image '{}' not found", image);
+    };
+
+    ensure_safe_child_path(base_dir, &canon_base, &target)?;
+
+    let meta = fs::symlink_metadata(&target)
+        .with_context(|| format!("Failed to inspect image '{}'", target.display()))?;
+    if !meta.is_dir() {
+        anyhow::bail!("Image path '{}' is not a directory", target.display());
+    }
+
+    image_puller::save_image_tar(&target, image, output)
+}
+
+/// Safely import an OCI archive tarball into `images_root`.
+pub(crate) fn load_cached_image(
+    images_root: &Path,
+    input: &Path,
+    tag: Option<&str>,
+) -> Result<image_puller::LoadReport> {
+    if let Some(t) = tag {
+        validate_image_name(t)?;
+    }
+
+    if images_root.exists() {
+        let base_meta = fs::symlink_metadata(images_root).with_context(|| {
+            format!(
+                "Failed to inspect images directory '{}'",
+                images_root.display()
+            )
+        })?;
+        if base_meta.file_type().is_symlink() {
+            anyhow::bail!(
+                "Refusing to load into symlinked images directory '{}'",
+                images_root.display()
+            );
+        }
+    }
+
+    image_puller::load_image_tar(input, images_root, tag)
+}
+
+/// Export a cached local image to an OCI Image Layout tarball (`.tar` or `.tar.gz`).
+pub fn save(image: &str, output: &Path) -> Result<()> {
+    let images_dir = resolve_default_images_dir();
+    let report = save_cached_image(&images_dir, image, output)?;
+    println!(
+        "{} Saved image '{}' to {}",
+        "✓".green(),
+        report.image_ref.cyan(),
+        report.output_path.display()
+    );
+    println!(
+        "  Size:   {} ({} bytes)",
+        format_bytes(report.bytes_written),
+        report.bytes_written
+    );
+    println!("  Digest: {}", report.layer_digest);
+    Ok(())
+}
+
+/// Import an OCI Image Layout tarball (`.tar` or `.tar.gz`) into the local image cache.
+pub fn load(input: &Path, tag: Option<&str>) -> Result<()> {
+    let images_dir = resolve_default_images_dir();
+    let report = load_cached_image(&images_dir, input, tag)?;
+    println!("{} Loaded image '{}'", "✓".green(), report.image_ref.cyan());
+    println!("  Layers: {}", report.layer_count);
+    println!("  Rootfs: {}", report.rootfs_path.display());
+    Ok(())
+}
+
 pub fn exec(ctx: CommandContext, args: ImagesArgs) -> Result<()> {
     use image_puller::ImagePuller;
 
@@ -547,5 +668,69 @@ mod tests {
             safe_img.exists(),
             "prune must fail closed before deleting entries"
         );
+    }
+
+    #[test]
+    fn save_and_load_cached_image_roundtrip() {
+        let src_cache = TempDir::new().unwrap();
+        let dst_cache = TempDir::new().unwrap();
+        let out_dir = TempDir::new().unwrap();
+
+        let img_dir = src_cache.path().join("myorg_app-v1");
+        fs::create_dir_all(img_dir.join("etc")).unwrap();
+        fs::write(img_dir.join("etc/hello.txt"), b"hello oci").unwrap();
+
+        let archive_path = out_dir.path().join("app.tar.gz");
+        let save_report =
+            save_cached_image(src_cache.path(), "myorg/app:v1", &archive_path).unwrap();
+        assert_eq!(save_report.image_ref, "myorg/app:v1");
+        assert!(save_report.bytes_written > 0);
+        assert!(save_report.layer_digest.starts_with("sha256:"));
+        assert!(archive_path.is_file());
+
+        let load_report =
+            load_cached_image(dst_cache.path(), &archive_path, Some("retagged:v2")).unwrap();
+        assert_eq!(load_report.image_ref, "retagged:v2");
+        assert_eq!(load_report.layer_count, 1);
+        assert_eq!(
+            fs::read(load_report.rootfs_path.join("etc/hello.txt")).unwrap(),
+            b"hello oci"
+        );
+    }
+
+    #[test]
+    fn save_cached_image_rejects_traversal_and_symlink() {
+        let cache_dir = TempDir::new().unwrap();
+        let outside_dir = TempDir::new().unwrap();
+        let out_dir = TempDir::new().unwrap();
+        let archive_path = out_dir.path().join("out.tar");
+
+        assert!(save_cached_image(cache_dir.path(), "../outside", &archive_path).is_err());
+
+        fs::write(outside_dir.path().join("secret"), b"nope").unwrap();
+        let link = cache_dir.path().join("evil");
+        symlink(outside_dir.path(), &link).unwrap();
+        assert!(save_cached_image(cache_dir.path(), "evil", &archive_path).is_err());
+        assert!(!archive_path.exists());
+    }
+
+    #[test]
+    fn load_cached_image_rejects_traversal_tag_and_symlink_root() {
+        let src_cache = TempDir::new().unwrap();
+        let out_dir = TempDir::new().unwrap();
+        let img_dir = src_cache.path().join("alpine");
+        fs::create_dir_all(&img_dir).unwrap();
+        fs::write(img_dir.join("data"), b"ok").unwrap();
+
+        let archive_path = out_dir.path().join("alpine.tar");
+        save_cached_image(src_cache.path(), "alpine", &archive_path).unwrap();
+
+        let dst_cache = TempDir::new().unwrap();
+        assert!(load_cached_image(dst_cache.path(), &archive_path, Some("../evil")).is_err());
+
+        let real_dst = TempDir::new().unwrap();
+        let symlink_root = out_dir.path().join("symlink-root");
+        symlink(real_dst.path(), &symlink_root).unwrap();
+        assert!(load_cached_image(&symlink_root, &archive_path, None).is_err());
     }
 }

@@ -262,7 +262,30 @@ fn handle_session_exec(
     let (cap_add, cap_add_mask) =
         parse_cap_add_env(request.env.get(CAP_ADD_ENV).map(String::as_str))?;
 
+    struct IpamGuard<'a> {
+        ipam: &'a Arc<Mutex<network_rs::SubnetAllocator>>,
+        name: Option<String>,
+    }
+    impl Drop for IpamGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(name) = self.name.take() {
+                self.ipam.lock().unwrap().release(&name);
+            }
+        }
+    }
+
     let ports = parse_ports_env(request.env.get(PORTS_ENV).map(String::as_str))?;
+
+    let service_ip = state
+        .ipam
+        .lock()
+        .unwrap()
+        .allocate(session_name)
+        .with_context(|| format!("failed to allocate stack IP for session '{}'", session_name))?;
+    let mut ipam_guard = IpamGuard {
+        ipam: &state.ipam,
+        name: Some(session_name.to_string()),
+    };
 
     let mut clean_env = request.env.clone();
     clean_env.remove(PROFILE_ENV);
@@ -450,6 +473,7 @@ fn handle_session_exec(
         cap_add,
         ports,
         port_forwarder,
+        service_ip: Some(service_ip),
     };
 
     {
@@ -490,10 +514,11 @@ fn handle_session_exec(
         return Err(e);
     }
 
-    // Ownership of mother_pid and mother_cgroup has moved into active_sessions.
+    // Ownership of mother_pid, mother_cgroup, and service_ip has moved into active_sessions.
     // pty_master is ref-counted via Arc<OwnedFd> and closes only after all
     // holders (active_sessions, drainer, attached relay) drop their clones.
     mother_guard.pid = None;
+    ipam_guard.name = None;
 
     let state_drain = Arc::clone(state);
     let rb_drain = Arc::clone(&ring_buffer);
@@ -677,7 +702,11 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
                         &state.config.layers_path,
                         &session_name,
                     ));
-                    session_guard.remove(&session_name);
+                    if let Some(removed) = session_guard.remove(&session_name)
+                        && removed.service_ip.is_some()
+                    {
+                        state.ipam.lock().unwrap().release(&session_name);
+                    }
                     send_response(
                         stream,
                         MessageType::ExecResponse,
@@ -689,7 +718,11 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
                     )?;
                     return Ok(());
                 }
-                session_guard.remove(&session_name);
+                if let Some(removed) = session_guard.remove(&session_name)
+                    && removed.service_ip.is_some()
+                {
+                    state.ipam.lock().unwrap().release(&session_name);
+                }
                 send_error(stream, "session not found")?;
                 return Ok(());
             }

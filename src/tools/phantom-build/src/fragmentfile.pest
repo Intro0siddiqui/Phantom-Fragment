@@ -11,13 +11,16 @@ quoted_string = ${ "\"" ~ string_content ~ "\"" }
 unquoted_string = @{ (!WHITESPACE ~ !NEWLINE ~ ANY)+ }
 value = { quoted_string | unquoted_string }
 
+// Stage names: non-empty ASCII alphanumeric, '_', or '-'
+stage_name = @{ (ASCII_ALPHANUMERIC | "_" | "-")+ }
+
 // Instructions
-from_instruction = { "FROM" ~ value ~ ("AS" ~ identifier)? }
+from_instruction = { "FROM" ~ value ~ (^"AS" ~ stage_name)? }
 run_mount = @{ "--mount=" ~ (!WHITESPACE ~ ANY)+ }
 run_instruction = { "RUN" ~ run_mount* ~ value+ }
 // Path can include slashes, dots, dashes, etc (for COPY paths)
 path = @{ (ASCII_ALPHANUMERIC | "/" | "." | "-" | "_" | ":" | "*")+ }
-copy_from = { "--from=" ~ identifier }
+copy_from = { "--from=" ~ stage_name }
 copy_instruction = { "COPY" ~ copy_from? ~ path+ }
 add_instruction = { "ADD" ~ value ~ value }
 workdir_instruction = { "WORKDIR" ~ value }
