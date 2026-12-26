@@ -105,15 +105,15 @@ pub(crate) fn apply_child_landlock(file_write: bool) -> std::result::Result<(), 
     ctx.apply().map_err(|_| "Landlock restrict_self failed")
 }
 
-/// Drop the capability bounding set and clear the capability sets, then set
-/// `no_new_privs`.
+/// Drop all capabilities except those in `keep_mask`, raise retained
+/// capabilities in the ambient set as supported, and always set `no_new_privs`.
 ///
-/// Fails closed if clearing the capability sets or setting `no_new_privs`
-/// fails, without allocating or logging (safe to call post-fork).
-pub(crate) fn drop_child_capabilities(
+/// When `keep_mask == 0`, behaves identically to `kernel_rs::drop_caps`.
+pub(crate) fn drop_child_capabilities_except(
     last_cap: libc::c_int,
+    keep_mask: u64,
 ) -> std::result::Result<(), &'static str> {
-    kernel_rs::drop_caps(last_cap)
+    kernel_rs::drop_caps_except(last_cap, keep_mask)
 }
 
 /// Write a single value to a procfs control file.

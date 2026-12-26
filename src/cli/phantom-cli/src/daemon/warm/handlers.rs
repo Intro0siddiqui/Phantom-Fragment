@@ -259,11 +259,15 @@ fn handle_session_exec(
         None => Vec::new(),
     };
 
+    let (cap_add, cap_add_mask) =
+        parse_cap_add_env(request.env.get(CAP_ADD_ENV).map(String::as_str))?;
+
     let mut clean_env = request.env.clone();
     clean_env.remove(PROFILE_ENV);
     clean_env.remove(RESTART_POLICY_ENV);
     clean_env.remove(HEALTHCHECK_ENV);
     clean_env.remove(VOLUMES_ENV);
+    clean_env.remove(CAP_ADD_ENV);
 
     let launch_spec = crate::session::SessionLaunchSpec {
         command: request.command.clone(),
@@ -287,6 +291,7 @@ fn handle_session_exec(
     mother_request.env.remove(RESTART_POLICY_ENV);
     mother_request.env.remove(HEALTHCHECK_ENV);
     mother_request.env.remove(VOLUMES_ENV);
+    mother_request.env.remove(CAP_ADD_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());
@@ -315,6 +320,7 @@ fn handle_session_exec(
         None,
         Some((session_layer, LayerKind::Disk)),
         &volumes,
+        cap_add_mask,
     )?;
     let mut mother_guard = MotherGuard {
         pid: Some(mother_pid),
@@ -369,6 +375,7 @@ fn handle_session_exec(
         exit_code: None,
         freeze_after: request.freeze_after,
         checkpoint_dir: None,
+        cap_add: cap_add.clone(),
         volumes: volumes.clone(),
         healthcheck,
         restart_policy,
@@ -423,6 +430,7 @@ fn handle_session_exec(
         started_at: Instant::now(),
         restarting: false,
         volumes,
+        cap_add,
     };
 
     {
@@ -584,6 +592,7 @@ fn execute_command(
     mother_request.env.remove(RESTART_POLICY_ENV);
     mother_request.env.remove(HEALTHCHECK_ENV);
     mother_request.env.remove(VOLUMES_ENV);
+    mother_request.env.remove(CAP_ADD_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());
@@ -1028,6 +1037,7 @@ fn handle_session_sibling_exec(
     request.env.remove(RESTART_POLICY_ENV);
     request.env.remove(HEALTHCHECK_ENV);
     request.env.remove(VOLUMES_ENV);
+    request.env.remove(CAP_ADD_ENV);
     let Some(ref session_name) = request.session else {
         return send_error(stream, "SessionExec request requires a target session name");
     };
@@ -1082,5 +1092,43 @@ fn handle_session_sibling_exec(
                 &format!("SessionExec timed out or disconnected: {}", e),
             )
         }
+    }
+}
+
+/// Parse and re-validate the daemon-side `PHANTOM_CAP_ADD` wire-carrier payload.
+pub(super) fn parse_cap_add_env(raw: Option<&str>) -> Result<(Vec<String>, u64)> {
+    let Some(raw) = raw else {
+        return Ok((Vec::new(), 0));
+    };
+    let parsed: Vec<String> =
+        serde_json::from_str(raw).context("invalid PHANTOM_CAP_ADD payload")?;
+    let validated = capabilities_rs::cap_spec::parse_cap_list(&parsed)
+        .map_err(|e| anyhow::anyhow!("invalid PHANTOM_CAP_ADD entry: {e}"))?;
+    let mask = capabilities_rs::cap_spec::caps_to_mask(&validated)
+        .map_err(|e| anyhow::anyhow!("invalid PHANTOM_CAP_ADD mask: {e}"))?;
+    Ok((capabilities_rs::cap_spec::canonical_names(&validated), mask))
+}
+
+#[cfg(test)]
+mod cap_add_tests {
+    use super::*;
+
+    #[test]
+    fn parse_cap_add_env_handles_none_and_valid_list() {
+        let (names, mask) = parse_cap_add_env(None).unwrap();
+        assert!(names.is_empty());
+        assert_eq!(mask, 0);
+
+        let (names, mask) = parse_cap_add_env(Some(r#"["net_bind_service","CAP_CHOWN"]"#)).unwrap();
+        assert_eq!(names, vec!["CAP_CHOWN", "CAP_NET_BIND_SERVICE"]);
+        assert_eq!(mask, (1u64 << 0) | (1u64 << 10));
+    }
+
+    #[test]
+    fn parse_cap_add_env_fails_closed_on_bad_json_or_denied_cap() {
+        assert!(parse_cap_add_env(Some("not-json")).is_err());
+        assert!(parse_cap_add_env(Some(r#"["CAP_SYS_ADMIN"]"#)).is_err());
+        assert!(parse_cap_add_env(Some(r#"["ALL"]"#)).is_err());
+        assert!(parse_cap_add_env(Some(r#"["UNKNOWN_CAP"]"#)).is_err());
     }
 }

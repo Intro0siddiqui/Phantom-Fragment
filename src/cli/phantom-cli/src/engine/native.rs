@@ -45,7 +45,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI32, Ordering};
 
 use crate::engine::sandbox::{
-    ChildPolicy, apply_child_landlock, drop_child_capabilities, write_proc_file,
+    ChildPolicy, apply_child_landlock, drop_child_capabilities_except, write_proc_file,
 };
 use crate::layer::{ChildLayer, LayerKind, LayerPaths};
 
@@ -97,6 +97,8 @@ pub(crate) struct NativeSpec {
     pub(crate) privileged_root: bool,
     /// Per-fragment cgroup v2 resource limits (memory, CPU, PIDs).
     pub(crate) limits: crate::config::ResourceLimits,
+    /// Bitmask of validated rootless-safe capabilities to retain (`--cap-add`).
+    pub(crate) cap_add_mask: u64,
 }
 
 /// Why the native engine could not run the command.
@@ -905,7 +907,7 @@ fn run_command(report_fd: RawFd, ctx: &SandboxCtx<'_>) -> ! {
             fatal(report_fd, "setuid");
         }
     }
-    if let Err(step) = drop_child_capabilities(last_cap) {
+    if let Err(step) = drop_child_capabilities_except(last_cap, ctx.spec.cap_add_mask) {
         fatal(report_fd, step);
     }
 

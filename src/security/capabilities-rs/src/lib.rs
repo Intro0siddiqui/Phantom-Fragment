@@ -1,6 +1,10 @@
+#![deny(unsafe_code)]
+
 use caps::{CapSet, Capability};
 use std::str::FromStr;
 use thiserror::Error;
+
+pub mod cap_spec;
 
 #[derive(Error, Debug)]
 pub enum CapabilityError {
@@ -8,6 +12,8 @@ pub enum CapabilityError {
     Caps(#[from] caps::errors::CapsError),
     #[error("Invalid capability: {0}")]
     InvalidCap(String),
+    #[error("Disallowed capability: {0}")]
+    DisallowedCap(String),
 }
 
 pub fn drop_capabilities(caps_to_drop: &[&str]) -> Result<(), CapabilityError> {

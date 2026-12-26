@@ -16,6 +16,9 @@ const IFF_UP: i16 = 0x1;
 
 const PR_CAPBSET_DROP: usize = 24;
 const PR_SET_NO_NEW_PRIVS: usize = 38;
+const PR_CAP_AMBIENT: usize = 47;
+const PR_CAP_AMBIENT_RAISE: usize = 2;
+const PR_CAP_AMBIENT_CLEAR_ALL: usize = 4;
 const LINUX_CAPABILITY_VERSION_3: u32 = 0x20080522;
 
 const TIOCGWINSZ: usize = 0x5413;
@@ -109,6 +112,65 @@ export fn phantom_drop_caps(last_cap: c_int) c_int {
     if (sysErr(linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(&data))) != null) {
         return -1;
     }
+    if (sysErr(linux.syscall5(.prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != null) {
+        return -2;
+    }
+    return 0;
+}
+
+/// Drop bounding capabilities `0..=last_cap` except those in `keep_mask`,
+/// restrict effective/permitted/inheritable sets to `current_permitted & keep_mask`,
+/// raise retained capabilities in the ambient set (best-effort as supported by
+/// kernel/userns), and always enable `PR_SET_NO_NEW_PRIVS`.
+/// Returns 0 on success, -1 if `capset` fails, -2 if `PR_SET_NO_NEW_PRIVS` fails,
+/// or -3 if `capget` fails.
+export fn phantom_drop_caps_except(last_cap: c_int, keep_mask: u64) c_int {
+    if (keep_mask == 0) {
+        return phantom_drop_caps(last_cap);
+    }
+
+    var cap: c_int = 0;
+    while (cap <= last_cap) : (cap += 1) {
+        const keep = cap >= 0 and cap < 64 and ((keep_mask >> @as(u6, @intCast(cap))) & 1) != 0;
+        if (!keep) {
+            _ = linux.syscall5(.prctl, PR_CAPBSET_DROP, @as(usize, @intCast(cap)), 0, 0, 0);
+        }
+    }
+
+    const header = CapHeader{
+        .version = LINUX_CAPABILITY_VERSION_3,
+        .pid = 0,
+    };
+    var current = [2]CapData{
+        .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+        .{ .effective = 0, .permitted = 0, .inheritable = 0 },
+    };
+    if (sysErr(linux.syscall2(.capget, @intFromPtr(&header), @intFromPtr(&current))) != null) {
+        return -3;
+    }
+
+    const keep_lo: u32 = @as(u32, @truncate(keep_mask)) & current[0].permitted;
+    const keep_hi: u32 = @as(u32, @truncate(keep_mask >> 32)) & current[1].permitted;
+    const effective_keep: u64 = @as(u64, keep_lo) | (@as(u64, keep_hi) << 32);
+
+    const data = [2]CapData{
+        .{ .effective = keep_lo, .permitted = keep_lo, .inheritable = keep_lo },
+        .{ .effective = keep_hi, .permitted = keep_hi, .inheritable = keep_hi },
+    };
+    if (sysErr(linux.syscall2(.capset, @intFromPtr(&header), @intFromPtr(&data))) != null) {
+        return -1;
+    }
+
+    // Clear ambient first, then raise each retained capability so non-file-cap
+    // binaries preserve them across execve(). Best-effort on older kernels.
+    _ = linux.syscall5(.prctl, PR_CAP_AMBIENT, PR_CAP_AMBIENT_CLEAR_ALL, 0, 0, 0);
+    cap = 0;
+    while (cap <= last_cap and cap < 64) : (cap += 1) {
+        if (((effective_keep >> @as(u6, @intCast(cap))) & 1) != 0) {
+            _ = linux.syscall5(.prctl, PR_CAP_AMBIENT, PR_CAP_AMBIENT_RAISE, @as(usize, @intCast(cap)), 0, 0);
+        }
+    }
+
     if (sysErr(linux.syscall5(.prctl, PR_SET_NO_NEW_PRIVS, 1, 0, 0, 0)) != null) {
         return -2;
     }

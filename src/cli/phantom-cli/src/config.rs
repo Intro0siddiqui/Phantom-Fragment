@@ -99,6 +99,8 @@ pub struct ServiceConfig {
     pub restart: crate::healthcheck::RestartPolicy,
     #[serde(default)]
     pub depends_on: Vec<String>,
+    #[serde(default)]
+    pub cap_add: Vec<String>,
 }
 
 #[derive(Debug, Deserialize, Default, Clone)]
@@ -435,6 +437,8 @@ impl Config {
                     format!("service '{}' has invalid volume spec '{}'", name, raw)
                 })?;
             }
+            capabilities_rs::cap_spec::parse_cap_list(&svc.cap_add)
+                .map_err(|e| anyhow::anyhow!("service '{}' has invalid cap_add: {}", name, e))?;
             for raw in &svc.ports {
                 if !svc.network {
                     anyhow::bail!(
@@ -520,6 +524,35 @@ depends_on = ["ghost"]
 "#;
         let cfg: Config = toml::from_str(missing_toml).unwrap();
         assert!(cfg.resolve_service_order().is_err());
+    }
+
+    #[test]
+    fn validates_and_rejects_service_cap_add() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        let valid_toml = r#"
+[services.web]
+image = "nginx:alpine"
+cap_add = ["net_bind_service", "CAP_CHOWN"]
+"#;
+        let cfg: Config = toml::from_str(valid_toml).unwrap();
+        assert!(cfg.validate_services(tmp.path()).is_ok());
+
+        for bad in ["SYS_ADMIN", "ALL", "CAP_NOT_REAL", "CAP_BPF", ""] {
+            let bad_toml = format!(
+                r#"
+[services.web]
+image = "nginx:alpine"
+cap_add = ["{bad}"]
+"#
+            );
+            let cfg: Config = toml::from_str(&bad_toml).unwrap();
+            let err = cfg.validate_services(tmp.path()).unwrap_err();
+            assert!(
+                err.to_string().contains("invalid cap_add"),
+                "unexpected error for {bad}: {err}"
+            );
+        }
     }
 }
 

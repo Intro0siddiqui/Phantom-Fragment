@@ -48,6 +48,7 @@ phantom run [OPTIONS] COMMAND...          # no image: host fork-exec
 | `--volume <spec>` | `-v` | Bind-mount a host path or named volume (`src:dst[:ro|:rw]`). Not supported with `--warm` |
 | `--device <spec>` | | Pass through a host `/dev/` character or block device (`host[:container][:rwm]`). Fails closed with `--warm` |
 | `--gpus <spec>` | | Expose host GPUs via CDI specs (`/etc/cdi`, `/var/run/cdi`) or `/dev/dri` fallback (`all`, `device=0`, or CDI ID like `nvidia.com/gpu=all`). Fails closed with `--warm` |
+| `--cap-add <cap>` | | Retain a rootless-safe Linux capability (repeatable; e.g., `NET_BIND_SERVICE`). Rejects `ALL`, unknown names, and host-dangerous caps (`CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_BOOT`, `CAP_SYS_TIME`, `CAP_BPF`, `CAP_PERFMON`, `CAP_MAC_ADMIN`, `CAP_MAC_OVERRIDE`, `CAP_SYSLOG`). Preserves `NO_NEW_PRIVS`, Seccomp, and Landlock. Fails closed with `--warm` |
 | `--publish <spec>` | `-p` | Publish a host port (`host_port:guest_port[/tcp|/udp]` or `host_ip:host_port:guest_port[/tcp|/udp]`) |
 | `--root` | `-r` | Run as true root (requires sudo) |
 | `--upper-size <mib>` | | Per-run writable layer cap for cold runs; default `512` (`DEFAULT_UPPER_SIZE_MB`). Must be > 0 |
@@ -85,7 +86,7 @@ phantom run sh -c 'uname -a'                 # no image: host fork-exec
 Named sandboxed fragment sessions keep running after the client disconnects and can be reattached or paused on demand. Sessions run inside a dedicated warm mother fragment with a daemon-owned PTY and a 64 KiB bounded ring buffer scrollback.
 
 ```bash
-phantom session create <image> [cmd...] --name <name> [-p profile] [--freeze-after <secs>] [--detach] [--restart <no|on-failure|always>] [-v/--volume <src:dst[:ro|:rw]>]
+phantom session create <image> [cmd...] --name <name> [-p profile] [--freeze-after <secs>] [--detach] [--restart <no|on-failure|always>] [-v/--volume <src:dst[:ro|:rw]>] [--cap-add <cap>]
 phantom session list
 phantom session attach <name>
 phantom session pause <name>
@@ -98,7 +99,7 @@ phantom session compact <name>
 
 | Subcommand | Purpose |
 |---|---|
-| `create` | Start a named session inside a warm pool slot. `--detach` runs in the background; `--freeze-after <secs>` sets idle auto-freeze duration (requires writable cgroup v2 freezer); `--restart <no\|on-failure\|always>` enables auto-restart supervision (default `no`; 1s–30s backoff, 5-attempt cap, 60s healthy reset); `-v`/`--volume` mounts host paths or named volumes (persisted across restarts) |
+| `create` | Start a named session inside a warm pool slot. `--detach` runs in the background; `--freeze-after <secs>` sets idle auto-freeze duration (requires writable cgroup v2 freezer); `--restart <no\|on-failure\|always>` enables auto-restart supervision (default `no`; 1s–30s backoff, 5-attempt cap, 60s healthy reset); `-v`/`--volume` mounts host paths or named volumes (persisted across restarts); `--cap-add <cap>` retains allowlisted rootless-safe Linux capabilities (persisted across restarts) |
 | `list` | List active sessions (`running`, `detached`, `frozen`), command PID, daemon PID, and `RESTART` policy/count (`no`, `on-failure (N)`, `always (N)`); reaps dead records |
 | `attach` | Connect to an active session, replaying up to 64 KiB of recent PTY output before streaming live stdio |
 | `pause` | Freeze a detached session's cgroup (`cgroup.freeze = 1`). Refused if attached; idempotent if already paused |
@@ -143,6 +144,7 @@ Rebuild with `--features full` (or the individual feature) to enable:
 - `PHANTOM_RESTART_POLICY` — carries the requested session restart policy (`no`, `on-failure`, `always`) to the warm daemon (stripped before exec).
 - `PHANTOM_HEALTHCHECK` — carries a JSON-serialized `HealthcheckConfig` to the warm daemon for session healthcheck supervision (stripped before exec).
 - `PHANTOM_VOLUMES` — carries JSON-serialized `VolumeMount` specs to the warm daemon for session and service bind mounts (stripped before exec).
+- `PHANTOM_CAP_ADD` — carries JSON-serialized canonical capability names to the warm daemon for session and service `--cap-add` / `cap_add` (re-validated by daemon and stripped before child and sibling exec).
 - `PHANTOM_CONFIG` — overrides default config file discovery.
 - `PHANTOM_LOG_JSON` — set to `1` or `true` for JSON-formatted log lines.
 - `HOME` — preserved across `sudo -E` re-exec when elevated privileges are requested.

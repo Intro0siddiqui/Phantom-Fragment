@@ -58,6 +58,7 @@ network-rs = { path = "../../core/network-rs" }
 landlock-rs = { path = "../../security/landlock-rs" }
 cgroups-rs = { path = "../../security/cgroups-rs" }
 seccomp-rs = { path = "../../security/seccomp-rs" }
+capabilities-rs = { path = "../../security/capabilities-rs" }
 image-puller = { path = "../../storage/image-puller" }
 image-store-rs = { path = "../../storage/image-store-rs" }
 oci-registry-rs = { path = "../../storage/oci-registry-rs" }

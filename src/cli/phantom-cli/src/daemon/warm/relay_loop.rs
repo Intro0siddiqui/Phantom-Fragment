@@ -133,6 +133,7 @@ fn spawn_session_instance(
     session_name: &str,
     launch_spec: &crate::session::SessionLaunchSpec,
     volumes: &[crate::volume_spec::VolumeMount],
+    cap_add_mask: u64,
     generation: u32,
 ) -> Result<RespawnedSession> {
     let pty =
@@ -190,6 +191,7 @@ fn spawn_session_instance(
     env.remove(RESTART_POLICY_ENV);
     env.remove(HEALTHCHECK_ENV);
     env.remove(VOLUMES_ENV);
+    env.remove(CAP_ADD_ENV);
     env.insert("PHANTOM_WARM".to_string(), "1".to_string());
     env.insert("PHANTOM_DAEMON_ID".to_string(), state.daemon_id.to_string());
     let rootfs_str = state.config.rootfs_path.to_string_lossy();
@@ -220,6 +222,7 @@ fn spawn_session_instance(
         None,
         Some((session_layer, LayerKind::Disk)),
         volumes,
+        cap_add_mask,
     )?;
     let mut mother_guard = MotherGuard {
         pid: Some(mother_pid),
@@ -499,6 +502,7 @@ pub(super) fn mother_waiter_loop(
                     Arc::clone(&session.ring_buffer),
                     session.healthcheck.clone(),
                     session.volumes.clone(),
+                    session.cap_add.clone(),
                 )
             })
         };
@@ -519,6 +523,7 @@ pub(super) fn mother_waiter_loop(
             ring_buffer,
             healthcheck,
             session_volumes,
+            session_cap_add,
         )) = snapshot
         else {
             break exit_code;
@@ -594,11 +599,25 @@ pub(super) fn mother_waiter_loop(
         }
 
         generation = generation.wrapping_add(1);
+        let cap_add_mask = match capabilities_rs::cap_spec::parse_cap_list(&session_cap_add)
+            .and_then(|caps| capabilities_rs::cap_spec::caps_to_mask(&caps))
+        {
+            Ok(mask) => mask,
+            Err(e) => {
+                log::warn!(
+                    "session '{}' has invalid cap_add on respawn: {}; marking dead",
+                    session_name,
+                    e
+                );
+                break exit_code;
+            }
+        };
         let mut respawned = match spawn_session_instance(
             &state,
             &session_name,
             &spec,
             &session_volumes,
+            cap_add_mask,
             generation,
         ) {
             Ok(r) => r,

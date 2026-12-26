@@ -37,6 +37,8 @@ struct MotherSetup {
     last_cap: libc::c_int,
     /// User-requested bind mounts and named volumes pre-resolved against `root_host`.
     binds: Vec<crate::volume_spec::ChildBindMount>,
+    /// Bitmask of validated rootless-safe capabilities to retain (`--cap-add`).
+    cap_add_mask: u64,
 }
 
 impl MotherSetup {
@@ -51,6 +53,7 @@ impl MotherSetup {
         cgroup_name: &str,
         layer: Option<(PathBuf, LayerKind)>,
         volumes: &[crate::volume_spec::VolumeMount],
+        cap_add_mask: u64,
     ) -> Result<(Self, Option<CgroupManager>)> {
         let policy = resolve_child_policy(&config.security_profile)?;
 
@@ -127,6 +130,7 @@ impl MotherSetup {
                     .expect("generated gid map cannot contain a NUL byte"),
                 last_cap,
                 binds,
+                cap_add_mask,
             },
             cgroup_manager,
         ))
@@ -394,7 +398,8 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
     // Landlock and the capability drop need no privileges; the seccomp filter
     // goes last so it cannot block the remaining setup syscalls.
     apply_child_landlock(setup.policy.file_write).map_err(anyhow::Error::msg)?;
-    drop_child_capabilities(setup.last_cap).map_err(anyhow::Error::msg)?;
+    drop_child_capabilities_except(setup.last_cap, setup.cap_add_mask)
+        .map_err(anyhow::Error::msg)?;
 
     seccomp_rs::apply_profile(setup.policy.seccomp).with_context(|| {
         format!(
@@ -623,7 +628,7 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
     for (key, val) in &request.env {
         if matches!(
             key.as_str(),
-            PROFILE_ENV | RESTART_POLICY_ENV | HEALTHCHECK_ENV | VOLUMES_ENV
+            PROFILE_ENV | RESTART_POLICY_ENV | HEALTHCHECK_ENV | VOLUMES_ENV | CAP_ADD_ENV
         ) {
             continue;
         }
@@ -644,6 +649,7 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
         c"PHANTOM_RESTART_POLICY",
         c"PHANTOM_HEALTHCHECK",
         c"PHANTOM_VOLUMES",
+        c"PHANTOM_CAP_ADD",
     ] {
         // SAFETY: unsetenv(3) with static NUL-terminated ASCII key.
         unsafe {
@@ -1001,7 +1007,7 @@ pub(super) fn spawn_mother_process(
     listener_fd: Option<RawFd>,
     layer: Option<(PathBuf, LayerKind)>,
 ) -> Result<(Pid, UnixStream, Option<CgroupManager>)> {
-    spawn_mother_process_with_volumes(config, cgroup_name, listener_fd, layer, &[])
+    spawn_mother_process_with_volumes(config, cgroup_name, listener_fd, layer, &[], 0)
 }
 
 pub(super) fn spawn_mother_process_with_volumes(
@@ -1010,8 +1016,10 @@ pub(super) fn spawn_mother_process_with_volumes(
     listener_fd: Option<RawFd>,
     layer: Option<(PathBuf, LayerKind)>,
     volumes: &[crate::volume_spec::VolumeMount],
+    cap_add_mask: u64,
 ) -> Result<(Pid, UnixStream, Option<CgroupManager>)> {
-    let (mother_setup, mother_cgroup) = MotherSetup::prepare(config, cgroup_name, layer, volumes)?;
+    let (mother_setup, mother_cgroup) =
+        MotherSetup::prepare(config, cgroup_name, layer, volumes, cap_add_mask)?;
 
     let (daemon_sock, mother_sock) =
         UnixStream::pair().context("Failed to create daemon↔mother socketpair")?;

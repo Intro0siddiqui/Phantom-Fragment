@@ -33,6 +33,8 @@ struct PhantomServiceOut {
     restart: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     depends_on: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    cap_add: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -224,10 +226,14 @@ fn convert_service(
         None => Vec::new(),
     };
 
+    let cap_add = match get("cap_add") {
+        Some(val) => parse_cap_add(val, name, warnings)?,
+        None => Vec::new(),
+    };
+
     for unsupported in [
         "deploy",
         "privileged",
-        "cap_add",
         "devices",
         "networks",
         "env_file",
@@ -254,7 +260,37 @@ fn convert_service(
         healthcheck,
         restart,
         depends_on,
+        cap_add,
     })
+}
+
+fn parse_cap_add(val: &Value, service: &str, warnings: &mut Vec<String>) -> Result<Vec<String>> {
+    let seq = val
+        .as_sequence()
+        .with_context(|| format!("service '{}' cap_add must be a YAML sequence", service))?;
+    let mut caps = Vec::new();
+    let mut seen = std::collections::BTreeSet::new();
+    for item in seq {
+        let raw = item
+            .as_str()
+            .with_context(|| format!("service '{}' cap_add entries must be strings", service))?;
+        match capabilities_rs::cap_spec::parse_cap_spec(raw) {
+            Ok(cap) => {
+                let canonical = cap.as_str().to_string();
+                if seen.insert(canonical.clone()) {
+                    caps.push(canonical);
+                }
+            }
+            Err(err) => {
+                warnings.push(format!(
+                    "service '{}' cap_add entry '{}' skipped: {}",
+                    service, raw, err
+                ));
+            }
+        }
+    }
+    caps.sort();
+    Ok(caps)
 }
 
 fn parse_command(val: &Value, service: &str) -> Result<Vec<String>> {
@@ -710,5 +746,56 @@ networks:
         assert_eq!(parse_duration_secs("2h"), Some(7200));
         assert_eq!(parse_duration_secs("45"), Some(45));
         assert_eq!(parse_duration_secs("bad"), None);
+    }
+
+    #[test]
+    fn migrates_cap_add_and_warns_on_disallowed() {
+        let yaml = r#"
+services:
+  web:
+    image: nginx:alpine
+    cap_add:
+      - net_bind_service
+      - CAP_NET_BIND_SERVICE
+      - chown
+      - SYS_ADMIN
+      - ALL
+      - NOT_A_CAP
+"#;
+        let report = convert_compose_yaml(yaml).unwrap();
+        assert!(
+            report
+                .toml_output
+                .contains("cap_add = [\n    \"CAP_CHOWN\",\n    \"CAP_NET_BIND_SERVICE\",\n]")
+                || report
+                    .toml_output
+                    .contains("cap_add = [\"CAP_CHOWN\", \"CAP_NET_BIND_SERVICE\"]"),
+            "unexpected toml output:\n{}",
+            report.toml_output
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("SYS_ADMIN") && w.contains("skipped"))
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("ALL") && w.contains("skipped"))
+        );
+        assert!(
+            report
+                .warnings
+                .iter()
+                .any(|w| w.contains("NOT_A_CAP") && w.contains("skipped"))
+        );
+        assert!(
+            !report
+                .warnings
+                .iter()
+                .any(|w| w.contains("not yet mapped into phantom.toml"))
+        );
     }
 }

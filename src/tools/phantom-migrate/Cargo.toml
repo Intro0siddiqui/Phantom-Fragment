@@ -24,6 +24,7 @@ env_logger = { workspace = true }
 
 # Our parser
 phantom-build = { path = "../phantom-build" }
+capabilities-rs = { path = "../../security/capabilities-rs" }
 
 # For container import
 tar = "0.4"

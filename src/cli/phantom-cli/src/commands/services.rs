@@ -182,7 +182,7 @@ async fn up(
             let svc = &cfg.services[svc_name];
             let profile = svc.profile.as_deref().unwrap_or("sandbox");
             println!(
-                "  {}. {} -> session '{}' (image={}, profile={}, restart={}, env={}, volumes={}, healthcheck={})",
+                "  {}. {} -> session '{}' (image={}, profile={}, restart={}, env={}, volumes={}, cap_add={}, healthcheck={})",
                 idx + 1,
                 svc_name,
                 sess_name,
@@ -191,6 +191,7 @@ async fn up(
                 svc.restart.as_str(),
                 svc.env.len(),
                 svc.volumes.len(),
+                svc.cap_add.len(),
                 svc.healthcheck.is_some()
             );
         }
@@ -244,6 +245,7 @@ async fn up(
             env: &svc.env,
             healthcheck: svc.healthcheck.as_ref(),
             volumes: &svc.volumes,
+            cap_add: &svc.cap_add,
         };
 
         if let Err(e) = session::create_with_options(&opts) {
@@ -379,6 +381,7 @@ mod tests {
             healthcheck: None,
             restart: RestartPolicy::OnFailure,
             depends_on: Vec::new(),
+            cap_add: Vec::new(),
         }
     }
 

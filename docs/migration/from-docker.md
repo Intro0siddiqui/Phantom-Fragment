@@ -22,6 +22,7 @@ This guide covers what actually transfers. Several Docker features have **no equ
 | `docker run -v src:dst` | `phantom run -v src:dst[:ro\|:rw]` / `phantom session create -v ...` | bind mounts and named volumes on cold runs, sessions, and `phantom services` (not with `run --warm`) |
 | `docker run --device /dev/...` | `phantom run --device /dev/src[:/dev/dst][:rwm]` | safe host char/block device passthrough on cold runs (fails closed with `--warm`) |
 | `docker run --gpus all` | `phantom run --gpus all` / `device=0` / `nvidia.com/gpu=all` | CDI spec resolution (`/etc/cdi`, `/var/run/cdi`) with `/dev/dri` fallback for `all` (fails closed with `--warm`) |
+| `docker run --cap-add CAP` | `phantom run --cap-add CAP` / `phantom session create --cap-add CAP` / `cap_add = [...]` | rootless-safe allowlist only; rejects `ALL`, unknown names, and host-dangerous caps (`CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_BOOT`, `CAP_SYS_TIME`, `CAP_BPF`, `CAP_PERFMON`, `CAP_MAC_ADMIN`, `CAP_MAC_OVERRIDE`, `CAP_SYSLOG`). Preserves `NO_NEW_PRIVS`, Seccomp, and Landlock |
 | `docker ps` | `phantom list` | registry-backed, not a live process list |
 | `docker rm` | `phantom destroy` | removes registry entry |
 | `docker logs` | `phantom logs` | reads `~/.phantom/logs/<name>.log` |
@@ -37,7 +38,7 @@ This guide covers what actually transfers. Several Docker features have **no equ
 | `docker compose` | native format is TOML (`phantom services up\|down\|status\|validate`); convert YAML with `phantom migrate compose docker-compose.yml -o phantom.toml` (`--features migrate`) |
 | `docker commit` | no commit |
 | `docker save` / `load` | no image export/import |
-| `--privileged`, `--cap-add` | no capability *addition*; the runtime only drops |
+| `--privileged`, `--cap-add ALL`, host-dangerous caps | rejected fail-closed; only rootless-safe capabilities can be retained |
 | custom networks / DNS discovery | no bridge/ipvlan/macvlan lifecycle, no container-to-container name resolution |
 
 ## Dockerfile → Fragmentfile

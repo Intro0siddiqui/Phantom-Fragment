@@ -114,6 +114,10 @@ pub struct RunArgs {
     #[arg(long = "device")]
     pub devices: Vec<String>,
 
+    /// Add a rootless-safe Linux capability (repeatable; e.g. NET_BIND_SERVICE)
+    #[arg(long = "cap-add")]
+    pub cap_add: Vec<String>,
+
     /// Expose host GPUs via CDI specs or /dev/dri fallback (e.g. all, device=0, nvidia.com/gpu=all)
     #[arg(long = "gpus")]
     pub gpus: Option<String>,
@@ -217,6 +221,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         network,
         volumes,
         devices,
+        cap_add,
         gpus,
         publish,
         root,
@@ -238,9 +243,16 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
     if !devices.is_empty() && warm {
         anyhow::bail!("--device is not supported with --warm; re-run without --warm");
     }
+    if !cap_add.is_empty() && warm {
+        anyhow::bail!("--cap-add is not supported with --warm; re-run without --warm");
+    }
     if gpus.is_some() && warm {
         anyhow::bail!("--gpus is not supported with --warm; re-run without --warm");
     }
+    let parsed_caps = capabilities_rs::cap_spec::parse_cap_list(&cap_add)
+        .map_err(|e| anyhow::anyhow!("Invalid --cap-add specification: {e}"))?;
+    let cap_add_mask = capabilities_rs::cap_spec::caps_to_mask(&parsed_caps)
+        .map_err(|e| anyhow::anyhow!("Invalid --cap-add capability mask: {e}"))?;
     let mut parsed_volumes: Vec<crate::volume_spec::VolumeMount> = volumes
         .iter()
         .map(|raw| crate::volume_spec::parse_volume_spec(raw, &paths.volumes()))
@@ -591,7 +603,11 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         };
 
         let mut env: Vec<(String, String)> = std::env::vars()
-            .filter(|(key, _)| key != crate::daemon::PROFILE_ENV && key != "PATH")
+            .filter(|(key, _)| {
+                key != crate::daemon::PROFILE_ENV
+                    && key != crate::daemon::CAP_ADD_ENV
+                    && key != "PATH"
+            })
             .collect();
         env.push((
             "PATH".to_string(),
@@ -691,6 +707,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
                 &app_config.security,
                 app_config.get_profile(&profile_name),
             ),
+            cap_add_mask,
         };
         ui::info("Engine:", "native");
         let exit_code = match crate::engine::native::execute(&spec) {

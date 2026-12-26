@@ -10,6 +10,7 @@ use std::os::unix::io::{FromRawFd, OwnedFd, RawFd};
 unsafe extern "C" {
     fn phantom_bring_up_loopback() -> c_int;
     fn phantom_drop_caps(last_cap: c_int) -> c_int;
+    fn phantom_drop_caps_except(last_cap: c_int, keep_mask: u64) -> c_int;
     fn phantom_tty_get_winsize(fd: c_int, rows: *mut u16, cols: *mut u16) -> c_int;
     fn phantom_tty_set_winsize(fd: c_int, rows: u16, cols: u16) -> c_int;
     fn phantom_tty_set_ctty(fd: c_int) -> c_int;
@@ -42,6 +43,23 @@ pub fn drop_caps(last_cap: i32) -> Result<(), &'static str> {
     match unsafe { phantom_drop_caps(last_cap as c_int) } {
         0 => Ok(()),
         -1 => Err("capset failed"),
+        _ => Err("prctl(PR_SET_NO_NEW_PRIVS) failed"),
+    }
+}
+
+/// Drop all capabilities except those set in `keep_mask` (intersected with the
+/// process's current permitted set so privileges can never escalate), raise the
+/// retained capabilities in the ambient set as supported by the kernel/userns,
+/// and always enable `PR_SET_NO_NEW_PRIVS`.
+///
+/// When `keep_mask == 0`, behaves identically to [`drop_caps`].
+pub fn drop_caps_except(last_cap: i32, keep_mask: u64) -> Result<(), &'static str> {
+    // SAFETY: invokes capget(2), prctl(PR_CAPBSET_DROP), capset(2),
+    // prctl(PR_CAP_AMBIENT), and prctl(PR_SET_NO_NEW_PRIVS) using stack memory.
+    match unsafe { phantom_drop_caps_except(last_cap as c_int, keep_mask) } {
+        0 => Ok(()),
+        -1 => Err("capset failed"),
+        -3 => Err("capget failed"),
         _ => Err("prctl(PR_SET_NO_NEW_PRIVS) failed"),
     }
 }

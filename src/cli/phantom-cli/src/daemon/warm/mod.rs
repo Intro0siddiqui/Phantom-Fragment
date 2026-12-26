@@ -41,7 +41,7 @@ use nix::unistd::{ForkResult, Pid, execvp, fork};
 use std::ffi::CString;
 
 use crate::engine::sandbox::{
-    ChildPolicy, apply_child_landlock, drop_child_capabilities, resolve_child_policy,
+    ChildPolicy, apply_child_landlock, drop_child_capabilities_except, resolve_child_policy,
     write_proc_file,
 };
 use crate::layer::{ChildLayer, LayerKind};

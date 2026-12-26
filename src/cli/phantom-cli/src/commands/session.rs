@@ -3,8 +3,8 @@ use std::collections::HashMap;
 
 use crate::commands::CommandContext;
 use crate::daemon::{
-    ExecRequest, HEALTHCHECK_ENV, PROFILE_ENV, RESTART_POLICY_ENV, VOLUMES_ENV, attach_session,
-    exec_session_in_daemon,
+    CAP_ADD_ENV, ExecRequest, HEALTHCHECK_ENV, PROFILE_ENV, RESTART_POLICY_ENV, VOLUMES_ENV,
+    attach_session, exec_session_in_daemon,
 };
 use crate::fragment_pool::{FragmentPool, pool_dir};
 use crate::session::{SessionState, SessionStore, session_is_alive};
@@ -36,6 +36,9 @@ pub enum SessionCommands {
         /// Bind-mount host path or named volume into the session (src:dst[:ro|:rw])
         #[arg(short = 'v', long = "volume")]
         volumes: Vec<String>,
+        /// Add a rootless-safe Linux capability (repeatable; e.g. NET_BIND_SERVICE)
+        #[arg(long = "cap-add")]
+        cap_add: Vec<String>,
     },
     /// List active sessions
     List,
@@ -105,6 +108,7 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
             detach,
             restart,
             volumes,
+            cap_add,
         } => {
             let empty_env = HashMap::new();
             create_with_options(&SessionCreateOptions {
@@ -118,6 +122,7 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
                 env: &empty_env,
                 healthcheck: None,
                 volumes: &volumes,
+                cap_add: &cap_add,
             })
         }
         SessionCommands::List => list(),
@@ -152,6 +157,7 @@ pub struct SessionCreateOptions<'a> {
     pub env: &'a HashMap<String, String>,
     pub healthcheck: Option<&'a crate::healthcheck::HealthcheckConfig>,
     pub volumes: &'a [String],
+    pub cap_add: &'a [String],
 }
 
 #[cfg(test)]
@@ -176,6 +182,7 @@ pub fn create(
         env: &empty_env,
         healthcheck: None,
         volumes: &[],
+        cap_add: &[],
     })
 }
 
@@ -259,11 +266,16 @@ pub fn create_with_options(opts: &SessionCreateOptions<'_>) -> Result<()> {
         .map(|raw| crate::volume_spec::parse_volume_spec(raw, &volumes_dir))
         .collect::<Result<Vec<_>>>()?;
 
+    let parsed_caps = capabilities_rs::cap_spec::parse_cap_list(opts.cap_add)
+        .map_err(|e| anyhow::anyhow!("Invalid --cap-add specification: {e}"))?;
+    let canonical_caps = capabilities_rs::cap_spec::canonical_names(&parsed_caps);
+
     let mut env = opts.env.clone();
     env.remove(PROFILE_ENV);
     env.remove(RESTART_POLICY_ENV);
     env.remove(HEALTHCHECK_ENV);
     env.remove(VOLUMES_ENV);
+    env.remove(CAP_ADD_ENV);
     env.insert(PROFILE_ENV.to_string(), profile.to_string());
     if restart != crate::healthcheck::RestartPolicy::No {
         env.insert(RESTART_POLICY_ENV.to_string(), restart.as_str().to_string());
@@ -277,6 +289,11 @@ pub fn create_with_options(opts: &SessionCreateOptions<'_>) -> Result<()> {
         let serialized =
             serde_json::to_string(&parsed_volumes).context("failed to serialize volume mounts")?;
         env.insert(VOLUMES_ENV.to_string(), serialized);
+    }
+    if !canonical_caps.is_empty() {
+        let serialized =
+            serde_json::to_string(&canonical_caps).context("failed to serialize cap_add list")?;
+        env.insert(CAP_ADD_ENV.to_string(), serialized);
     }
 
     let request = ExecRequest {

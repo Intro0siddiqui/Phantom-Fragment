@@ -118,6 +118,9 @@ pub struct SessionMeta {
     /// Path to on-disk checkpoint bundle when checkpointed (Rung 2).
     #[serde(default)]
     pub checkpoint_dir: Option<PathBuf>,
+    /// Validated canonical capability names retained by the session (`--cap-add`).
+    #[serde(default)]
+    pub cap_add: Vec<String>,
     /// Bind mounts / named volumes attached to this session.
     #[serde(default)]
     pub volumes: Vec<crate::volume_spec::VolumeMount>,
@@ -497,6 +500,7 @@ mod tests {
             freeze_after: None,
             checkpoint_dir: None,
             volumes: Vec::new(),
+            cap_add: Vec::new(),
             healthcheck: None,
             restart_policy: crate::healthcheck::RestartPolicy::No,
             restart_count: 0,

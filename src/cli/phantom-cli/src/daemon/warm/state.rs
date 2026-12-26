@@ -62,6 +62,7 @@ pub struct ActiveSession {
     pub session_exec_pending: Arc<Mutex<HashMap<u64, std::sync::mpsc::SyncSender<ExecResponse>>>>,
     pub session_exec_next_id: Arc<AtomicU64>,
     pub volumes: Vec<crate::volume_spec::VolumeMount>,
+    pub cap_add: Vec<String>,
     pub healthcheck: Option<crate::healthcheck::HealthcheckConfig>,
     pub restart_policy: crate::healthcheck::RestartPolicy,
     pub restart_count: u32,

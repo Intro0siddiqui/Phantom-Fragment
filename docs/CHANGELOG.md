@@ -11,6 +11,10 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 ## [Unreleased]
 
 ### Added
+- **Rootless-safe `--cap-add` and `cap_add = [...]`** (2026-12-25):
+  - Added safe-Rust capability parser/validator in `capabilities-rs` (`cap_spec.rs`, `#![deny(unsafe_code)]`) normalizing case and optional `CAP_` prefix, rejecting `ALL`, unknown names, empty strings, NUL bytes, and host-dangerous capabilities (`CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_BOOT`, `CAP_SYS_TIME`, `CAP_BPF`, `CAP_PERFMON`, `CAP_MAC_ADMIN`, `CAP_MAC_OVERRIDE`, `CAP_SYSLOG`) while preserving `PR_SET_NO_NEW_PRIVS`, Seccomp, and Landlock.
+  - Added `phantom_drop_caps_except` in `kernel-rs` (`kernel.zig` + safe Rust wrapper) to retain only requested capabilities across bounding/effective/permitted/inheritable/ambient sets (best-effort ambient raise) while dropping all others.
+  - Wired repeatable `--cap-add <CAP>` into cold `phantom run` (fails closed with `--warm`), warm `phantom session create` via `PHANTOM_CAP_ADD` wire carrier (re-validated in `daemon/warm/handlers.rs`, applied in `daemon/warm/mother.rs`, persisted across restarts, and stripped before child and sibling exec), `[services.*]` `cap_add = [...]` in `phantom.toml`, and Docker Compose `cap_add` migration in `phantom-migrate` (normalizes/dedupes allowed caps and warns/skips disallowed entries).
 - **Session & service volumes, `--device`, and `--gpus` (CDI + `/dev/dri`)** (2026-12-25):
   - Added `-v/--volume` to `phantom session create` and lifted the volume block in `phantom services up` via `PHANTOM_VOLUMES` wire carrier (stripped before exec), `MotherSetup` bind mounts before `chroot` + Landlock, and volume persistence across automatic session respawns.
   - Added safe-Rust `--device <host>[:<container>][:<rwm>]` passthrough (`device_spec.rs`, `#![deny(unsafe_code)]`) for cold `phantom run` (verifies `/dev/` char/block nodes, symlink-safe target creation, fails closed with `--warm`).

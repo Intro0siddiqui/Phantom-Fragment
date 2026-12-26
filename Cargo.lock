@@ -2730,6 +2730,7 @@ dependencies = [
  "aes-gcm",
  "anyhow",
  "base64 0.21.7",
+ "capabilities-rs",
  "cc",
  "cgroups-rs",
  "checkpoint-rs",
@@ -2821,6 +2822,7 @@ name = "phantom-migrate"
 version = "3.1.0"
 dependencies = [
  "anyhow",
+ "capabilities-rs",
  "clap",
  "env_logger",
  "log",

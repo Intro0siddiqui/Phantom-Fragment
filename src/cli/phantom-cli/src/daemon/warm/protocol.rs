@@ -33,6 +33,11 @@ pub const HEALTHCHECK_ENV: &str = "PHANTOM_HEALTHCHECK";
 /// `Vec<VolumeMount>` over the v1 wire format. Stripped before child exec.
 pub const VOLUMES_ENV: &str = "PHANTOM_VOLUMES";
 
+/// Reserved environment variable that carries JSON-serialized validated
+/// capability names (`Vec<String>`) over the v1 wire format. Re-validated by
+/// the daemon and stripped before child exec.
+pub const CAP_ADD_ENV: &str = "PHANTOM_CAP_ADD";
+
 /// Marker prefix for a pool/profile mismatch in an error response.
 ///
 /// The client must treat this as fatal instead of falling back to cold: a
