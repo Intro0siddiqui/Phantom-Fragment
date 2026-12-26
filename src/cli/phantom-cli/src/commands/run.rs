@@ -6,87 +6,182 @@ use crate::permission_prompt::{self, print_continue_without_info};
 use crate::ui;
 use anyhow::Context;
 use colored::*;
+use image_puller::image_config::{
+    OciImageConfig, parse_env_arg, parse_env_file, read_image_config, resolve_command,
+};
 use security_rs::{CgroupPolicy, PrivilegeChoice, SeccompRule, SecurityPolicy};
-use std::path::{Path, PathBuf};
+use std::collections::HashMap;
+use std::path::PathBuf;
 
-/// Image configuration stored with built images
-#[derive(Debug, Clone, serde::Deserialize)]
-pub struct ImageConfig {
-    pub entrypoint: Option<Vec<String>>,
-    pub cmd: Option<Vec<String>>,
-    pub user: String,
+/// Reserved wire-carrier environment keys used internally by the warm daemon
+/// protocol. These must always be stripped from user and image environments.
+const RESERVED_WIRE_ENV_KEYS: [&str; 6] = [
+    crate::daemon::PROFILE_ENV,
+    crate::daemon::CAP_ADD_ENV,
+    crate::daemon::PORTS_ENV,
+    crate::daemon::VOLUMES_ENV,
+    crate::daemon::RESTART_POLICY_ENV,
+    crate::daemon::HEALTHCHECK_ENV,
+];
+
+fn is_reserved_wire_key(key: &str) -> bool {
+    RESERVED_WIRE_ENV_KEYS.contains(&key)
 }
 
-impl Default for ImageConfig {
-    fn default() -> Self {
-        Self {
-            entrypoint: None,
-            cmd: None,
-            user: "root".to_string(),
-        }
+fn load_image_config_for_name(image_name: &str, paths: &PhantomPaths) -> Option<OciImageConfig> {
+    let primary = paths
+        .rootfs()
+        .join(image_name.replace(':', "-").replace('/', "_"));
+    if let Some(cfg) = read_image_config(&primary) {
+        return Some(cfg);
     }
-}
-
-/// Read image configuration from phantom-config.json
-fn read_image_config(image_path: &Path) -> Option<ImageConfig> {
-    let config_path = image_path.join("phantom-config.json");
-    if config_path.exists()
-        && let Ok(content) = std::fs::read_to_string(&config_path)
-        && let Ok(config) = serde_json::from_str(&content)
-    {
-        return Some(config);
+    let legacy = paths.rootfs().join(image_name.replace([':', '/'], "_"));
+    if legacy != primary {
+        return read_image_config(&legacy);
     }
     None
 }
 
-/// Get the final command by combining ENTRYPOINT + CMD
-fn get_command_for_image(
-    image_name: &str,
-    user_cmd: Vec<String>,
-    paths: &PhantomPaths,
-) -> (Vec<String>, Option<String>) {
-    // Try to find image in rootfs
-    let simple_name = image_name.replace([':', '/'], "_");
-    let image_path = paths.rootfs().join(&simple_name);
-
-    if let Some(config) = read_image_config(&image_path) {
-        let mut final_cmd = Vec::new();
-
-        // ENTRYPOINT + user CMD (or image CMD if no user CMD)
-        if let Some(entrypoint) = &config.entrypoint {
-            final_cmd.extend(entrypoint.clone());
-        }
-
-        let cmd_to_use = if !user_cmd.is_empty() {
-            user_cmd
-        } else if let Some(cmd) = &config.cmd {
-            cmd.clone()
+fn parse_entrypoint_override(raw: Option<&str>) -> Option<Vec<String>> {
+    raw.map(|s| {
+        if s.is_empty() {
+            Vec::new()
         } else {
-            vec![]
-        };
-
-        final_cmd.extend(cmd_to_use);
-
-        // If no command at all, use shell
-        if final_cmd.is_empty() {
-            final_cmd = vec!["/bin/sh".to_string()];
+            vec![s.to_string()]
         }
+    })
+}
 
-        log::info!(
-            "Using image config: entrypoint={:?}, cmd={:?}",
-            config.entrypoint,
-            config.cmd
-        );
-        return (final_cmd, Some(config.user));
+fn validate_workdir(dir: &str) -> anyhow::Result<()> {
+    if dir.contains('\0') {
+        anyhow::bail!("--workdir / image WorkingDir cannot contain NUL byte");
     }
+    Ok(())
+}
 
-    // Fallback to user command or shell
-    let cmd = if user_cmd.is_empty() {
-        vec!["/bin/sh".to_string()]
-    } else {
-        user_cmd
-    };
-    (cmd, None)
+fn resolve_effective_command(
+    img_cfg: Option<&OciImageConfig>,
+    entrypoint_override: Option<&str>,
+    cli_cmd: &[String],
+) -> Vec<String> {
+    let ep_override = parse_entrypoint_override(entrypoint_override);
+    let default_cfg = OciImageConfig::default();
+    let cfg = img_cfg.unwrap_or(&default_cfg);
+    let mut final_cmd = resolve_command(cfg, ep_override.as_deref(), cli_cmd);
+    if final_cmd.is_empty() {
+        final_cmd.push("/bin/sh".to_string());
+    }
+    final_cmd
+}
+
+fn resolve_effective_workdir(
+    cli_workdir: Option<&str>,
+    img_cfg: Option<&OciImageConfig>,
+) -> anyhow::Result<Option<String>> {
+    let wd = cli_workdir
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            img_cfg
+                .and_then(|c| c.working_dir.as_deref())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        });
+    if let Some(ref dir) = wd {
+        validate_workdir(dir)?;
+    }
+    Ok(wd)
+}
+
+fn resolve_effective_user(
+    root: bool,
+    cli_user: Option<&str>,
+    img_cfg: Option<&OciImageConfig>,
+) -> Option<String> {
+    if root {
+        return None;
+    }
+    cli_user
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            img_cfg
+                .and_then(|c| c.user.as_deref())
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+        })
+}
+
+fn upsert_env(env: &mut Vec<(String, String)>, key: String, val: String) {
+    if is_reserved_wire_key(&key) {
+        return;
+    }
+    env.retain(|(existing, _)| existing != &key);
+    env.push((key, val));
+}
+
+fn resolve_container_env(
+    base_env: Vec<(String, String)>,
+    gpu_env: &HashMap<String, String>,
+    image_env: &[String],
+    env_file_entries: &[(String, String)],
+    cli_env_entries: &[(String, String)],
+) -> Vec<(String, String)> {
+    let mut env: Vec<(String, String)> = base_env
+        .into_iter()
+        .filter(|(key, _)| !is_reserved_wire_key(key) && key != "PATH")
+        .collect();
+    env.push((
+        "PATH".to_string(),
+        "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+    ));
+    for (k, v) in gpu_env {
+        upsert_env(&mut env, k.clone(), v.clone());
+    }
+    for raw in image_env {
+        if let Some((k, v)) = raw.split_once('=')
+            && !k.is_empty()
+            && !k.contains('\0')
+            && !v.contains('\0')
+        {
+            upsert_env(&mut env, k.to_string(), v.to_string());
+        }
+    }
+    for (k, v) in env_file_entries {
+        upsert_env(&mut env, k.clone(), v.clone());
+    }
+    for (k, v) in cli_env_entries {
+        upsert_env(&mut env, k.clone(), v.clone());
+    }
+    env
+}
+
+fn validate_warm_flags(args: &RunArgs) -> anyhow::Result<()> {
+    if !args.warm {
+        return Ok(());
+    }
+    if !args.volumes.is_empty() {
+        anyhow::bail!("--volume is not supported with --warm; re-run without --warm");
+    }
+    if !args.devices.is_empty() {
+        anyhow::bail!("--device is not supported with --warm; re-run without --warm");
+    }
+    if !args.cap_add.is_empty() {
+        anyhow::bail!("--cap-add is not supported with --warm; re-run without --warm");
+    }
+    if args.gpus.is_some() {
+        anyhow::bail!("--gpus is not supported with --warm; re-run without --warm");
+    }
+    if args.entrypoint.is_some() {
+        anyhow::bail!("--entrypoint is not supported with --warm; re-run without --warm");
+    }
+    if args.workdir.is_some() {
+        anyhow::bail!("--workdir is not supported with --warm; re-run without --warm");
+    }
+    if args.user.is_some() {
+        anyhow::bail!("--user is not supported with --warm; re-run without --warm");
+    }
+    Ok(())
 }
 
 #[derive(clap::Args, Debug, Clone)]
@@ -125,6 +220,26 @@ pub struct RunArgs {
     /// Publish a host port to the fragment (host_port:guest_port[/tcp|/udp] or host_ip:host_port:guest_port[/tcp|/udp])
     #[arg(short = 'p', long = "publish")]
     pub publish: Vec<String>,
+
+    /// Set an environment variable inside the fragment (KEY=VAL or inherited KEY)
+    #[arg(short = 'e', long = "env")]
+    pub env: Vec<String>,
+
+    /// Read environment variables from a file (repeatable)
+    #[arg(long = "env-file")]
+    pub env_file: Vec<PathBuf>,
+
+    /// Working directory inside the fragment
+    #[arg(short = 'w', long = "workdir")]
+    pub workdir: Option<String>,
+
+    /// User to run as inside the fragment (user[:group] or uid[:gid])
+    #[arg(short = 'u', long = "user")]
+    pub user: Option<String>,
+
+    /// Override the image ENTRYPOINT (empty string clears it)
+    #[arg(long = "entrypoint")]
+    pub entrypoint: Option<String>,
 
     /// Run as true root (requires sudo)
     #[arg(short = 'r', long)]
@@ -208,6 +323,8 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
     // Determine if we should use graceful mode for security features
     let graceful_security = privilege_choice == PrivilegeChoice::ContinueWithout;
 
+    validate_warm_flags(&args)?;
+
     let CommandContext {
         config: app_config,
         paths,
@@ -224,6 +341,11 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         cap_add,
         gpus,
         publish,
+        env: cli_env,
+        env_file,
+        workdir: cli_workdir,
+        user: cli_user,
+        entrypoint: entrypoint_override,
         root,
         upper_size,
         memory,
@@ -237,18 +359,19 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         config: config_path_opt,
     } = args;
 
-    if !volumes.is_empty() && warm {
-        anyhow::bail!("--volume is not supported with --warm; re-run without --warm");
+    if let Some(ref wd) = cli_workdir {
+        validate_workdir(wd)?;
     }
-    if !devices.is_empty() && warm {
-        anyhow::bail!("--device is not supported with --warm; re-run without --warm");
+
+    let mut env_file_entries: Vec<(String, String)> = Vec::new();
+    for path in &env_file {
+        env_file_entries.extend(parse_env_file(path)?);
     }
-    if !cap_add.is_empty() && warm {
-        anyhow::bail!("--cap-add is not supported with --warm; re-run without --warm");
+    let mut cli_env_entries: Vec<(String, String)> = Vec::new();
+    for raw in &cli_env {
+        cli_env_entries.push(parse_env_arg(raw)?);
     }
-    if gpus.is_some() && warm {
-        anyhow::bail!("--gpus is not supported with --warm; re-run without --warm");
-    }
+
     let parsed_caps = capabilities_rs::cap_spec::parse_cap_list(&cap_add)
         .map_err(|e| anyhow::anyhow!("Invalid --cap-add specification: {e}"))?;
     let cap_add_mask = capabilities_rs::cap_spec::caps_to_mask(&parsed_caps)
@@ -261,7 +384,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         .iter()
         .map(|raw| crate::device_spec::parse_device_spec(raw))
         .collect::<anyhow::Result<Vec<_>>>()?;
-    let mut gpu_env: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    let mut gpu_env: HashMap<String, String> = HashMap::new();
     if let Some(ref gpu_spec) = gpus {
         let cdi_dirs: Vec<PathBuf> = crate::cdi::DEFAULT_CDI_DIRS
             .iter()
@@ -291,20 +414,17 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
     let (final_image, user_command) = parse_run_args(image_or_command, command);
     let pull = !no_pull;
 
-    // Get command from image config if available (ENTRYPOINT + CMD)
-    let (mut final_command, image_user) = if let Some(ref image_name) = final_image {
-        get_command_for_image(image_name, user_command, &paths)
-    } else {
-        let cmd = if user_command.is_empty() {
-            vec!["/bin/sh".to_string()]
-        } else {
-            user_command
-        };
-        (cmd, None)
-    };
+    // Load OCI image config if already cached locally (used for warm path and
+    // initial command display; refreshed from the actual rootfs on cold path).
+    let img_cfg = final_image
+        .as_deref()
+        .and_then(|image_name| load_image_config_for_name(image_name, &paths));
 
-    // Use image USER if not running as root
-    let effective_user = if root { None } else { image_user };
+    let mut final_command = resolve_effective_command(
+        img_cfg.as_ref(),
+        entrypoint_override.as_deref(),
+        &user_command,
+    );
 
     // Distinguish "no profile chosen" from "sandbox chosen explicitly": the
     // warm pool already carries a bound profile, and an explicit request that
@@ -451,12 +571,22 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
                                     match pool.socket_path_for_pid(pid) {
                                         Some(socket_path) => {
                                             ui::info("Rootfs:", &pool_rootfs);
+                                            let mut warm_env = HashMap::new();
+                                            for (k, v) in env_file_entries
+                                                .iter()
+                                                .chain(cli_env_entries.iter())
+                                            {
+                                                if !is_reserved_wire_key(k) {
+                                                    warm_env.insert(k.clone(), v.clone());
+                                                }
+                                            }
                                             match fork_from_daemon(
                                                 pid,
                                                 &final_command,
                                                 &socket_path,
                                                 hardware_profile.as_ref(),
                                                 requested_profile.as_deref(),
+                                                warm_env,
                                             ) {
                                                 Ok(exit_code) => {
                                                     let _ = pool.release_pid(pid);
@@ -548,6 +678,16 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
 
         ui::info("Rootfs:", &rootfs_path.display().to_string());
 
+        let img_cfg = read_image_config(&rootfs_path).or(img_cfg);
+        let final_command = resolve_effective_command(
+            img_cfg.as_ref(),
+            entrypoint_override.as_deref(),
+            &user_command,
+        );
+        let effective_workdir =
+            resolve_effective_workdir(cli_workdir.as_deref(), img_cfg.as_ref())?;
+        let effective_user = resolve_effective_user(root, cli_user.as_deref(), img_cfg.as_ref());
+
         let effective_network = if let Some(p) = app_config.get_profile(&profile_name) {
             if !p.network {
                 ui::error_with_prefix(
@@ -563,7 +703,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             network
         };
 
-        // Apply USER from image config if specified
+        // Apply USER from CLI override or image config if specified
         if let Some(user) = &effective_user {
             ui::info("Running as user:", user);
         }
@@ -602,21 +742,14 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             None => (0, 0),
         };
 
-        let mut env: Vec<(String, String)> = std::env::vars()
-            .filter(|(key, _)| {
-                key != crate::daemon::PROFILE_ENV
-                    && key != crate::daemon::CAP_ADD_ENV
-                    && key != "PATH"
-            })
-            .collect();
-        env.push((
-            "PATH".to_string(),
-            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
-        ));
-        for (k, v) in &gpu_env {
-            env.retain(|(existing, _)| existing != k);
-            env.push((k.clone(), v.clone()));
-        }
+        let image_env = img_cfg.as_ref().map(|c| c.env.as_slice()).unwrap_or(&[]);
+        let env = resolve_container_env(
+            std::env::vars().collect(),
+            &gpu_env,
+            image_env,
+            &env_file_entries,
+            &cli_env_entries,
+        );
 
         // The image's own resolv.conf is kept; with network access a file with
         // public resolvers is bound over it so DNS works without mutating the
@@ -708,6 +841,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
                 app_config.get_profile(&profile_name),
             ),
             cap_add_mask,
+            workdir: effective_workdir,
         };
         ui::info("Engine:", "native");
         let exit_code = match crate::engine::native::execute(&spec) {
@@ -823,6 +957,7 @@ fn fork_from_daemon(
     socket_path: &std::path::Path,
     hardware_profile: Option<&execution_rs::HardwareProfile>,
     profile_name: Option<&str>,
+    mut env: HashMap<String, String>,
 ) -> anyhow::Result<i32> {
     use crate::daemon::{ExecRequest, PROFILE_ENV, exec_in_daemon};
 
@@ -830,10 +965,13 @@ fn fork_from_daemon(
         anyhow::bail!("Socket file not found - daemon may have crashed");
     }
 
+    // Never allow caller-supplied reserved wire-carrier keys through.
+    for key in RESERVED_WIRE_ENV_KEYS {
+        env.remove(key);
+    }
     // The v1 wire format has no profile field, so an explicitly chosen profile
     // name rides in the env map under a reserved key. When the caller did not
     // choose one, send nothing and let the pool's bound profile apply.
-    let mut env = std::collections::HashMap::new();
     if let Some(name) = profile_name {
         env.insert(PROFILE_ENV.to_string(), name.to_string());
     }
@@ -860,6 +998,191 @@ fn fork_from_daemon(
         }
         Err(e) => {
             anyhow::bail!("Failed to communicate with daemon: {:?}", e);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct TestCli {
+        #[command(flatten)]
+        run: RunArgs,
+    }
+
+    #[test]
+    fn test_command_resolution_and_entrypoint_override() {
+        let cfg = OciImageConfig {
+            entrypoint: Some(vec!["/usr/bin/app".to_string()]),
+            cmd: Some(vec!["--default".to_string()]),
+            ..Default::default()
+        };
+
+        // Defaults: ENTRYPOINT + CMD
+        assert_eq!(
+            resolve_effective_command(Some(&cfg), None, &[]),
+            vec!["/usr/bin/app", "--default"]
+        );
+        // CLI args replace CMD, keep ENTRYPOINT
+        assert_eq!(
+            resolve_effective_command(Some(&cfg), None, &["--custom".to_string()]),
+            vec!["/usr/bin/app", "--custom"]
+        );
+        // Non-empty --entrypoint replaces ENTRYPOINT and drops image CMD
+        assert_eq!(
+            resolve_effective_command(Some(&cfg), Some("/bin/override"), &[]),
+            vec!["/bin/override"]
+        );
+        assert_eq!(
+            resolve_effective_command(
+                Some(&cfg),
+                Some("/bin/override"),
+                &["-c".to_string(), "id".to_string()]
+            ),
+            vec!["/bin/override", "-c", "id"]
+        );
+        // Empty --entrypoint clears image ENTRYPOINT
+        assert_eq!(
+            resolve_effective_command(Some(&cfg), Some(""), &["/bin/echo".to_string()]),
+            vec!["/bin/echo"]
+        );
+        // Empty --entrypoint with no CLI command falls back to /bin/sh
+        assert_eq!(
+            resolve_effective_command(Some(&cfg), Some(""), &[]),
+            vec!["/bin/sh"]
+        );
+    }
+
+    #[test]
+    fn test_env_precedence_and_reserved_key_stripping() {
+        let base_env = vec![
+            ("BASE".to_string(), "base".to_string()),
+            ("OVERRIDE".to_string(), "base".to_string()),
+            ("PATH".to_string(), "/host/bin".to_string()),
+            (crate::daemon::PROFILE_ENV.to_string(), "evil".to_string()),
+            (crate::daemon::PORTS_ENV.to_string(), "evil".to_string()),
+        ];
+        let image_env = vec![
+            "IMG=img".to_string(),
+            "OVERRIDE=img".to_string(),
+            "FILE_WIN=img".to_string(),
+            "CLI_WIN=img".to_string(),
+            format!("{}=evil", crate::daemon::CAP_ADD_ENV),
+        ];
+        let env_file_entries = vec![
+            ("FILE_WIN".to_string(), "file".to_string()),
+            ("CLI_WIN".to_string(), "file".to_string()),
+            (crate::daemon::VOLUMES_ENV.to_string(), "evil".to_string()),
+        ];
+        let cli_env_entries = vec![
+            ("CLI_WIN".to_string(), "cli".to_string()),
+            (
+                crate::daemon::RESTART_POLICY_ENV.to_string(),
+                "evil".to_string(),
+            ),
+            (
+                crate::daemon::HEALTHCHECK_ENV.to_string(),
+                "evil".to_string(),
+            ),
+        ];
+
+        let resolved: HashMap<String, String> = resolve_container_env(
+            base_env,
+            &HashMap::new(),
+            &image_env,
+            &env_file_entries,
+            &cli_env_entries,
+        )
+        .into_iter()
+        .collect();
+
+        assert_eq!(resolved.get("BASE").map(String::as_str), Some("base"));
+        assert_eq!(resolved.get("IMG").map(String::as_str), Some("img"));
+        assert_eq!(resolved.get("OVERRIDE").map(String::as_str), Some("img"));
+        assert_eq!(resolved.get("FILE_WIN").map(String::as_str), Some("file"));
+        assert_eq!(resolved.get("CLI_WIN").map(String::as_str), Some("cli"));
+        assert_eq!(
+            resolved.get("PATH").map(String::as_str),
+            Some("/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+        );
+
+        for reserved in RESERVED_WIRE_ENV_KEYS {
+            assert!(
+                !resolved.contains_key(reserved),
+                "reserved wire key {reserved} must be stripped"
+            );
+        }
+    }
+
+    #[test]
+    fn test_workdir_and_user_precedence_and_validation() {
+        let cfg = OciImageConfig {
+            working_dir: Some("/srv/app".to_string()),
+            user: Some("1000:1000".to_string()),
+            ..Default::default()
+        };
+
+        assert_eq!(
+            resolve_effective_workdir(None, Some(&cfg)).unwrap(),
+            Some("/srv/app".to_string())
+        );
+        assert_eq!(
+            resolve_effective_workdir(Some("/tmp/work"), Some(&cfg)).unwrap(),
+            Some("/tmp/work".to_string())
+        );
+        assert!(resolve_effective_workdir(Some("/bad\0dir"), Some(&cfg)).is_err());
+
+        assert_eq!(
+            resolve_effective_user(false, None, Some(&cfg)),
+            Some("1000:1000".to_string())
+        );
+        assert_eq!(
+            resolve_effective_user(false, Some("nobody"), Some(&cfg)),
+            Some("nobody".to_string())
+        );
+        assert_eq!(
+            resolve_effective_user(true, Some("nobody"), Some(&cfg)),
+            None
+        );
+    }
+
+    #[test]
+    fn test_warm_flag_rejection() {
+        let base_args = TestCli::try_parse_from(["run", "--warm", "alpine"])
+            .unwrap()
+            .run;
+        assert!(validate_warm_flags(&base_args).is_ok());
+
+        // -e and --env-file are allowed on warm
+        let env_warm = TestCli::try_parse_from([
+            "run",
+            "--warm",
+            "-e",
+            "FOO=bar",
+            "--env-file",
+            "/tmp/a.env",
+            "alpine",
+        ])
+        .unwrap()
+        .run;
+        assert!(validate_warm_flags(&env_warm).is_ok());
+
+        // --entrypoint, --workdir, --user are rejected on warm
+        for flag in [
+            ["--entrypoint", "/bin/sh"],
+            ["--workdir", "/tmp"],
+            ["--user", "1000:1000"],
+        ] {
+            let parsed = TestCli::try_parse_from(["run", "--warm", flag[0], flag[1], "alpine"])
+                .unwrap()
+                .run;
+            assert!(
+                validate_warm_flags(&parsed).is_err(),
+                "expected {flag:?} with --warm to be rejected"
+            );
         }
     }
 }

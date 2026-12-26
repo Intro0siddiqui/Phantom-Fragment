@@ -3,8 +3,8 @@ use std::collections::HashMap;
 
 use crate::commands::CommandContext;
 use crate::daemon::{
-    CAP_ADD_ENV, ExecRequest, HEALTHCHECK_ENV, PROFILE_ENV, RESTART_POLICY_ENV, VOLUMES_ENV,
-    attach_session, exec_session_in_daemon,
+    CAP_ADD_ENV, ExecRequest, HEALTHCHECK_ENV, PORTS_ENV, PROFILE_ENV, RESTART_POLICY_ENV,
+    VOLUMES_ENV, attach_session, exec_session_in_daemon,
 };
 use crate::fragment_pool::{FragmentPool, pool_dir};
 use crate::session::{SessionState, SessionStore, session_is_alive};
@@ -22,7 +22,7 @@ pub enum SessionCommands {
         #[arg(long)]
         name: String,
         /// Security profile (default: "sandbox")
-        #[arg(short = 'p', long, default_value = "sandbox")]
+        #[arg(short = 'P', long, default_value = "sandbox")]
         profile: String,
         /// Idle duration in seconds after which to freeze the session
         #[arg(long)]
@@ -39,6 +39,15 @@ pub enum SessionCommands {
         /// Add a rootless-safe Linux capability (repeatable; e.g. NET_BIND_SERVICE)
         #[arg(long = "cap-add")]
         cap_add: Vec<String>,
+        /// Set an environment variable inside the session (KEY=VAL or inherited KEY)
+        #[arg(short = 'e', long = "env")]
+        env: Vec<String>,
+        /// Read environment variables from a file (repeatable)
+        #[arg(long = "env-file")]
+        env_file: Vec<std::path::PathBuf>,
+        /// Publish a host port to the session (host_port:guest_port[/tcp|/udp] or host_ip:host_port:guest_port[/tcp|/udp])
+        #[arg(short = 'p', long = "publish")]
+        publish: Vec<String>,
     },
     /// List active sessions
     List,
@@ -109,8 +118,20 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
             restart,
             volumes,
             cap_add,
+            env,
+            env_file,
+            publish,
         } => {
-            let empty_env = HashMap::new();
+            let mut session_env = HashMap::new();
+            for path in &env_file {
+                for (k, v) in image_puller::image_config::parse_env_file(path)? {
+                    session_env.insert(k, v);
+                }
+            }
+            for raw in &env {
+                let (k, v) = image_puller::image_config::parse_env_arg(raw)?;
+                session_env.insert(k, v);
+            }
             create_with_options(&SessionCreateOptions {
                 image: &image,
                 cmd: &command,
@@ -119,10 +140,11 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
                 freeze_after,
                 detach,
                 restart,
-                env: &empty_env,
+                env: &session_env,
                 healthcheck: None,
                 volumes: &volumes,
                 cap_add: &cap_add,
+                ports: &publish,
             })
         }
         SessionCommands::List => list(),
@@ -158,6 +180,7 @@ pub struct SessionCreateOptions<'a> {
     pub healthcheck: Option<&'a crate::healthcheck::HealthcheckConfig>,
     pub volumes: &'a [String],
     pub cap_add: &'a [String],
+    pub ports: &'a [String],
 }
 
 #[cfg(test)]
@@ -183,6 +206,7 @@ pub fn create(
         healthcheck: None,
         volumes: &[],
         cap_add: &[],
+        ports: &[],
     })
 }
 
@@ -270,12 +294,16 @@ pub fn create_with_options(opts: &SessionCreateOptions<'_>) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("Invalid --cap-add specification: {e}"))?;
     let canonical_caps = capabilities_rs::cap_spec::canonical_names(&parsed_caps);
 
+    let parsed_ports = network_rs::parse_port_specs(opts.ports)
+        .map_err(|e| anyhow::anyhow!("Invalid --publish specification: {e}"))?;
+
     let mut env = opts.env.clone();
     env.remove(PROFILE_ENV);
     env.remove(RESTART_POLICY_ENV);
     env.remove(HEALTHCHECK_ENV);
     env.remove(VOLUMES_ENV);
     env.remove(CAP_ADD_ENV);
+    env.remove(PORTS_ENV);
     env.insert(PROFILE_ENV.to_string(), profile.to_string());
     if restart != crate::healthcheck::RestartPolicy::No {
         env.insert(RESTART_POLICY_ENV.to_string(), restart.as_str().to_string());
@@ -294,6 +322,11 @@ pub fn create_with_options(opts: &SessionCreateOptions<'_>) -> Result<()> {
         let serialized =
             serde_json::to_string(&canonical_caps).context("failed to serialize cap_add list")?;
         env.insert(CAP_ADD_ENV.to_string(), serialized);
+    }
+    if !parsed_ports.is_empty() {
+        let serialized =
+            serde_json::to_string(&parsed_ports).context("failed to serialize port forwards")?;
+        env.insert(PORTS_ENV.to_string(), serialized);
     }
 
     let request = ExecRequest {

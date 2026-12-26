@@ -9,16 +9,25 @@ const PHANTOM_DIR: &str = ".phantom";
 #[derive(Debug, Clone)]
 pub struct PhantomPaths {
     base: PathBuf,
+    runtime: PathBuf,
 }
 
 impl PhantomPaths {
     pub fn new() -> Self {
-        let base = std::env::var("HOME")
+        let default_base = std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
             .map(PathBuf::from)
             .unwrap_or_else(|_| PathBuf::from("/root"))
             .join(PHANTOM_DIR);
-        Self { base }
+        let base = crate::supervision::resolve_state_dir(&default_base);
+        let runtime = crate::supervision::resolve_runtime_dir(&base.join("run"));
+        Self { base, runtime }
+    }
+
+    /// Runtime directory (ephemeral state/sockets), honoring
+    /// `PHANTOM_RUNTIME_DIR` -> `XDG_RUNTIME_DIR` -> `<state_dir>/run`.
+    pub fn runtime_dir(&self) -> PathBuf {
+        self.runtime.clone()
     }
 
     pub fn logs(&self) -> PathBuf {
@@ -422,6 +431,7 @@ impl Config {
     /// dependency graph without starting any fragments.
     pub fn validate_services(&self, volumes_dir: &std::path::Path) -> Result<Vec<String>> {
         let order = self.resolve_service_order()?;
+        let mut stack_ports: Vec<(String, network_rs::PortForwardSpec)> = Vec::new();
         for name in &order {
             let svc = &self.services[name];
             if svc.image.trim().is_empty() {
@@ -439,18 +449,30 @@ impl Config {
             }
             capabilities_rs::cap_spec::parse_cap_list(&svc.cap_add)
                 .map_err(|e| anyhow::anyhow!("service '{}' has invalid cap_add: {}", name, e))?;
-            for raw in &svc.ports {
+            if !svc.ports.is_empty() {
                 if !svc.network {
                     anyhow::bail!(
                         "service '{}' publishes port '{}' but network = false",
                         name,
-                        raw
+                        svc.ports[0]
                     );
                 }
-                raw.parse::<network_rs::port_forward::PortForwardSpec>()
-                    .map_err(|e| {
-                        anyhow::anyhow!("service '{}' has invalid port spec '{}': {}", name, raw, e)
-                    })?;
+                let parsed = network_rs::parse_port_specs(&svc.ports).map_err(|e| {
+                    anyhow::anyhow!("service '{}' has invalid port spec: {}", name, e)
+                })?;
+                for spec in parsed {
+                    let mut candidate: Vec<network_rs::PortForwardSpec> =
+                        stack_ports.iter().map(|(_, s)| s.clone()).collect();
+                    candidate.push(spec.clone());
+                    if let Err(e) = network_rs::validate_port_specs(&candidate) {
+                        anyhow::bail!(
+                            "service '{}' has conflicting host port binding across stack: {}",
+                            name,
+                            e
+                        );
+                    }
+                    stack_ports.push((name.clone(), spec));
+                }
             }
         }
         Ok(order)
@@ -553,6 +575,78 @@ cap_add = ["{bad}"]
                 "unexpected error for {bad}: {err}"
             );
         }
+    }
+
+    #[test]
+    fn validates_cross_service_port_collisions() {
+        let tmp = tempfile::tempdir().unwrap();
+
+        // Distinct ports and distinct protocols on same port are allowed.
+        let valid_toml = r#"
+[services.web]
+image = "nginx:alpine"
+network = true
+ports = ["8080:80/tcp", "8080:80/udp"]
+
+[services.api]
+image = "python:3.12-alpine"
+network = true
+ports = ["8081:8000/tcp"]
+"#;
+        let cfg: Config = toml::from_str(valid_toml).unwrap();
+        assert!(cfg.validate_services(tmp.path()).is_ok());
+
+        // Exact cross-service host port collision fails closed.
+        let dup_toml = r#"
+[services.web]
+image = "nginx:alpine"
+network = true
+ports = ["8080:80/tcp"]
+
+[services.api]
+image = "python:3.12-alpine"
+network = true
+ports = ["127.0.0.1:8080:8000/tcp"]
+"#;
+        let cfg: Config = toml::from_str(dup_toml).unwrap();
+        let err = cfg.validate_services(tmp.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("conflicting host port binding"),
+            "unexpected error: {err}"
+        );
+
+        // Wildcard cross-service collision (0.0.0.0 vs 127.0.0.1) fails closed.
+        let wildcard_toml = r#"
+[services.web]
+image = "nginx:alpine"
+network = true
+ports = ["0.0.0.0:9090:80/tcp"]
+
+[services.api]
+image = "python:3.12-alpine"
+network = true
+ports = ["127.0.0.1:9090:9000/tcp"]
+"#;
+        let cfg: Config = toml::from_str(wildcard_toml).unwrap();
+        let err = cfg.validate_services(tmp.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("conflicting host port binding"),
+            "unexpected error: {err}"
+        );
+
+        // Publishing ports with network = false fails closed.
+        let nonet_toml = r#"
+[services.web]
+image = "nginx:alpine"
+network = false
+ports = ["8080:80/tcp"]
+"#;
+        let cfg: Config = toml::from_str(nonet_toml).unwrap();
+        let err = cfg.validate_services(tmp.path()).unwrap_err();
+        assert!(
+            err.to_string().contains("network = false"),
+            "unexpected error: {err}"
+        );
     }
 }
 

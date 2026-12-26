@@ -192,6 +192,7 @@ fn spawn_session_instance(
     env.remove(HEALTHCHECK_ENV);
     env.remove(VOLUMES_ENV);
     env.remove(CAP_ADD_ENV);
+    env.remove(PORTS_ENV);
     env.insert("PHANTOM_WARM".to_string(), "1".to_string());
     env.insert("PHANTOM_DAEMON_ID".to_string(), state.daemon_id.to_string());
     let rootfs_str = state.config.rootfs_path.to_string_lossy();

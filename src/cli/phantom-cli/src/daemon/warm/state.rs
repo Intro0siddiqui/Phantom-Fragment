@@ -39,6 +39,96 @@ impl RingBuffer {
     }
 }
 
+/// Background host-to-guest port forwarder bound to an [`ActiveSession`].
+///
+/// Dropping this value signals the dedicated single-threaded Tokio runtime to
+/// shut down all listeners cleanly and waits for teardown.
+pub struct SessionPortForwarder {
+    shutdown_tx: Option<std::sync::mpsc::SyncSender<()>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl SessionPortForwarder {
+    /// Validates and binds all `specs` toward `upstream_ip` before returning.
+    /// Fails closed if validation or any listener bind fails.
+    pub fn start(
+        specs: &[network_rs::PortForwardSpec],
+        upstream_ip: std::net::IpAddr,
+    ) -> Result<Self> {
+        if specs.is_empty() {
+            return Ok(Self {
+                shutdown_tx: None,
+                thread: None,
+            });
+        }
+        network_rs::validate_port_specs(specs)
+            .map_err(|e| anyhow::anyhow!("invalid PHANTOM_PORTS binding: {e}"))?;
+
+        let specs_owned = specs.to_vec();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<()>>(1);
+        let (shutdown_tx, shutdown_rx) = std::sync::mpsc::sync_channel::<()>(1);
+        let thread = std::thread::Builder::new()
+            .name("warm-port-fwd".to_string())
+            .spawn(move || {
+                let rt = match tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                {
+                    Ok(rt) => rt,
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(anyhow::anyhow!(
+                            "failed to build port-forward Tokio runtime: {e}"
+                        )));
+                        return;
+                    }
+                };
+                rt.block_on(async move {
+                    let group = match network_rs::PortForwardGroup::start(&specs_owned, upstream_ip)
+                        .await
+                    {
+                        Ok(g) => g,
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e));
+                            return;
+                        }
+                    };
+                    let _ = ready_tx.send(Ok(()));
+                    while shutdown_rx.try_recv() == Err(std::sync::mpsc::TryRecvError::Empty) {
+                        tokio::time::sleep(Duration::from_millis(50)).await;
+                    }
+                    group.wait_and_shutdown().await;
+                });
+            })
+            .context("failed to spawn port-forward thread")?;
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                shutdown_tx: Some(shutdown_tx),
+                thread: Some(thread),
+            }),
+            Ok(Err(e)) => {
+                let _ = thread.join();
+                Err(e)
+            }
+            Err(_) => {
+                let _ = thread.join();
+                anyhow::bail!("port-forward thread exited before reporting readiness")
+            }
+        }
+    }
+}
+
+impl Drop for SessionPortForwarder {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() {
+            let _ = tx.try_send(());
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// Active session running within this daemon instance.
 #[allow(dead_code)]
 pub struct ActiveSession {
@@ -63,6 +153,8 @@ pub struct ActiveSession {
     pub session_exec_next_id: Arc<AtomicU64>,
     pub volumes: Vec<crate::volume_spec::VolumeMount>,
     pub cap_add: Vec<String>,
+    pub ports: Vec<network_rs::PortForwardSpec>,
+    pub port_forwarder: Option<SessionPortForwarder>,
     pub healthcheck: Option<crate::healthcheck::HealthcheckConfig>,
     pub restart_policy: crate::healthcheck::RestartPolicy,
     pub restart_count: u32,

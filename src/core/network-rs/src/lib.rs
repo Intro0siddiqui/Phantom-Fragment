@@ -5,6 +5,11 @@
 
 pub mod port_forward;
 
+pub use port_forward::{
+    DEFAULT_UDP_IDLE_TTL, ParsePortSpecError, PortForwardGroup, PortForwardHandle, PortForwardSpec,
+    Protocol, parse_port_specs, start_forwards, validate_port_specs,
+};
+
 use anyhow::{Result, anyhow};
 use futures::stream::TryStreamExt;
 use netlink_packet_route::link::LinkAttribute;

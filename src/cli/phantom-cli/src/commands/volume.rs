@@ -1,7 +1,86 @@
 use anyhow::Result;
 use colored::*;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::io_utils::chrono_lite_timestamp;
+/// Format Unix epoch seconds as a UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:MM:SSZ`).
+///
+/// Uses Howard Hinnant's `civil_from_days` algorithm with pure integer arithmetic.
+pub(crate) fn format_utc_iso8601(unix_secs: u64) -> String {
+    let secs_of_day = unix_secs % 86_400;
+    let days = (unix_secs / 86_400) as i64;
+
+    let hour = secs_of_day / 3_600;
+    let minute = (secs_of_day % 3_600) / 60;
+    let second = secs_of_day % 60;
+
+    let z = days + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let y = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = if month <= 2 { y + 1 } else { y };
+
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        year, month, day, hour, minute, second
+    )
+}
+
+fn current_utc_timestamp() -> String {
+    let secs = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    format_utc_iso8601(secs)
+}
+
+fn is_time_only(s: &str) -> bool {
+    let b = s.as_bytes();
+    b.len() == 8
+        && b[2] == b':'
+        && b[5] == b':'
+        && b[0].is_ascii_digit()
+        && b[1].is_ascii_digit()
+        && b[3].is_ascii_digit()
+        && b[4].is_ascii_digit()
+        && b[6].is_ascii_digit()
+        && b[7].is_ascii_digit()
+}
+
+fn normalize_inspect_timestamp(content: &str, fallback_unix_secs: Option<u64>) -> String {
+    let Ok(mut val) = serde_json::from_str::<serde_json::Value>(content) else {
+        return content.to_string();
+    };
+
+    if let Some(obj) = val.as_object_mut()
+        && let Some(created_at) = obj.get("created_at")
+    {
+        if let Some(ts) = created_at.as_u64() {
+            obj.insert(
+                "created_at".to_string(),
+                serde_json::Value::String(format_utc_iso8601(ts)),
+            );
+            return val.to_string();
+        }
+        if let Some(s) = created_at.as_str()
+            && is_time_only(s)
+            && let Some(ts) = fallback_unix_secs
+        {
+            obj.insert(
+                "created_at".to_string(),
+                serde_json::Value::String(format_utc_iso8601(ts)),
+            );
+            return val.to_string();
+        }
+    }
+
+    content.to_string()
+}
+
 #[derive(clap::Subcommand, Debug, Clone)]
 pub enum VolumeCommands {
     /// Create a new volume
@@ -72,7 +151,7 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
             let meta = serde_json::json!({
                 "name": name,
                 "driver": driver,
-                "created_at": chrono_lite_timestamp(),
+                "created_at": current_utc_timestamp(),
             });
             std::fs::write(vol_path.join("volume.json"), meta.to_string())?;
             println!(
@@ -112,7 +191,12 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
                 anyhow::bail!("Volume '{}' not found", name);
             }
             let content = std::fs::read_to_string(&vol_path)?;
-            println!("{}", content);
+            let fallback_unix = std::fs::metadata(&vol_path)
+                .ok()
+                .and_then(|m| m.modified().ok())
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs());
+            println!("{}", normalize_inspect_timestamp(&content, fallback_unix));
         }
         VolumeCommands::Remove { name, force } => {
             validate_volume_name(&name)?;
@@ -175,4 +259,46 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn format_utc_iso8601_epoch_zero() {
+        assert_eq!(format_utc_iso8601(0), "1970-01-01T00:00:00Z");
+    }
+
+    #[test]
+    fn format_utc_iso8601_leap_year() {
+        assert_eq!(format_utc_iso8601(1_709_210_096), "2024-02-29T12:34:56Z");
+    }
+
+    #[test]
+    fn format_utc_iso8601_2026_timestamp() {
+        assert_eq!(format_utc_iso8601(1_798_272_000), "2026-12-26T08:00:00Z");
+    }
+
+    #[test]
+    fn normalize_inspect_timestamp_upgrades_legacy_time_only() {
+        let raw = r#"{"name":"data","driver":"overlay","created_at":"12:34:56"}"#;
+        let normalized = normalize_inspect_timestamp(raw, Some(1_798_272_000));
+        let parsed: serde_json::Value = serde_json::from_str(&normalized).unwrap();
+        assert_eq!(parsed["created_at"], "2026-12-26T08:00:00Z");
+    }
+
+    #[test]
+    fn normalize_inspect_timestamp_preserves_full_iso8601() {
+        let raw = r#"{"name":"data","driver":"overlay","created_at":"2026-12-26T08:00:00Z"}"#;
+        assert_eq!(normalize_inspect_timestamp(raw, Some(0)), raw);
+    }
+
+    #[test]
+    fn normalize_inspect_timestamp_formats_numeric_epoch() {
+        let raw = r#"{"name":"data","driver":"overlay","created_at":1709210096}"#;
+        let normalized = normalize_inspect_timestamp(raw, None);
+        let parsed: serde_json::Value = serde_json::from_str(&normalized).unwrap();
+        assert_eq!(parsed["created_at"], "2024-02-29T12:34:56Z");
+    }
 }

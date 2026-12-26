@@ -7,7 +7,9 @@
 //! - Content-addressable storage via image-store-rs
 //! - SHA256 verification of downloaded layers
 
+pub mod image_config;
 pub mod user_resolve;
+pub use image_config::OciImageConfig;
 pub use user_resolve::resolve_uid_gid;
 
 use anyhow::{Context, Result};
@@ -344,6 +346,14 @@ impl ImagePuller {
                 "Storage saved: {} layers reused (layer deduplication)",
                 reused_layers
             );
+        }
+
+        // Persist OCI image runtime config alongside the rootfs before the
+        // atomic rename so callers see a complete image + config pair.
+        if let Some(ref raw_config) = image_info.config {
+            let oci_config = OciImageConfig::from(raw_config.clone());
+            image_config::write_image_config(&temp_dir, &oci_config)?;
+            log::info!("Saved image config: {}", image_config::IMAGE_CONFIG_FILE);
         }
 
         // Stamp before publishing: the rename then atomically exposes a

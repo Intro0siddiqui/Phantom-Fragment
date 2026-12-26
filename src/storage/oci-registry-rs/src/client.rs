@@ -1,6 +1,6 @@
 //! Registry client for pulling images from OCI registries
 
-use crate::types::{ImageInfo, LayerInfo};
+use crate::types::{ImageInfo, ImageRuntimeConfig, LayerInfo, OciConfigBlob};
 use crate::{AuthConfig, CredentialHelper, ImageManifest, ImageReference, RegistryError, Result};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -207,12 +207,16 @@ impl RegistryClient {
         // Download layers
         let layers = self.download_layers(&reference, &manifest, &token).await?;
 
+        // Fetch OCI image config blob (contains Entrypoint, Cmd, Env, User, WorkingDir, ExposedPorts)
+        let config = self.fetch_config(&reference, &manifest, &token).await?;
+
         Ok(ImageInfo {
             reference: reference.to_string(),
             digest: manifest.config.digest.clone(),
             size: manifest.total_size(),
             layers,
             rootfs_path: self.cache_dir.join("rootfs").to_string_lossy().into_owned(),
+            config,
         })
     }
 
@@ -518,6 +522,62 @@ impl RegistryClient {
         }
 
         Ok(layers)
+    }
+
+    /// Fetch and parse the OCI image config blob referenced by the manifest.
+    async fn fetch_config(
+        &self,
+        reference: &ImageReference,
+        manifest: &ImageManifest,
+        token: &str,
+    ) -> Result<Option<ImageRuntimeConfig>> {
+        let digest = manifest.config.digest.trim();
+        if digest.is_empty() {
+            return Err(RegistryError::InvalidManifest(
+                "Manifest config digest is empty".to_string(),
+            ));
+        }
+
+        let url = format!(
+            "{}/v2/{}/blobs/{}",
+            reference.registry_url(),
+            reference.repository,
+            digest
+        );
+
+        let mut request = self.client.get(&url);
+        if !token.is_empty() {
+            request = request.header("Authorization", format!("Bearer {}", token));
+        }
+
+        let response = request.send().await.map_err(RegistryError::Network)?;
+        if !response.status().is_success() {
+            return Err(RegistryError::Other(format!(
+                "Failed to fetch image config blob {}: {}",
+                digest,
+                response.status()
+            )));
+        }
+
+        let bytes = response.bytes().await.map_err(RegistryError::Network)?;
+
+        if let Some(expected_hex) = digest.strip_prefix("sha256:") {
+            let mut hasher = Sha256::new();
+            hasher.update(&bytes);
+            let actual_hex = format!("{:x}", hasher.finalize());
+            if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+                return Err(RegistryError::InvalidManifest(format!(
+                    "Image config digest mismatch: expected {}, got {}",
+                    expected_hex, actual_hex
+                )));
+            }
+        }
+
+        let blob: OciConfigBlob = serde_json::from_slice(&bytes).map_err(|e| {
+            RegistryError::InvalidManifest(format!("Failed to parse image config blob: {}", e))
+        })?;
+
+        Ok(blob.config.map(ImageRuntimeConfig::from))
     }
 }
 

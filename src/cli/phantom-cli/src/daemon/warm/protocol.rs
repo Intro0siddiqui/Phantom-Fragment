@@ -37,6 +37,8 @@ pub const VOLUMES_ENV: &str = "PHANTOM_VOLUMES";
 /// capability names (`Vec<String>`) over the v1 wire format. Re-validated by
 /// the daemon and stripped before child exec.
 pub const CAP_ADD_ENV: &str = "PHANTOM_CAP_ADD";
+/// Reserved wire-carrier env key for session/service port forwards.
+pub const PORTS_ENV: &str = "PHANTOM_PORTS";
 
 /// Marker prefix for a pool/profile mismatch in an error response.
 ///

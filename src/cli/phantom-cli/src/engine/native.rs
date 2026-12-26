@@ -99,6 +99,8 @@ pub(crate) struct NativeSpec {
     pub(crate) limits: crate::config::ResourceLimits,
     /// Bitmask of validated rootless-safe capabilities to retain (`--cap-add`).
     pub(crate) cap_add_mask: u64,
+    /// Optional working directory inside the image rootfs (`-w` / OCI `WorkingDir`).
+    pub(crate) workdir: Option<String>,
 }
 
 /// Why the native engine could not run the command.
@@ -239,6 +241,7 @@ struct Command {
     _envp: Vec<CString>,
     argv_ptrs: Vec<*const libc::c_char>,
     envp_ptrs: Vec<*const libc::c_char>,
+    workdir: Option<CString>,
 }
 
 impl Command {
@@ -258,6 +261,13 @@ impl Command {
             .map(|(k, v)| CString::new(format!("{}={}", k, v)))
             .collect::<std::result::Result<_, _>>()
             .map_err(|_| NativeFailure::Fatal("environment contains a NUL byte".into()))?;
+        let workdir = match &spec.workdir {
+            Some(dir) if !dir.is_empty() => Some(
+                CString::new(dir.as_str())
+                    .map_err(|_| NativeFailure::Fatal("workdir contains a NUL byte".into()))?,
+            ),
+            _ => None,
+        };
 
         // `execve(2)` wants an array of pointers, not an array of `CString`
         // (which is a fat pointer).
@@ -266,6 +276,7 @@ impl Command {
             envp_ptrs: null_terminated(&envp),
             argv,
             _envp: envp,
+            workdir,
         })
     }
 }
@@ -906,6 +917,11 @@ fn run_command(report_fd: RawFd, ctx: &SandboxCtx<'_>) -> ! {
         if nix::unistd::setuid(nix::unistd::Uid::from_raw(ctx.spec.inside_uid)).is_err() {
             fatal(report_fd, "setuid");
         }
+    }
+    if let Some(ref wd) = command.workdir
+        && nix::unistd::chdir(wd.as_c_str()).is_err()
+    {
+        fatal(report_fd, "chdir workdir");
     }
     if let Err(step) = drop_child_capabilities_except(last_cap, ctx.spec.cap_add_mask) {
         fatal(report_fd, step);

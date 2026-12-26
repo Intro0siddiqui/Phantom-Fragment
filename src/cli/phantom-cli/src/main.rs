@@ -17,6 +17,7 @@ mod io_utils;
 mod layer;
 mod permission_prompt;
 pub mod session;
+mod supervision;
 mod ui;
 #[deny(unsafe_code)]
 mod volume_spec;
@@ -110,6 +111,11 @@ enum Commands {
     Pull(commands::pull::PullArgs),
     /// List available images
     Images(commands::images::ImagesArgs),
+    /// Remove a cached local image
+    Rmi {
+        /// Image reference to remove
+        image: String,
+    },
     /// Network management commands
     Network {
         #[command(subcommand)]
@@ -288,6 +294,15 @@ fn run_cli() -> anyhow::Result<()> {
                 Commands::Clean(args) => commands::clean::exec(ctx, args)?,
                 Commands::Search(args) => block_on(commands::search::exec(ctx, args))??,
                 Commands::Images(args) => commands::images::exec(ctx, args)?,
+                Commands::Rmi { image } => commands::images::exec(
+                    ctx,
+                    commands::images::ImagesArgs {
+                        list: false,
+                        stats: false,
+                        remove: Some(image),
+                        prune: false,
+                    },
+                )?,
                 Commands::Network { command } => block_on(commands::network::exec(ctx, command))??,
                 Commands::Profile { command } => commands::profile::exec(ctx, command)?,
                 Commands::Inspect(args) => commands::inspect::exec(ctx, args)?,

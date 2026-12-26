@@ -262,12 +262,15 @@ fn handle_session_exec(
     let (cap_add, cap_add_mask) =
         parse_cap_add_env(request.env.get(CAP_ADD_ENV).map(String::as_str))?;
 
+    let ports = parse_ports_env(request.env.get(PORTS_ENV).map(String::as_str))?;
+
     let mut clean_env = request.env.clone();
     clean_env.remove(PROFILE_ENV);
     clean_env.remove(RESTART_POLICY_ENV);
     clean_env.remove(HEALTHCHECK_ENV);
     clean_env.remove(VOLUMES_ENV);
     clean_env.remove(CAP_ADD_ENV);
+    clean_env.remove(PORTS_ENV);
 
     let launch_spec = crate::session::SessionLaunchSpec {
         command: request.command.clone(),
@@ -292,6 +295,7 @@ fn handle_session_exec(
     mother_request.env.remove(HEALTHCHECK_ENV);
     mother_request.env.remove(VOLUMES_ENV);
     mother_request.env.remove(CAP_ADD_ENV);
+    mother_request.env.remove(PORTS_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());
@@ -357,6 +361,18 @@ fn handle_session_exec(
         .unwrap()
         .as_secs();
 
+    let port_forwarder = if !ports.is_empty() {
+        Some(
+            SessionPortForwarder::start(
+                &ports,
+                std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+            )
+            .context("failed to start session port forwards")?,
+        )
+    } else {
+        None
+    };
+
     let meta = SessionMeta {
         name: session_name.to_string(),
         image: state.config.image.clone(),
@@ -377,6 +393,7 @@ fn handle_session_exec(
         checkpoint_dir: None,
         cap_add: cap_add.clone(),
         volumes: volumes.clone(),
+        ports: ports.clone(),
         healthcheck,
         restart_policy,
         restart_count: 0,
@@ -431,6 +448,8 @@ fn handle_session_exec(
         restarting: false,
         volumes,
         cap_add,
+        ports,
+        port_forwarder,
     };
 
     {
@@ -593,6 +612,7 @@ fn execute_command(
     mother_request.env.remove(HEALTHCHECK_ENV);
     mother_request.env.remove(VOLUMES_ENV);
     mother_request.env.remove(CAP_ADD_ENV);
+    mother_request.env.remove(PORTS_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());
@@ -1038,6 +1058,7 @@ fn handle_session_sibling_exec(
     request.env.remove(HEALTHCHECK_ENV);
     request.env.remove(VOLUMES_ENV);
     request.env.remove(CAP_ADD_ENV);
+    request.env.remove(PORTS_ENV);
     let Some(ref session_name) = request.session else {
         return send_error(stream, "SessionExec request requires a target session name");
     };
@@ -1109,6 +1130,18 @@ pub(super) fn parse_cap_add_env(raw: Option<&str>) -> Result<(Vec<String>, u64)>
     Ok((capabilities_rs::cap_spec::canonical_names(&validated), mask))
 }
 
+/// Parse and re-validate the daemon-side `PHANTOM_PORTS` wire-carrier payload.
+pub(super) fn parse_ports_env(raw: Option<&str>) -> Result<Vec<network_rs::PortForwardSpec>> {
+    let Some(raw) = raw else {
+        return Ok(Vec::new());
+    };
+    let parsed: Vec<network_rs::PortForwardSpec> =
+        serde_json::from_str(raw).context("invalid PHANTOM_PORTS payload")?;
+    network_rs::validate_port_specs(&parsed)
+        .map_err(|e| anyhow::anyhow!("invalid PHANTOM_PORTS entry: {e}"))?;
+    Ok(parsed)
+}
+
 #[cfg(test)]
 mod cap_add_tests {
     use super::*;
@@ -1130,5 +1163,59 @@ mod cap_add_tests {
         assert!(parse_cap_add_env(Some(r#"["CAP_SYS_ADMIN"]"#)).is_err());
         assert!(parse_cap_add_env(Some(r#"["ALL"]"#)).is_err());
         assert!(parse_cap_add_env(Some(r#"["UNKNOWN_CAP"]"#)).is_err());
+    }
+
+    #[test]
+    fn parse_ports_env_handles_none_and_valid_specs() {
+        let empty = parse_ports_env(None).unwrap();
+        assert!(empty.is_empty());
+
+        let json = r#"[
+            {"host_ip":"127.0.0.1","host_port":8080,"guest_port":80,"protocol":"tcp"},
+            {"host_ip":"127.0.0.1","host_port":8080,"guest_port":80,"protocol":"udp"}
+        ]"#;
+        let parsed = parse_ports_env(Some(json)).unwrap();
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].host_port, 8080);
+        assert_eq!(parsed[0].guest_port, 80);
+        assert_eq!(parsed[0].protocol, network_rs::Protocol::Tcp);
+        assert_eq!(parsed[1].protocol, network_rs::Protocol::Udp);
+    }
+
+    #[test]
+    fn parse_ports_env_fails_closed_on_bad_json_zero_port_or_collision() {
+        assert!(parse_ports_env(Some("not-json")).is_err());
+        assert!(
+            parse_ports_env(Some(
+                r#"[{"host_ip":"127.0.0.1","host_port":0,"guest_port":80,"protocol":"tcp"}]"#
+            ))
+            .is_err()
+        );
+        assert!(
+            parse_ports_env(Some(
+                r#"[{"host_ip":"127.0.0.1","host_port":8080,"guest_port":0,"protocol":"tcp"}]"#
+            ))
+            .is_err()
+        );
+        // Duplicate exact binding
+        assert!(
+            parse_ports_env(Some(
+                r#"[
+                    {"host_ip":"127.0.0.1","host_port":8080,"guest_port":80,"protocol":"tcp"},
+                    {"host_ip":"127.0.0.1","host_port":8080,"guest_port":81,"protocol":"tcp"}
+                ]"#
+            ))
+            .is_err()
+        );
+        // Wildcard collision (0.0.0.0 vs 127.0.0.1)
+        assert!(
+            parse_ports_env(Some(
+                r#"[
+                    {"host_ip":"0.0.0.0","host_port":8080,"guest_port":80,"protocol":"tcp"},
+                    {"host_ip":"127.0.0.1","host_port":8080,"guest_port":81,"protocol":"tcp"}
+                ]"#
+            ))
+            .is_err()
+        );
     }
 }

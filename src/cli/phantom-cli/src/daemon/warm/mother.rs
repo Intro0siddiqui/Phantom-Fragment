@@ -628,7 +628,12 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
     for (key, val) in &request.env {
         if matches!(
             key.as_str(),
-            PROFILE_ENV | RESTART_POLICY_ENV | HEALTHCHECK_ENV | VOLUMES_ENV | CAP_ADD_ENV
+            PROFILE_ENV
+                | RESTART_POLICY_ENV
+                | HEALTHCHECK_ENV
+                | VOLUMES_ENV
+                | CAP_ADD_ENV
+                | PORTS_ENV
         ) {
             continue;
         }
@@ -650,6 +655,7 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
         c"PHANTOM_HEALTHCHECK",
         c"PHANTOM_VOLUMES",
         c"PHANTOM_CAP_ADD",
+        c"PHANTOM_PORTS",
     ] {
         // SAFETY: unsetenv(3) with static NUL-terminated ASCII key.
         unsafe {

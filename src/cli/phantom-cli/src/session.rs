@@ -124,6 +124,9 @@ pub struct SessionMeta {
     /// Bind mounts / named volumes attached to this session.
     #[serde(default)]
     pub volumes: Vec<crate::volume_spec::VolumeMount>,
+    /// Host-to-guest port forward specifications attached to this session.
+    #[serde(default)]
+    pub ports: Vec<network_rs::PortForwardSpec>,
     /// Optional healthcheck probe configuration.
     #[serde(default)]
     pub healthcheck: Option<crate::healthcheck::HealthcheckConfig>,
@@ -500,6 +503,7 @@ mod tests {
             freeze_after: None,
             checkpoint_dir: None,
             volumes: Vec::new(),
+            ports: Vec::new(),
             cap_add: Vec::new(),
             healthcheck: None,
             restart_policy: crate::healthcheck::RestartPolicy::No,

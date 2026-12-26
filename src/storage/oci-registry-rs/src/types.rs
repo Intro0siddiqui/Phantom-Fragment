@@ -88,6 +88,85 @@ impl ImageReference {
     }
 }
 
+use std::collections::BTreeMap;
+
+/// Normalized OCI image runtime configuration extracted from the config blob.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImageRuntimeConfig {
+    /// Default entrypoint executable and fixed arguments
+    #[serde(default)]
+    pub entrypoint: Option<Vec<String>>,
+
+    /// Default command arguments
+    #[serde(default)]
+    pub cmd: Option<Vec<String>>,
+
+    /// Environment variables in `KEY=VALUE` format
+    #[serde(default)]
+    pub env: Vec<String>,
+
+    /// Default working directory inside the container
+    #[serde(default)]
+    pub working_dir: Option<String>,
+
+    /// Default user (`user[:group]` or `uid[:gid]`)
+    #[serde(default)]
+    pub user: Option<String>,
+
+    /// Exposed ports (e.g., `"80/tcp"`)
+    #[serde(default)]
+    pub exposed_ports: Vec<String>,
+}
+
+/// Outer OCI image config blob (`application/vnd.oci.image.config.v1+json`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct OciConfigBlob {
+    #[serde(default)]
+    pub config: Option<RawOciContainerConfig>,
+}
+
+/// Inner `config` object inside an OCI image config blob (PascalCase keys).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct RawOciContainerConfig {
+    #[serde(rename = "Entrypoint", default)]
+    pub entrypoint: Option<Vec<String>>,
+
+    #[serde(rename = "Cmd", default)]
+    pub cmd: Option<Vec<String>>,
+
+    #[serde(rename = "Env", default)]
+    pub env: Option<Vec<String>>,
+
+    #[serde(rename = "WorkingDir", default)]
+    pub working_dir: Option<String>,
+
+    #[serde(rename = "User", default)]
+    pub user: Option<String>,
+
+    #[serde(rename = "ExposedPorts", default)]
+    pub exposed_ports: Option<BTreeMap<String, serde_json::Value>>,
+}
+
+impl From<RawOciContainerConfig> for ImageRuntimeConfig {
+    fn from(raw: RawOciContainerConfig) -> Self {
+        let working_dir = raw.working_dir.filter(|s| !s.is_empty());
+        let user = raw.user.filter(|s| !s.is_empty());
+        let exposed_ports = raw
+            .exposed_ports
+            .map(|m| m.into_keys().collect())
+            .unwrap_or_default();
+
+        Self {
+            entrypoint: raw.entrypoint,
+            cmd: raw.cmd,
+            env: raw.env.unwrap_or_default(),
+            working_dir,
+            user,
+            exposed_ports,
+        }
+    }
+}
+
 /// Information about a pulled image
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ImageInfo {
@@ -105,6 +184,10 @@ pub struct ImageInfo {
 
     /// Path to extracted rootfs
     pub rootfs_path: String,
+
+    /// Parsed OCI image runtime configuration, if present in the config blob
+    #[serde(default)]
+    pub config: Option<ImageRuntimeConfig>,
 }
 
 /// Layer information
@@ -146,5 +229,44 @@ mod tests {
         assert_eq!(ref_.registry, "docker.io");
         assert_eq!(ref_.repository, "library/nginx");
         assert_eq!(ref_.tag, "latest");
+    }
+
+    #[test]
+    fn test_parse_oci_config_blob() {
+        let json = r#"{
+            "architecture": "amd64",
+            "os": "linux",
+            "config": {
+                "User": "1000:1000",
+                "ExposedPorts": {
+                    "80/tcp": {},
+                    "443/tcp": {}
+                },
+                "Env": ["PATH=/usr/bin", "FOO=bar"],
+                "Entrypoint": ["/bin/app"],
+                "Cmd": ["--serve"],
+                "WorkingDir": "/app"
+            }
+        }"#;
+
+        let blob: OciConfigBlob = serde_json::from_str(json).unwrap();
+        let cfg: ImageRuntimeConfig = blob.config.unwrap().into();
+        assert_eq!(cfg.entrypoint, Some(vec!["/bin/app".to_string()]));
+        assert_eq!(cfg.cmd, Some(vec!["--serve".to_string()]));
+        assert_eq!(cfg.env, vec!["PATH=/usr/bin", "FOO=bar"]);
+        assert_eq!(cfg.working_dir.as_deref(), Some("/app"));
+        assert_eq!(cfg.user.as_deref(), Some("1000:1000"));
+        assert_eq!(cfg.exposed_ports, vec!["443/tcp", "80/tcp"]);
+    }
+
+    #[test]
+    fn test_parse_oci_config_blob_empty_fields() {
+        let json = r#"{"config": {"User": "", "WorkingDir": ""}}"#;
+        let blob: OciConfigBlob = serde_json::from_str(json).unwrap();
+        let cfg: ImageRuntimeConfig = blob.config.unwrap().into();
+        assert_eq!(cfg.user, None);
+        assert_eq!(cfg.working_dir, None);
+        assert!(cfg.env.is_empty());
+        assert!(cfg.exposed_ports.is_empty());
     }
 }

@@ -25,6 +25,15 @@ pub enum Protocol {
     Udp,
 }
 
+impl std::fmt::Display for Protocol {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Protocol::Tcp => f.write_str("tcp"),
+            Protocol::Udp => f.write_str("udp"),
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct PortForwardSpec {
     pub host_ip: IpAddr,
@@ -37,6 +46,8 @@ pub struct PortForwardSpec {
 pub enum ParsePortSpecError {
     #[error("empty port forward specification")]
     Empty,
+    #[error("port forward specification contains NUL byte")]
+    ContainsNul,
     #[error("invalid protocol '{0}' (expected 'tcp' or 'udp')")]
     InvalidProtocol(String),
     #[error("invalid host IP '{0}': {1}")]
@@ -47,6 +58,15 @@ pub enum ParsePortSpecError {
         "expected 'host_port:guest_port[/tcp|/udp]' or 'host_ip:host_port:guest_port[/tcp|/udp]', got '{0}'"
     )]
     InvalidFormat(String),
+    #[error(
+        "duplicate or conflicting host binding {host_ip}:{host_port}/{protocol} (conflicts with {conflicts_with}:{host_port}/{protocol})"
+    )]
+    DuplicateBinding {
+        host_ip: IpAddr,
+        conflicts_with: IpAddr,
+        host_port: u16,
+        protocol: Protocol,
+    },
 }
 
 impl PortForwardSpec {
@@ -63,6 +83,9 @@ impl FromStr for PortForwardSpec {
     type Err = ParsePortSpecError;
 
     fn from_str(raw: &str) -> Result<Self, Self::Err> {
+        if raw.contains('\0') {
+            return Err(ParsePortSpecError::ContainsNul);
+        }
         let s = raw.trim();
         if s.is_empty() {
             return Err(ParsePortSpecError::Empty);
@@ -129,6 +152,66 @@ impl FromStr for PortForwardSpec {
     }
 }
 
+fn ips_conflict(a: IpAddr, b: IpAddr) -> bool {
+    if a == b {
+        return true;
+    }
+    match (a, b) {
+        (IpAddr::V4(va), IpAddr::V4(vb)) => va.is_unspecified() || vb.is_unspecified(),
+        (IpAddr::V6(va), IpAddr::V6(vb)) => va.is_unspecified() || vb.is_unspecified(),
+        _ => false,
+    }
+}
+
+/// Validates a slice of deserialized [`PortForwardSpec`] entries (e.g., from
+/// `PHANTOM_PORTS` JSON payloads on the daemon side).
+///
+/// Rejects:
+/// - `host_port == 0` or `guest_port == 0`
+/// - Exact duplicate `(host_ip, host_port, protocol)` bindings
+/// - Same-family wildcard collisions on the same `(host_port, protocol)`:
+///   `0.0.0.0` vs any IPv4 address, and `::` vs any IPv6 address.
+///
+/// Bindings on different protocols (TCP vs UDP) or different IP families
+/// (IPv4 vs IPv6) on the same port are permitted.
+pub fn validate_port_specs(specs: &[PortForwardSpec]) -> Result<(), ParsePortSpecError> {
+    let mut seen: HashMap<(u16, Protocol), Vec<IpAddr>> = HashMap::new();
+    for spec in specs {
+        if spec.host_port == 0 {
+            return Err(ParsePortSpecError::InvalidPort("0".to_string()));
+        }
+        if spec.guest_port == 0 {
+            return Err(ParsePortSpecError::InvalidPort("0".to_string()));
+        }
+        let ips = seen.entry((spec.host_port, spec.protocol)).or_default();
+        if let Some(&existing) = ips.iter().find(|&&ip| ips_conflict(ip, spec.host_ip)) {
+            return Err(ParsePortSpecError::DuplicateBinding {
+                host_ip: spec.host_ip,
+                conflicts_with: existing,
+                host_port: spec.host_port,
+                protocol: spec.protocol,
+            });
+        }
+        ips.push(spec.host_ip);
+    }
+    Ok(())
+}
+
+/// Parses and validates a list of raw port-forward specification strings.
+///
+/// Rejects empty strings, strings containing NUL bytes, port `0`, malformed
+/// specs, unknown protocols, exact duplicate `(host_ip, host_port, protocol)`
+/// bindings, and same-family wildcard collisions (`0.0.0.0` vs any IPv4 or
+/// `::` vs any IPv6 on the same port and protocol).
+pub fn parse_port_specs(raw: &[String]) -> Result<Vec<PortForwardSpec>, ParsePortSpecError> {
+    let mut specs = Vec::with_capacity(raw.len());
+    for entry in raw {
+        specs.push(entry.parse::<PortForwardSpec>()?);
+    }
+    validate_port_specs(&specs)?;
+    Ok(specs)
+}
+
 /// Handle controlling one or more running port forward proxies.
 /// Dropping or calling `shutdown()` stops all listeners cleanly.
 pub struct PortForwardHandle {
@@ -144,12 +227,14 @@ impl PortForwardHandle {
         }
     }
 
-    pub async fn wait_and_shutdown(self) {
+    pub async fn wait_and_shutdown(mut self) {
         let _ = self.shutdown_tx.send(true);
-        for task in self.tasks.iter() {
+        for task in &self.tasks {
             task.abort();
         }
-        // Tasks are aborted on drop; drain without propagating JoinError.
+        for task in self.tasks.drain(..) {
+            let _ = task.await;
+        }
     }
 }
 
@@ -158,6 +243,73 @@ impl Drop for PortForwardHandle {
         let _ = self.shutdown_tx.send(true);
         for task in &self.tasks {
             task.abort();
+        }
+    }
+}
+
+/// Lifecycle manager for a validated batch of port-forward proxies targeting a
+/// single upstream [`IpAddr`].
+///
+/// All listeners are bound up front before returning; if any spec fails
+/// validation or any bind fails, previously bound listeners are cleanly torn
+/// down on error. Calling [`Self::shutdown`], [`Self::wait_and_shutdown`], or
+/// dropping the group stops all forwarding tasks and releases all listeners.
+pub struct PortForwardGroup {
+    specs: Vec<PortForwardSpec>,
+    handle: Option<PortForwardHandle>,
+}
+
+impl PortForwardGroup {
+    /// Validates and starts forwarding all `specs` toward `upstream_ip` using
+    /// [`DEFAULT_UDP_IDLE_TTL`].
+    pub async fn start(specs: &[PortForwardSpec], upstream_ip: IpAddr) -> anyhow::Result<Self> {
+        Self::start_with_ttl(specs, upstream_ip, DEFAULT_UDP_IDLE_TTL).await
+    }
+
+    /// Validates and starts forwarding all `specs` toward `upstream_ip` with an
+    /// explicit UDP relay idle TTL.
+    pub async fn start_with_ttl(
+        specs: &[PortForwardSpec],
+        upstream_ip: IpAddr,
+        udp_idle_ttl: Duration,
+    ) -> anyhow::Result<Self> {
+        validate_port_specs(specs)?;
+        let handle = start_forwards(specs, upstream_ip, udp_idle_ttl).await?;
+        Ok(Self {
+            specs: specs.to_vec(),
+            handle: Some(handle),
+        })
+    }
+
+    pub fn specs(&self) -> &[PortForwardSpec] {
+        &self.specs
+    }
+
+    pub fn len(&self) -> usize {
+        self.specs.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.specs.is_empty()
+    }
+
+    pub fn shutdown(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.shutdown();
+        }
+    }
+
+    pub async fn wait_and_shutdown(mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.wait_and_shutdown().await;
+        }
+    }
+}
+
+impl Drop for PortForwardGroup {
+    fn drop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            handle.shutdown();
         }
     }
 }
@@ -505,6 +657,269 @@ mod tests {
             assert_eq!(&ubuf[..n], b"phantom-udp");
 
             handle.shutdown();
+        });
+    }
+
+    #[test]
+    fn parse_port_specs_rejects_empty_nul_zero_and_invalid() {
+        let cases = [
+            "",
+            "   ",
+            "8080:80\0",
+            "\08080:80",
+            "0:80",
+            "80:0",
+            "70000:80",
+            "80:70000",
+            "8080:80/icmp",
+            "not-a-spec",
+            "999.0.0.1:8080:80",
+            "[::1:8080:80",
+        ];
+        for bad in cases {
+            let err = parse_port_specs(&[bad.to_string()]).unwrap_err();
+            assert!(
+                !err.to_string().is_empty(),
+                "expected non-empty error for {bad:?}"
+            );
+        }
+        assert_eq!(
+            parse_port_specs(&["8080:80\0".to_string()]).unwrap_err(),
+            ParsePortSpecError::ContainsNul
+        );
+        assert_eq!(
+            parse_port_specs(&["".to_string()]).unwrap_err(),
+            ParsePortSpecError::Empty
+        );
+        assert!(matches!(
+            parse_port_specs(&["0:80".to_string()]).unwrap_err(),
+            ParsePortSpecError::InvalidPort(_)
+        ));
+    }
+
+    #[test]
+    fn parse_port_specs_rejects_duplicates_and_wildcard_collisions() {
+        // Exact duplicate (default localhost TCP)
+        let err = parse_port_specs(&["8080:80".to_string(), "127.0.0.1:8080:81".to_string()])
+            .unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 8080,
+                protocol: Protocol::Tcp,
+                ..
+            }
+        ));
+
+        // IPv4 wildcard 0.0.0.0 vs specific IPv4
+        let err = parse_port_specs(&[
+            "0.0.0.0:8080:80".to_string(),
+            "127.0.0.1:8080:81".to_string(),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 8080,
+                protocol: Protocol::Tcp,
+                ..
+            }
+        ));
+
+        // Specific IPv4 vs IPv4 wildcard 0.0.0.0 (reversed order)
+        let err = parse_port_specs(&[
+            "127.0.0.1:8080:80".to_string(),
+            "0.0.0.0:8080:81".to_string(),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 8080,
+                protocol: Protocol::Tcp,
+                ..
+            }
+        ));
+
+        // IPv6 wildcard :: vs specific IPv6
+        let err = parse_port_specs(&[
+            "[::]:9090:90/udp".to_string(),
+            "[::1]:9090:91/udp".to_string(),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 9090,
+                protocol: Protocol::Udp,
+                ..
+            }
+        ));
+
+        // Exact IPv6 duplicate
+        let err = parse_port_specs(&[
+            "[::1]:9090:90/tcp".to_string(),
+            "[::1]:9090:91/tcp".to_string(),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 9090,
+                protocol: Protocol::Tcp,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn parse_port_specs_allows_distinct_protocols_ips_and_families() {
+        let specs = parse_port_specs(&[
+            "127.0.0.1:8080:80/tcp".to_string(),
+            "127.0.0.1:8080:80/udp".to_string(),
+            "127.0.0.2:8080:80/tcp".to_string(),
+            "[::1]:8080:80/tcp".to_string(),
+        ])
+        .unwrap();
+        assert_eq!(specs.len(), 4);
+    }
+
+    #[test]
+    fn validate_port_specs_daemon_side_revalidation() {
+        let zero_host = vec![PortForwardSpec {
+            host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            host_port: 0,
+            guest_port: 80,
+            protocol: Protocol::Tcp,
+        }];
+        assert_eq!(
+            validate_port_specs(&zero_host).unwrap_err(),
+            ParsePortSpecError::InvalidPort("0".to_string())
+        );
+
+        let zero_guest = vec![PortForwardSpec {
+            host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+            host_port: 8080,
+            guest_port: 0,
+            protocol: Protocol::Tcp,
+        }];
+        assert_eq!(
+            validate_port_specs(&zero_guest).unwrap_err(),
+            ParsePortSpecError::InvalidPort("0".to_string())
+        );
+
+        let duplicate = vec![
+            PortForwardSpec {
+                host_ip: IpAddr::V4(Ipv4Addr::UNSPECIFIED),
+                host_port: 5353,
+                guest_port: 53,
+                protocol: Protocol::Udp,
+            },
+            PortForwardSpec {
+                host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                host_port: 5353,
+                guest_port: 5354,
+                protocol: Protocol::Udp,
+            },
+        ];
+        assert!(matches!(
+            validate_port_specs(&duplicate).unwrap_err(),
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 5353,
+                protocol: Protocol::Udp,
+                ..
+            }
+        ));
+
+        let valid = vec![
+            PortForwardSpec {
+                host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                host_port: 8080,
+                guest_port: 80,
+                protocol: Protocol::Tcp,
+            },
+            PortForwardSpec {
+                host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                host_port: 8080,
+                guest_port: 80,
+                protocol: Protocol::Udp,
+            },
+        ];
+        assert!(validate_port_specs(&valid).is_ok());
+        assert!(validate_port_specs(&[]).is_ok());
+    }
+
+    #[test]
+    fn port_forward_group_live_tcp_and_clean_shutdown() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            // Ephemeral upstream TCP echo server on 127.0.0.1:0
+            let upstream = TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let upstream_port = upstream.local_addr().unwrap().port();
+            tokio::spawn(async move {
+                let (mut s, _) = upstream.accept().await.unwrap();
+                let (mut r, mut w) = s.split();
+                let _ = tokio::io::copy(&mut r, &mut w).await;
+            });
+
+            // Pick a free local proxy port
+            let proxy_port = TcpListener::bind("127.0.0.1:0")
+                .await
+                .unwrap()
+                .local_addr()
+                .unwrap()
+                .port();
+
+            let specs =
+                parse_port_specs(&[format!("127.0.0.1:{proxy_port}:{upstream_port}/tcp")]).unwrap();
+
+            let group = PortForwardGroup::start(&specs, IpAddr::V4(Ipv4Addr::LOCALHOST))
+                .await
+                .unwrap();
+            assert_eq!(group.len(), 1);
+            assert!(!group.is_empty());
+            assert_eq!(group.specs(), specs.as_slice());
+
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut client = TcpStream::connect(("127.0.0.1", proxy_port)).await.unwrap();
+            client.write_all(b"group-ping").await.unwrap();
+            let mut reply = [0u8; 10];
+            client.read_exact(&mut reply).await.unwrap();
+            assert_eq!(&reply, b"group-ping");
+            drop(client);
+
+            group.wait_and_shutdown().await;
+
+            // Listener must be released and rebindable immediately after shutdown.
+            let rebound = TcpListener::bind(("127.0.0.1", proxy_port)).await;
+            assert!(
+                rebound.is_ok(),
+                "expected proxy port {proxy_port} to be released after wait_and_shutdown"
+            );
+        });
+    }
+
+    #[test]
+    fn port_forward_group_rejects_invalid_specs_before_bind() {
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        rt.block_on(async {
+            let bad = vec![PortForwardSpec {
+                host_ip: IpAddr::V4(Ipv4Addr::LOCALHOST),
+                host_port: 0,
+                guest_port: 80,
+                protocol: Protocol::Tcp,
+            }];
+            assert!(
+                PortForwardGroup::start(&bad, IpAddr::V4(Ipv4Addr::LOCALHOST))
+                    .await
+                    .is_err()
+            );
         });
     }
 }
