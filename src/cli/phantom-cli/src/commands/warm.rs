@@ -408,6 +408,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             }
 
             // Try to connect and get health status
+            let mut connect_err: Option<std::io::Error> = None;
             match std::os::unix::net::UnixStream::connect(&socket_path) {
                 Ok(_) => {
                     println!("{} Daemon is running and responsive", "✓".green());
@@ -436,6 +437,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                         e
                     );
                     println!("{} Daemon may be hung or in a bad state.", "ℹ".cyan());
+                    connect_err = Some(e);
                 }
             }
 
@@ -462,6 +464,14 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                         println!("  PID {}: {}", pid, status);
                     }
                 }
+            }
+
+            if let Some(e) = connect_err {
+                anyhow::bail!(
+                    "daemon socket {:?} exists but refused connection: {}",
+                    socket_path,
+                    e
+                );
             }
 
             Ok(())

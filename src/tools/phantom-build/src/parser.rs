@@ -115,34 +115,90 @@ impl Fragmentfile {
     /// Validate stage names, uniqueness, and `COPY --from=<stage>` references.
     pub fn validate_stages(&self) -> anyhow::Result<()> {
         let mut defined_stages = std::collections::HashSet::new();
+        let mut stage_count: usize = 0;
         for instruction in &self.instructions {
             match instruction {
-                Instruction::From {
-                    stage_name: Some(name),
-                    ..
-                } => {
-                    validate_stage_name(name)?;
-                    if !defined_stages.insert(name.as_str()) {
-                        anyhow::bail!("Duplicate stage name '{}'", name);
+                Instruction::From { stage_name, .. } => {
+                    if let Some(name) = stage_name {
+                        validate_stage_name(name)?;
+                        let lower = name.to_ascii_lowercase();
+                        if !defined_stages.insert(lower) {
+                            anyhow::bail!("Duplicate stage name '{}'", name);
+                        }
                     }
+                    stage_count += 1;
                 }
                 Instruction::Copy {
                     from_stage: Some(stage),
                     ..
                 } => {
                     validate_stage_name(stage)?;
-                    if !defined_stages.contains(stage.as_str()) {
-                        anyhow::bail!(
-                            "COPY --from={} references undefined build stage '{}'",
-                            stage,
-                            stage
-                        );
+                    if let Ok(index) = stage.parse::<usize>() {
+                        let prior_stages = stage_count.saturating_sub(1);
+                        if index >= prior_stages {
+                            anyhow::bail!(
+                                "COPY --from={} references undefined build stage index '{}'",
+                                stage,
+                                stage
+                            );
+                        }
+                    } else {
+                        let lower = stage.to_ascii_lowercase();
+                        if !defined_stages.contains(&lower) {
+                            anyhow::bail!(
+                                "COPY --from={} references undefined build stage '{}'",
+                                stage,
+                                stage
+                            );
+                        }
                     }
                 }
                 _ => {}
             }
         }
         Ok(())
+    }
+
+    /// Parse a `RUN` command argument string into either JSON-array exec form
+    /// or a single raw shell-form command string (preserving quotes, pipes, and redirections).
+    fn parse_run_args(raw: &str) -> anyhow::Result<Vec<String>> {
+        let normalized = raw.replace("\\\r\n", " ").replace("\\\n", " ");
+        let trimmed = normalized.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("RUN command cannot be empty");
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let parsed: Vec<String> = serde_json::from_str(trimmed)
+                .map_err(|e| anyhow::anyhow!("Invalid JSON array command '{}': {}", trimmed, e))?;
+            if parsed.is_empty() {
+                anyhow::bail!("RUN JSON array command cannot be empty");
+            }
+            return Ok(parsed);
+        }
+        Ok(vec![trimmed.to_string()])
+    }
+
+    /// Parse a `CMD` or `ENTRYPOINT` argument string into either JSON-array exec form
+    /// or shell form (`["/bin/sh", "-c", raw_cmd]`).
+    fn parse_cmd_or_entrypoint_args(raw: &str) -> anyhow::Result<Vec<String>> {
+        let normalized = raw.replace("\\\r\n", " ").replace("\\\n", " ");
+        let trimmed = normalized.trim();
+        if trimmed.is_empty() {
+            anyhow::bail!("Command cannot be empty");
+        }
+        if trimmed.starts_with('[') && trimmed.ends_with(']') {
+            let parsed: Vec<String> = serde_json::from_str(trimmed)
+                .map_err(|e| anyhow::anyhow!("Invalid JSON array command '{}': {}", trimmed, e))?;
+            if parsed.is_empty() {
+                anyhow::bail!("JSON array command cannot be empty");
+            }
+            return Ok(parsed);
+        }
+        Ok(vec![
+            "/bin/sh".to_string(),
+            "-c".to_string(),
+            trimmed.to_string(),
+        ])
     }
 
     fn parse_instruction(pair: Pair<Rule>) -> anyhow::Result<Option<Instruction>> {
@@ -168,20 +224,23 @@ impl Fragmentfile {
 
             Rule::run_instruction => {
                 let mut mounts = Vec::new();
-                let mut command = Vec::new();
+                let mut raw_cmd: Option<String> = None;
 
                 for inner_pair in pair.into_inner() {
                     match inner_pair.as_rule() {
                         Rule::run_mount => {
-                            let mount_str = inner_pair.as_str();
-                            mounts.push(mount_str.to_string());
+                            mounts.push(inner_pair.as_str().to_string());
                         }
-                        _ => {
-                            // Assume it's a value (command part)
-                            command.push(inner_pair.as_str().to_string());
+                        Rule::rest_of_line => {
+                            raw_cmd = Some(inner_pair.as_str().to_string());
                         }
+                        _ => {}
                     }
                 }
+
+                let raw =
+                    raw_cmd.ok_or_else(|| anyhow::anyhow!("RUN instruction requires a command"))?;
+                let command = Self::parse_run_args(&raw)?;
                 Ok(Some(Instruction::Run { command, mounts }))
             }
 
@@ -192,13 +251,12 @@ impl Fragmentfile {
                 for inner_pair in pair.into_inner() {
                     match inner_pair.as_rule() {
                         Rule::copy_from => {
-                            // Extract identifier from copy_from
-                            if let Some(id) = inner_pair.into_inner().next() {
-                                from_stage = Some(id.as_str().to_string());
+                            if let Some(stage) = inner_pair.as_str().strip_prefix("--from=") {
+                                from_stage = Some(stage.to_string());
                             }
                         }
                         Rule::path => {
-                            paths.push(inner_pair.as_str().to_string());
+                            paths.push(inner_pair.as_str().trim_matches('"').to_string());
                         }
                         _ => {}
                     }
@@ -273,18 +331,22 @@ impl Fragmentfile {
             }
 
             Rule::cmd_instruction => {
-                let args: Vec<String> = pair
+                let raw = pair
                     .into_inner()
-                    .map(|p| p.as_str().trim_matches('"').to_string())
-                    .collect();
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("CMD instruction requires arguments"))?
+                    .as_str();
+                let args = Self::parse_cmd_or_entrypoint_args(raw)?;
                 Ok(Some(Instruction::Cmd { args }))
             }
 
             Rule::entrypoint_instruction => {
-                let args: Vec<String> = pair
+                let raw = pair
                     .into_inner()
-                    .map(|p| p.as_str().trim_matches('"').to_string())
-                    .collect();
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("ENTRYPOINT instruction requires arguments"))?
+                    .as_str();
+                let args = Self::parse_cmd_or_entrypoint_args(raw)?;
                 Ok(Some(Instruction::Entrypoint { args }))
             }
 
@@ -497,5 +559,109 @@ COPY --from=nonexistent /app /app
         assert!(validate_stage_name("bad.name").is_err());
         assert!(validate_stage_name("bad/name").is_err());
         assert!(validate_stage_name("../evil").is_err());
+    }
+
+    #[test]
+    fn test_parse_shell_form_run_and_json_array_cmd_entrypoint() {
+        let content = r#"
+FROM scratch
+RUN echo "BUILT" > /app/built.txt
+RUN ["echo", "hi"]
+CMD ["/bin/sh", "-c", "echo hi"]
+ENTRYPOINT ["/app/bin"]
+"#;
+        let ff = Fragmentfile::from_string(content).unwrap();
+        assert_eq!(ff.instructions.len(), 5);
+
+        match &ff.instructions[1] {
+            Instruction::Run { command, mounts } => {
+                assert!(mounts.is_empty());
+                assert_eq!(command, &vec![r#"echo "BUILT" > /app/built.txt"#.to_string()]);
+            }
+            other => panic!("expected shell-form Run, got {other:?}"),
+        }
+
+        match &ff.instructions[2] {
+            Instruction::Run { command, .. } => {
+                assert_eq!(command, &vec!["echo".to_string(), "hi".to_string()]);
+            }
+            other => panic!("expected exec-form Run, got {other:?}"),
+        }
+
+        match &ff.instructions[3] {
+            Instruction::Cmd { args } => {
+                assert_eq!(
+                    args,
+                    &vec!["/bin/sh".to_string(), "-c".to_string(), "echo hi".to_string()]
+                );
+            }
+            other => panic!("expected JSON-array Cmd, got {other:?}"),
+        }
+
+        match &ff.instructions[4] {
+            Instruction::Entrypoint { args } => {
+                assert_eq!(args, &vec!["/app/bin".to_string()]);
+            }
+            other => panic!("expected JSON-array Entrypoint, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_shell_form_cmd_and_run_mount() {
+        let content = r#"
+FROM scratch
+RUN --mount=type=secret,id=tok echo ok
+CMD echo hello world
+"#;
+        let ff = Fragmentfile::from_string(content).unwrap();
+        match &ff.instructions[1] {
+            Instruction::Run { command, mounts } => {
+                assert_eq!(mounts, &vec!["--mount=type=secret,id=tok".to_string()]);
+                assert_eq!(command, &vec!["echo ok".to_string()]);
+            }
+            other => panic!("expected Run with mount, got {other:?}"),
+        }
+        match &ff.instructions[2] {
+            Instruction::Cmd { args } => {
+                assert_eq!(
+                    args,
+                    &vec![
+                        "/bin/sh".to_string(),
+                        "-c".to_string(),
+                        "echo hello world".to_string()
+                    ]
+                );
+            }
+            other => panic!("expected shell-form Cmd, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn test_parse_case_insensitive_and_numeric_copy_from_and_var_paths() {
+        let content = r#"
+FROM scratch AS Builder
+COPY "${SRC}/file.txt" $DST/
+
+FROM scratch AS Runtime
+COPY --from=builder /app /app
+COPY --from=0 /out /out
+"#;
+        let ff = Fragmentfile::from_string(content).unwrap();
+        assert_eq!(ff.stages().len(), 2);
+
+        // Duplicate stage name differing only by case must be rejected
+        let dup = r#"
+FROM scratch AS Dup
+FROM scratch AS dup
+"#;
+        assert!(Fragmentfile::from_string(dup).is_err());
+
+        // Self/future numeric index must be rejected
+        let bad_idx = r#"
+FROM scratch
+FROM scratch
+COPY --from=1 /out /out
+"#;
+        assert!(Fragmentfile::from_string(bad_idx).is_err());
     }
 }

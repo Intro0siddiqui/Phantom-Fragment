@@ -219,14 +219,18 @@ fn lookup_username_in_passwd(content: &str, uid: u32) -> Option<String> {
 }
 
 fn resolve_current_username(host_uid: u32) -> Option<String> {
+    if let Ok(passwd_content) = fs::read_to_string(PASSWD_PATH)
+        && let Some(name) = lookup_username_in_passwd(&passwd_content, host_uid)
+    {
+        return Some(name);
+    }
     if let Ok(user) = std::env::var("USER") {
         let trimmed = user.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
         }
     }
-    let passwd_content = fs::read_to_string(PASSWD_PATH).ok()?;
-    lookup_username_in_passwd(&passwd_content, host_uid)
+    None
 }
 
 /// Resolves both `subuid` and `subgid` mappings for `(host_uid, host_gid)` if supported.
@@ -287,32 +291,101 @@ fn finish_idmap_helper(binary: &str, child: Child) -> Result<()> {
     Ok(())
 }
 
+/// Result of attempting `/usr/bin/newuidmap` and `/usr/bin/newgidmap`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubidApplyOutcome {
+    pub uid_mapped: bool,
+    pub gid_mapped: bool,
+}
+
+impl SubidApplyOutcome {
+    /// Encodes the outcome into the single-byte parent→child sync protocol:
+    /// - `b'K'`: both `uid_map` and `gid_map` were applied by the parent.
+    /// - `b'U'`: only `uid_map` was applied; child must write `setgroups=deny` + `gid_map`.
+    /// - `b'G'`: only `gid_map` was applied; child must write `uid_map`.
+    /// - `b'F'`: neither map was applied; child must write `setgroups=deny`, `uid_map`, and `gid_map`.
+    pub fn to_sync_byte(self) -> u8 {
+        match (self.uid_mapped, self.gid_mapped) {
+            (true, true) => b'K',
+            (true, false) => b'U',
+            (false, true) => b'G',
+            (false, false) => b'F',
+        }
+    }
+
+    /// Decodes a single-byte parent→child sync reply into `(uid_mapped, gid_mapped)`.
+    pub fn from_sync_byte(byte: u8) -> Self {
+        match byte {
+            b'K' => Self {
+                uid_mapped: true,
+                gid_mapped: true,
+            },
+            b'U' => Self {
+                uid_mapped: true,
+                gid_mapped: false,
+            },
+            b'G' => Self {
+                uid_mapped: false,
+                gid_mapped: true,
+            },
+            _ => Self {
+                uid_mapped: false,
+                gid_mapped: false,
+            },
+        }
+    }
+}
+
 /// Applies UID and GID mappings to `pid` concurrently using `/usr/bin/newuidmap` and `/usr/bin/newgidmap`.
+///
+/// Pre-validates both argument lists before spawning either helper. Once spawned,
+/// partial success is reported accurately via [`SubidApplyOutcome`] so the child
+/// never re-writes an already-mapped `/proc/self/uid_map` or `/proc/self/gid_map`.
 pub fn apply_newidmap(
     pid: u32,
     inside_uid: u32,
     inside_gid: u32,
     uid_map: &SubIdMapping,
     gid_map: &SubIdMapping,
-) -> Result<()> {
+) -> Result<SubidApplyOutcome> {
     let uid_args = build_newidmap_args(pid, inside_uid, uid_map)?;
     let gid_args = build_newidmap_args(pid, inside_gid, gid_map)?;
 
-    let uid_child = spawn_idmap_helper(NEWUIDMAP_BIN, &uid_args)?;
-    let gid_child = match spawn_idmap_helper(NEWGIDMAP_BIN, &gid_args) {
-        Ok(child) => child,
-        Err(err) => {
-            let _ = finish_idmap_helper(NEWUIDMAP_BIN, uid_child);
-            return Err(err);
+    let uid_child = spawn_idmap_helper(NEWUIDMAP_BIN, &uid_args);
+    let gid_child = spawn_idmap_helper(NEWGIDMAP_BIN, &gid_args);
+
+    let uid_mapped = match uid_child {
+        Ok(child) => match finish_idmap_helper(NEWUIDMAP_BIN, child) {
+            Ok(()) => true,
+            Err(e) => {
+                log::debug!("subid: newuidmap failed for pid {}: {:#}", pid, e);
+                false
+            }
+        },
+        Err(e) => {
+            log::debug!("subid: failed to spawn newuidmap for pid {}: {:#}", pid, e);
+            false
         }
     };
 
-    let uid_res = finish_idmap_helper(NEWUIDMAP_BIN, uid_child);
-    let gid_res = finish_idmap_helper(NEWGIDMAP_BIN, gid_child);
-    uid_res?;
-    gid_res?;
+    let gid_mapped = match gid_child {
+        Ok(child) => match finish_idmap_helper(NEWGIDMAP_BIN, child) {
+            Ok(()) => true,
+            Err(e) => {
+                log::debug!("subid: newgidmap failed for pid {}: {:#}", pid, e);
+                false
+            }
+        },
+        Err(e) => {
+            log::debug!("subid: failed to spawn newgidmap for pid {}: {:#}", pid, e);
+            false
+        }
+    };
 
-    Ok(())
+    Ok(SubidApplyOutcome {
+        uid_mapped,
+        gid_mapped,
+    })
 }
 
 #[cfg(test)]

@@ -214,7 +214,7 @@ fn clean_cache(puller: &image_puller::ImagePuller, force: bool, dry_run: bool) -
     // Require confirmation for large deletions (>100MB)
     let requires_confirmation = cache_size > 100 * 1024 * 1024;
 
-    if !force && requires_confirmation {
+    if !force && !dry_run && requires_confirmation {
         print!(
             "Cache is large ({}). Are you sure you want to clear it? [y/N] ",
             format_size(cache_size)
@@ -334,7 +334,7 @@ fn clean_everything(
     // Require confirmation for large deletions
     let requires_confirmation = total_size > 100 * 1024 * 1024 || !images.is_empty();
 
-    if !force && requires_confirmation && !has_dependencies {
+    if !force && !dry_run && requires_confirmation && !has_dependencies {
         print!("\nAre you sure you want to remove ALL images and cache? [y/N] ");
         io::stdout().flush()?;
         let mut input = String::new();
@@ -440,7 +440,7 @@ pub fn exec(ctx: CommandContext, args: CleanArgs) -> Result<()> {
                     return Ok(());
                 }
             }
-        } else if !args.force {
+        } else if !args.force && !args.dry_run {
             print!("Are you sure you want to remove ALL images? [y/N] ");
             io::stdout().flush()?;
             let mut input = String::new();
@@ -473,7 +473,7 @@ pub fn exec(ctx: CommandContext, args: CleanArgs) -> Result<()> {
             return Ok(());
         }
 
-        if !args.force {
+        if !args.force && !args.dry_run {
             print!("Are you sure you want to remove image '{}'? [y/N] ", img);
             io::stdout().flush()?;
             let mut input = String::new();

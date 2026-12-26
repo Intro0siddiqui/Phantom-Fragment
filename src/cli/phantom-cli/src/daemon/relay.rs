@@ -7,7 +7,7 @@
 use anyhow::{Context, Result, bail};
 use nix::fcntl::{FcntlArg, OFlag, fcntl};
 use nix::sys::signal::{Signal, kill};
-use nix::sys::wait::{WaitStatus, waitpid};
+use nix::sys::wait::{WaitPidFlag, WaitStatus, waitpid};
 use nix::unistd::{Pid, setsid};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -207,6 +207,10 @@ fn run_relay_inner(
         let _ = nix::unistd::close(s);
     }
 
+    // Verify the restored child actually survived restore_in_child / restorer.bin
+    // before advertising readiness to `phantom session restore`.
+    verify_restored_child_alive(restored_pid, Duration::from_millis(150))?;
+
     let listener = UnixListener::bind(socket_path)
         .with_context(|| format!("bind relay socket {}", socket_path.display()))?;
     listener
@@ -218,6 +222,53 @@ fn run_relay_inner(
     let _ = std::io::stdout().flush();
 
     serve_relay(name, socket_path, listener, restored_pid, pty_master)
+}
+
+fn describe_restore_exit_code(code: i32) -> &'static str {
+    match code {
+        99 => " (checkpoint-rs restore_in_child failed; check stderr)",
+        98 => " (checkpoint-rs enter_rootless_user_pid_ns failed; check stderr)",
+        97 => " (checkpoint-rs set_ns_last_pid failed; check stderr)",
+        100..=113 => " (checkpoint-rs restorer.bin aborted)",
+        _ => "",
+    }
+}
+
+/// Polls `waitpid(WNOHANG)` for `grace` to confirm the forked restored child
+/// did not immediately exit (`97`/`98`/`99`/`100..=113`) or die by signal (e.g. `SIGKILL` / `137`).
+fn verify_restored_child_alive(restored_pid: i32, grace: Duration) -> Result<()> {
+    let pid = Pid::from_raw(restored_pid);
+    let step = Duration::from_millis(10);
+    let start = std::time::Instant::now();
+    loop {
+        match waitpid(pid, Some(WaitPidFlag::WNOHANG)) {
+            Ok(WaitStatus::StillAlive) => {}
+            Ok(WaitStatus::Exited(_, code)) => {
+                bail!(
+                    "restored process {restored_pid} exited immediately with code {code}{}",
+                    describe_restore_exit_code(code)
+                );
+            }
+            Ok(WaitStatus::Signaled(_, sig, _)) => {
+                bail!(
+                    "restored process {restored_pid} terminated immediately by signal {sig} (exit code {})",
+                    128 + sig as i32
+                );
+            }
+            Ok(other) => {
+                bail!("restored process {restored_pid} stopped unexpectedly: {other:?}");
+            }
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(err) => {
+                bail!("waitpid({restored_pid}) failed while verifying restore: {err}");
+            }
+        }
+        let elapsed = start.elapsed();
+        if elapsed >= grace {
+            return Ok(());
+        }
+        std::thread::sleep(step.min(grace - elapsed));
+    }
 }
 
 struct RelayState {
@@ -438,5 +489,62 @@ fn handle_attach(
     if let Some(code) = exit_code {
         let resp = Message::new(MessageType::ExecResponse, code.to_le_bytes().to_vec());
         let _ = write_message(stream, &resp);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verify_restored_child_alive_detects_exit_99() {
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            unsafe { libc::_exit(99) };
+        }
+        let err = verify_restored_child_alive(child, Duration::from_millis(200))
+            .expect_err("expected exit 99 error");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("code 99"), "unexpected message: {msg}");
+        assert!(
+            msg.contains("restore_in_child failed"),
+            "unexpected message: {msg}"
+        );
+    }
+
+    #[test]
+    fn verify_restored_child_alive_detects_sigkill() {
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            unsafe {
+                libc::kill(libc::getpid(), libc::SIGKILL);
+                libc::_exit(1);
+            }
+        }
+        let err = verify_restored_child_alive(child, Duration::from_millis(200))
+            .expect_err("expected SIGKILL error");
+        let msg = format!("{err:#}");
+        assert!(msg.contains("exit code 137"), "unexpected message: {msg}");
+    }
+
+    #[test]
+    fn verify_restored_child_alive_accepts_live_child() {
+        let child = unsafe { libc::fork() };
+        assert!(child >= 0, "fork failed");
+        if child == 0 {
+            unsafe {
+                libc::sleep(5);
+                libc::_exit(0);
+            }
+        }
+        let res = verify_restored_child_alive(child, Duration::from_millis(50));
+        unsafe {
+            libc::kill(child, libc::SIGKILL);
+            let mut st = 0i32;
+            libc::waitpid(child, &mut st, 0);
+        }
+        res.expect("live child should pass startup check");
     }
 }

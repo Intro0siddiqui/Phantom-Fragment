@@ -11,7 +11,7 @@ use crate::commands::warm::{self, WarmCommands};
 use crate::config::{Config, ServiceConfig};
 use crate::fragment_pool::FragmentPool;
 use crate::healthcheck::RestartPolicy;
-use crate::io_utils::{follow_file, get_log_path, read_file_lines, strip_timestamp, tail_file};
+use crate::io_utils::{follow_file_from, get_log_path, strip_timestamp, tail_file};
 use crate::session::{SessionState, SessionStore, session_is_alive};
 use crate::supervision::{SupervisionConfig, notify_ready, notify_stopping};
 use crate::ui;
@@ -568,15 +568,41 @@ fn run_foreground_loop(started: &[String], sup_cfg: &SupervisionConfig) -> Resul
 fn stop_with_timeout(started: &[String], timeout: Duration) {
     let deadline = Instant::now() + timeout;
     for sess_name in started.iter().rev() {
-        if Instant::now() >= deadline {
+        let now = Instant::now();
+        if now >= deadline {
             ui::warn(&format!(
                 "Stop timeout ({:?}) reached; remaining services may still be stopping",
                 timeout
             ));
             break;
         }
-        if let Err(e) = session::kill(sess_name) {
-            ui::warn(&format!("Failed to stop session '{}': {}", sess_name, e));
+        let remaining = deadline.saturating_duration_since(now);
+        let name = sess_name.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let _ = std::thread::Builder::new()
+            .name("services-stop".to_string())
+            .spawn(move || {
+                let res = session::kill(&name);
+                let _ = tx.send(res);
+            });
+        match rx.recv_timeout(remaining) {
+            Ok(Ok(())) => {}
+            Ok(Err(e)) => {
+                ui::warn(&format!("Failed to stop session '{}': {}", sess_name, e));
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                ui::warn(&format!(
+                    "Stop timeout ({:?}) reached while stopping session '{}'",
+                    timeout, sess_name
+                ));
+                break;
+            }
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                ui::warn(&format!(
+                    "Stop worker exited unexpectedly while stopping session '{}'",
+                    sess_name
+                ));
+            }
         }
     }
 }
@@ -606,23 +632,48 @@ fn down(file: &Path, project_arg: Option<&str>) -> Result<()> {
     let store = SessionStore::new();
 
     let mut stopped = 0usize;
+    let mut errors: Vec<String> = Vec::new();
     for svc_name in order.iter().rev() {
-        let sess_name = service_session_name(&project, svc_name)?;
-        if store.load(&sess_name)?.is_some() {
-            session::kill(&sess_name).with_context(|| {
-                format!(
-                    "failed to stop service '{}' (session '{}')",
-                    svc_name, sess_name
-                )
-            })?;
-            stopped += 1;
+        let sess_name = match service_session_name(&project, svc_name) {
+            Ok(n) => n,
+            Err(e) => {
+                errors.push(format!("service '{}': {}", svc_name, e));
+                continue;
+            }
+        };
+        match store.load(&sess_name) {
+            Ok(Some(_)) => match session::kill(&sess_name) {
+                Ok(()) => stopped += 1,
+                Err(e) => {
+                    errors.push(format!(
+                        "failed to stop service '{}' (session '{}'): {}",
+                        svc_name, sess_name, e
+                    ));
+                }
+            },
+            Ok(None) => {}
+            Err(e) => {
+                errors.push(format!(
+                    "failed to load session '{}' for service '{}': {}",
+                    sess_name, svc_name, e
+                ));
+            }
         }
     }
 
-    ui::success(&format!(
-        "Stopped {} service(s) for project '{}'",
-        stopped, project
-    ));
+    if stopped > 0 || errors.is_empty() {
+        ui::success(&format!(
+            "Stopped {} service(s) for project '{}'",
+            stopped, project
+        ));
+    }
+    if !errors.is_empty() {
+        anyhow::bail!(
+            "errors stopping service(s) for project '{}': {}",
+            project,
+            errors.join("; ")
+        );
+    }
     Ok(())
 }
 
@@ -689,6 +740,130 @@ fn status(file: &Path, project_arg: Option<&str>, check: bool) -> Result<()> {
     Ok(())
 }
 
+fn fetch_daemon_session_logs(
+    socket_path: &Path,
+    session_name: &str,
+    lines_to_show: usize,
+    follow: bool,
+    prefix: &str,
+) -> Result<()> {
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+    use std::os::unix::io::{AsFd, FromRawFd};
+    use std::os::unix::net::UnixStream;
+
+    use crate::daemon::{
+        Message, MessageType, close_fds, read_message_with_fds, write_message,
+    };
+
+    let mut control = UnixStream::connect(socket_path)
+        .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
+    let msg = Message::new(MessageType::Attach, session_name.as_bytes().to_vec());
+    write_message(&mut control, &msg)?;
+
+    let mut fds = Vec::new();
+    let response = read_message_with_fds(&control, &mut fds)?;
+
+    if response.msg_type == MessageType::Error {
+        close_fds(&fds);
+        let err_msg = String::from_utf8_lossy(&response.payload).to_string();
+        anyhow::bail!("daemon error fetching logs for '{}': {}", session_name, err_msg);
+    }
+
+    if response.msg_type == MessageType::ExecResponse {
+        close_fds(&fds);
+        return Ok(());
+    }
+
+    if response.msg_type != MessageType::Attach || fds.is_empty() {
+        close_fds(&fds);
+        anyhow::bail!("invalid attach response from daemon for '{}'", session_name);
+    }
+
+    let relay_fd = fds[0];
+    if fds.len() > 1 {
+        close_fds(&fds[1..]);
+    }
+    #[allow(unsafe_code)]
+    let mut relay = unsafe { UnixStream::from_raw_fd(relay_fd) };
+    let _ = relay.set_read_timeout(Some(Duration::from_millis(200)));
+
+    // Drain currently buffered ring-buffer output (bounded to 1 MiB / 1s).
+    const MAX_INITIAL_BYTES: usize = 1024 * 1024;
+    let mut initial = Vec::new();
+    let mut buf = [0u8; 4096];
+    let drain_deadline = Instant::now() + Duration::from_secs(1);
+    while initial.len() < MAX_INITIAL_BYTES && Instant::now() < drain_deadline {
+        match relay.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => initial.extend_from_slice(&buf[..n]),
+            Err(e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                break;
+            }
+            Err(_) => break,
+        }
+    }
+
+    if !initial.is_empty() && lines_to_show > 0 {
+        let text = String::from_utf8_lossy(&initial);
+        let mut ring = VecDeque::with_capacity(lines_to_show);
+        for line in text.lines() {
+            if ring.len() == lines_to_show {
+                ring.pop_front();
+            }
+            ring.push_back(line);
+        }
+        for line in ring {
+            println!("{}{}", prefix, line);
+        }
+    }
+
+    if !follow {
+        return Ok(());
+    }
+
+    let _ = relay.set_read_timeout(None);
+    let mut stdout = std::io::stdout();
+    loop {
+        use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
+        let (ctrl_ev, relay_ev) = {
+            let mut pfds = [
+                PollFd::new(control.as_fd(), PollFlags::POLLIN),
+                PollFd::new(relay.as_fd(), PollFlags::POLLIN),
+            ];
+            match poll(&mut pfds, PollTimeout::from(200u16)) {
+                Ok(_) => (
+                    pfds[0].revents().unwrap_or(PollFlags::empty()),
+                    pfds[1].revents().unwrap_or(PollFlags::empty()),
+                ),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => break,
+            }
+        };
+
+        if ctrl_ev.contains(PollFlags::POLLIN) || ctrl_ev.contains(PollFlags::POLLHUP) {
+            break;
+        }
+        if relay_ev.contains(PollFlags::POLLIN) {
+            match relay.read(&mut buf) {
+                Ok(0) => break,
+                Ok(n) => {
+                    let _ = stdout.write_all(&buf[..n]);
+                    let _ = stdout.flush();
+                }
+                Err(_) => break,
+            }
+        } else if relay_ev.contains(PollFlags::POLLHUP) {
+            break;
+        }
+    }
+
+    Ok(())
+}
+
 async fn logs(
     file: &Path,
     project_arg: Option<&str>,
@@ -700,6 +875,7 @@ async fn logs(
     let cfg = load_services_file(file)?;
     let order = cfg.resolve_service_order()?;
     let project = derive_project_name(file, project_arg)?;
+    let store = SessionStore::new();
 
     let targets: Vec<(String, String)> = if let Some(target_svc) = service {
         if !cfg.services.contains_key(target_svc) {
@@ -722,18 +898,43 @@ async fn logs(
 
     for (svc_name, sess_name) in &targets {
         let log_path = get_log_path(sess_name);
-        if !log_path.exists() {
-            continue;
-        }
-        found_any = true;
         let prefix = if targets.len() > 1 {
             format!("[{}] ", svc_name)
         } else {
             String::new()
         };
 
+        if !log_path.exists() {
+            if let Some(meta) = store.load(sess_name)?
+                && session_is_alive(&meta)
+            {
+                found_any = true;
+                fetch_daemon_session_logs(
+                    &meta.socket,
+                    sess_name,
+                    lines_to_show,
+                    follow && targets.len() == 1,
+                    &prefix,
+                )
+                .with_context(|| {
+                    format!(
+                        "Failed to read logs from active session '{}' for service '{}'",
+                        sess_name, svc_name
+                    )
+                })?;
+                if follow && targets.len() == 1 {
+                    return Ok(());
+                }
+            }
+            continue;
+        }
+
+        found_any = true;
+
         if follow && targets.len() == 1 {
-            let lines = read_file_lines(log_path.clone()).context("Failed to read service logs")?;
+            let start_offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+            let lines =
+                tail_file(log_path.clone(), lines_to_show).context("Failed to read service logs")?;
             for line in lines {
                 let rendered = if timestamps {
                     line
@@ -742,7 +943,7 @@ async fn logs(
                 };
                 println!("{}{}", prefix, rendered);
             }
-            let mut stream = follow_file(log_path)
+            let mut stream = follow_file_from(log_path, start_offset)
                 .await
                 .context("Failed to follow service logs")?;
             while let Some(line_result) = stream.next().await {
@@ -770,7 +971,7 @@ async fn logs(
 
     if !found_any {
         anyhow::bail!(
-            "no log files found for project '{}' (checked {} service(s))",
+            "no log files or active sessions found for project '{}' (checked {} service(s))",
             project,
             targets.len()
         );

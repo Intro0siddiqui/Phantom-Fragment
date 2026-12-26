@@ -86,17 +86,22 @@ pub fn strip_timestamp(line: &str) -> String {
 }
 
 pub fn tail_file(path: PathBuf, n: usize) -> anyhow::Result<Vec<String>> {
+    use std::collections::VecDeque;
+
     let file = File::open(path)?;
+    if n == 0 {
+        return Ok(Vec::new());
+    }
     let reader = BufReader::new(file);
-    let all_lines: Vec<String> = reader.lines().map_while(Result::ok).collect();
+    let mut ring = VecDeque::with_capacity(n);
+    for line in reader.lines().map_while(Result::ok) {
+        if ring.len() == n {
+            ring.pop_front();
+        }
+        ring.push_back(line);
+    }
 
-    let start = if all_lines.len() > n {
-        all_lines.len() - n
-    } else {
-        0
-    };
-
-    Ok(all_lines[start..].to_vec())
+    Ok(ring.into_iter().collect())
 }
 
 pub fn read_file_lines(path: PathBuf) -> anyhow::Result<Vec<String>> {
@@ -114,13 +119,65 @@ pub fn get_log_path(name: &str) -> PathBuf {
 pub async fn follow_file(
     path: PathBuf,
 ) -> anyhow::Result<impl tokio_stream::Stream<Item = std::io::Result<String>>> {
-    use tokio::fs::File;
-    use tokio::io::{AsyncBufReadExt, BufReader};
-    use tokio_stream::wrappers::LinesStream;
+    let start_offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+    follow_file_from(path, start_offset).await
+}
 
-    let file = File::open(path).await?;
+pub async fn follow_file_from(
+    path: PathBuf,
+    start_offset: u64,
+) -> anyhow::Result<impl tokio_stream::Stream<Item = std::io::Result<String>>> {
+    use std::io::SeekFrom;
+    use std::time::Duration;
+    use tokio::fs::File;
+    use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader};
+
+    let mut file = File::open(&path).await?;
+    let current_len = file.metadata().await.map(|m| m.len()).unwrap_or(0);
+    let initial_pos = start_offset.min(current_len);
+    file.seek(SeekFrom::Start(initial_pos)).await?;
     let reader = BufReader::new(file);
-    Ok(LinesStream::new(reader.lines()))
+
+    Ok(tokio_stream::wrappers::ReceiverStream::new({
+        let (tx, rx) = tokio::sync::mpsc::channel(64);
+        tokio::spawn(async move {
+            let mut reader = reader;
+            let mut pos = initial_pos;
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line).await {
+                    Ok(0) => {
+                        tokio::time::sleep(Duration::from_millis(200)).await;
+                        if tx.is_closed() {
+                            break;
+                        }
+                        if let Ok(meta) = tokio::fs::metadata(&path).await
+                            && meta.len() < pos
+                        {
+                            // File was truncated/rotated; reopen from beginning.
+                            if let Ok(reopened) = File::open(&path).await {
+                                reader = BufReader::new(reopened);
+                                pos = 0;
+                            }
+                        }
+                    }
+                    Ok(n) => {
+                        pos += n as u64;
+                        let trimmed = line.trim_end_matches(&['\r', '\n'][..]).to_string();
+                        if tx.send(Ok(trimmed)).await.is_err() {
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(e)).await;
+                        break;
+                    }
+                }
+            }
+        });
+        rx
+    }))
 }
 
 #[cfg(test)]

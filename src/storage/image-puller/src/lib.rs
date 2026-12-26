@@ -198,6 +198,120 @@ fn normalize_within_root(root: &Path, base: &Path, target: &Path) -> Result<Path
     Ok(normalized)
 }
 
+/// Apply an OCI whiteout marker entry (`.wh..wh..opq` or `.wh.<name>`) if the
+/// entry basename is a whiteout marker.
+///
+/// Returns `Ok(true)` when the entry was handled as a whiteout and MUST NOT be
+/// unpacked to disk, or `Ok(false)` for normal entries. All deletions are
+/// strictly bounded within `canonical_dest`.
+pub(crate) fn apply_whiteout_if_marker(
+    canonical_dest: &Path,
+    entry_path: &Path,
+    resolved_entry: &Path,
+) -> Result<bool> {
+    let Some(file_name) = entry_path.file_name().and_then(|n| n.to_str()) else {
+        return Ok(false);
+    };
+
+    if file_name == ".wh..wh..opq" {
+        let target_dir = resolved_entry.parent().unwrap_or(canonical_dest);
+        if !target_dir.starts_with(canonical_dest) {
+            anyhow::bail!(
+                "Opaque whiteout directory escapes extraction root: {}",
+                entry_path.display()
+            );
+        }
+        if target_dir.is_dir() {
+            for child in fs::read_dir(target_dir).with_context(|| {
+                format!(
+                    "Failed to read directory for opaque whiteout: {}",
+                    target_dir.display()
+                )
+            })? {
+                let child = child.with_context(|| {
+                    format!(
+                        "Failed to iterate directory for opaque whiteout: {}",
+                        target_dir.display()
+                    )
+                })?;
+                let child_path = child.path();
+                if !child_path.starts_with(canonical_dest) || child_path == canonical_dest {
+                    anyhow::bail!(
+                        "Opaque whiteout target escapes extraction root: {}",
+                        child_path.display()
+                    );
+                }
+                let meta = fs::symlink_metadata(&child_path).with_context(|| {
+                    format!("Failed to stat whiteout target: {}", child_path.display())
+                })?;
+                if meta.file_type().is_dir() {
+                    fs::remove_dir_all(&child_path).with_context(|| {
+                        format!(
+                            "Failed to remove directory for opaque whiteout: {}",
+                            child_path.display()
+                        )
+                    })?;
+                } else {
+                    fs::remove_file(&child_path).with_context(|| {
+                        format!(
+                            "Failed to remove entry for opaque whiteout: {}",
+                            child_path.display()
+                        )
+                    })?;
+                }
+            }
+        }
+        return Ok(true);
+    }
+
+    if let Some(target_name) = file_name.strip_prefix(".wh.") {
+        if target_name.is_empty()
+            || target_name == "."
+            || target_name == ".."
+            || target_name.contains('/')
+            || target_name.contains('\0')
+        {
+            anyhow::bail!("Invalid whiteout entry name: {:?}", file_name);
+        }
+        let target_dir = resolved_entry.parent().unwrap_or(canonical_dest);
+        let target_path = target_dir.join(target_name);
+        if !target_path.starts_with(canonical_dest) || target_path == canonical_dest {
+            anyhow::bail!(
+                "Whiteout target escapes extraction root: {}",
+                entry_path.display()
+            );
+        }
+        match fs::symlink_metadata(&target_path) {
+            Ok(meta) => {
+                if meta.file_type().is_dir() {
+                    fs::remove_dir_all(&target_path).with_context(|| {
+                        format!(
+                            "Failed to remove directory for whiteout: {}",
+                            target_path.display()
+                        )
+                    })?;
+                } else {
+                    fs::remove_file(&target_path).with_context(|| {
+                        format!(
+                            "Failed to remove entry for whiteout: {}",
+                            target_path.display()
+                        )
+                    })?;
+                }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Failed to stat whiteout target: {}", target_path.display())
+                });
+            }
+        }
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
 /// Pull configuration with verification options
 #[derive(Debug, Clone, Default)]
 pub struct PullConfig {
@@ -286,84 +400,90 @@ impl ImagePuller {
             image_info.size
         );
 
-        // Create temporary extraction directory. A leftover from an interrupted
-        // pull holds partial files; never extract on top of it.
-        let temp_dir = self.rootfs_base.join(format!("temp-{}", simple_name));
-        if temp_dir.exists() {
-            fs::remove_dir_all(&temp_dir)
-                .context("Failed to remove stale temp extraction directory")?;
-        }
+        // Create a unique temporary extraction directory so concurrent pulls of
+        // the same image cannot clobber each other.
+        let temp_dir = self
+            .rootfs_base
+            .join(format!("temp-{}-{}", simple_name, uuid::Uuid::new_v4()));
         fs::create_dir_all(&temp_dir).context("Failed to create temp directory")?;
 
-        // Track layer digests for storage
-        let mut layer_digests = Vec::new();
-        let mut reused_layers = 0;
+        let pull_res = (|| -> Result<()> {
+            // Track layer digests for storage
+            let mut layer_digests = Vec::new();
+            let mut reused_layers = 0;
 
-        // Extract each layer with verification
-        for (idx, layer) in image_info.layers.iter().enumerate() {
-            log::info!(
-                "Processing layer {}/{}: {}",
-                idx + 1,
-                image_info.layers.len(),
-                layer.digest
-            );
+            // Extract each layer with verification
+            for (idx, layer) in image_info.layers.iter().enumerate() {
+                log::info!(
+                    "Processing layer {}/{}: {}",
+                    idx + 1,
+                    image_info.layers.len(),
+                    layer.digest
+                );
 
-            // Download and verify layer
-            let layer_data = self.download_and_verify_layer(layer).await?;
+                // Download and verify layer
+                let layer_data = self.download_and_verify_layer(layer)?;
 
-            // Store layer via image-store-rs API (content-addressable, deduplicated)
-            let stored_digest = {
-                let was_new = store.get_layer(&layer.digest).is_err();
+                // Store layer via image-store-rs API (content-addressable, deduplicated)
+                let stored_digest = {
+                    let was_new = store.get_layer(&layer.digest).is_err();
 
-                // Store layer with reference counting
-                let digest = store.store_layer(&layer_data, image_ref)?;
+                    // Store layer with reference counting
+                    let digest = store.store_layer(&layer_data, image_ref)?;
 
-                if was_new {
-                    log::info!("  Layer {} stored (new)", short_digest(&digest));
-                } else {
-                    log::info!("  Layer {} reused (shared)", short_digest(&digest));
-                    reused_layers += 1;
-                }
+                    if was_new {
+                        log::info!("  Layer {} stored (new)", short_digest(&digest));
+                    } else {
+                        log::info!("  Layer {} reused (shared)", short_digest(&digest));
+                        reused_layers += 1;
+                    }
 
-                digest
-            };
-            layer_digests.push(stored_digest);
+                    digest
+                };
+                layer_digests.push(stored_digest);
 
-            // Extract layer to temp directory
-            self.extract_layer_data(&layer_data, &temp_dir)
-                .context(format!("Failed to extract layer {}", layer.digest))?;
+                // Extract layer to temp directory
+                self.extract_layer_data(&layer_data, &temp_dir)
+                    .context(format!("Failed to extract layer {}", layer.digest))?;
+            }
+
+            // Store image manifest via image-store-rs
+            store.store_image(
+                image_ref,
+                layer_digests.clone(),
+                image_info.size,
+                image_info.digest.clone(),
+            )?;
+
+            // Show layer sharing stats
+            if reused_layers > 0 {
+                log::info!(
+                    "Storage saved: {} layers reused (layer deduplication)",
+                    reused_layers
+                );
+            }
+
+            // Persist OCI image runtime config alongside the rootfs before the
+            // atomic rename so callers see a complete image + config pair.
+            if let Some(ref raw_config) = image_info.config {
+                let oci_config = OciImageConfig::from(raw_config.clone());
+                image_config::write_image_config(&temp_dir, &oci_config)?;
+                log::info!("Saved image config: {}", image_config::IMAGE_CONFIG_FILE);
+            }
+
+            // Stamp before publishing: the rename then atomically exposes a
+            // complete rootfs together with its provenance record.
+            write_stamp(&temp_dir, image_ref, &image_info.digest, &layer_digests)?;
+
+            // Move to final location
+            fs::rename(&temp_dir, &rootfs_path).context("Failed to move extracted rootfs")?;
+            Ok(())
+        })();
+
+        if let Err(err) = pull_res {
+            let _ = fs::remove_dir_all(&temp_dir);
+            return Err(err);
         }
-
-        // Store image manifest via image-store-rs
-        store.store_image(
-            image_ref,
-            layer_digests.clone(),
-            image_info.size,
-            image_info.digest.clone(),
-        )?;
-
-        // Show layer sharing stats
-        if reused_layers > 0 {
-            log::info!(
-                "Storage saved: {} layers reused (layer deduplication)",
-                reused_layers
-            );
-        }
-
-        // Persist OCI image runtime config alongside the rootfs before the
-        // atomic rename so callers see a complete image + config pair.
-        if let Some(ref raw_config) = image_info.config {
-            let oci_config = OciImageConfig::from(raw_config.clone());
-            image_config::write_image_config(&temp_dir, &oci_config)?;
-            log::info!("Saved image config: {}", image_config::IMAGE_CONFIG_FILE);
-        }
-
-        // Stamp before publishing: the rename then atomically exposes a
-        // complete rootfs together with its provenance record.
-        write_stamp(&temp_dir, image_ref, &image_info.digest, &layer_digests)?;
-
-        // Move to final location
-        fs::rename(&temp_dir, &rootfs_path).context("Failed to move extracted rootfs")?;
 
         log::info!(
             "✓ Image extracted successfully to: {}",
@@ -373,11 +493,8 @@ impl ImagePuller {
         Ok(rootfs_path)
     }
 
-    /// Download a layer and verify its SHA256 digest
-    async fn download_and_verify_layer(
-        &self,
-        layer: &oci_registry_rs::LayerInfo,
-    ) -> Result<Vec<u8>> {
+    /// Read a cached layer and verify its SHA256 digest
+    fn download_and_verify_layer(&self, layer: &oci_registry_rs::LayerInfo) -> Result<Vec<u8>> {
         log::info!("Downloading layer {}...", short_digest(&layer.digest));
 
         // Find the blob file in cache (registry client already downloaded it)
@@ -401,7 +518,7 @@ impl ImagePuller {
             let actual_digest = format!("{:x}", hasher.finalize());
 
             let expected = digest_hex(&layer.digest)?;
-            if actual_digest != expected {
+            if !actual_digest.eq_ignore_ascii_case(expected) {
                 anyhow::bail!(
                     "Layer digest mismatch: expected {}, got {}",
                     expected,
@@ -440,6 +557,11 @@ impl ImagePuller {
             // Verify entry path stays within destination root.
             let resolved_entry =
                 normalize_within_root(&canonical_dest, &canonical_dest, &entry_path)?;
+
+            // Apply OCI whiteout markers (.wh..wh..opq / .wh.<name>) without unpacking them.
+            if apply_whiteout_if_marker(&canonical_dest, &entry_path, &resolved_entry)? {
+                continue;
+            }
 
             // Verify symlink and hardlink targets stay within destination root.
             if (entry_type == tar::EntryType::Symlink || entry_type == tar::EntryType::Link)
@@ -817,5 +939,53 @@ mod tests {
         // Must not panic on a non-char-boundary slice
         assert_eq!(short_digest("ééééééééééééééé"), "éééééééééééé");
         assert_eq!(short_digest("sha256:abc"), "sha256:abc");
+    }
+
+    #[test]
+    fn test_apply_whiteout_file_and_dir() {
+        let root = stamp_test_rootfs("wh-single");
+        let canonical = root.canonicalize().unwrap();
+        let etc = canonical.join("etc");
+        fs::create_dir_all(&etc).unwrap();
+        fs::write(etc.join("keep"), b"keep").unwrap();
+        fs::write(etc.join("drop"), b"drop").unwrap();
+        fs::create_dir_all(etc.join("olddir")).unwrap();
+        fs::write(etc.join("olddir/inner"), b"x").unwrap();
+
+        let wh_file = Path::new("etc/.wh.drop");
+        assert!(apply_whiteout_if_marker(&canonical, wh_file, &etc.join(".wh.drop")).unwrap());
+        assert!(!etc.join("drop").exists());
+        assert!(etc.join("keep").exists());
+
+        let wh_dir = Path::new("etc/.wh.olddir");
+        assert!(apply_whiteout_if_marker(&canonical, wh_dir, &etc.join(".wh.olddir")).unwrap());
+        assert!(!etc.join("olddir").exists());
+
+        // Normal entry returns false and is untouched.
+        let normal = Path::new("etc/keep");
+        assert!(!apply_whiteout_if_marker(&canonical, normal, &etc.join("keep")).unwrap());
+        assert!(etc.join("keep").exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn test_apply_whiteout_opaque() {
+        let root = stamp_test_rootfs("wh-opq");
+        let canonical = root.canonicalize().unwrap();
+        let sub = canonical.join("var/cache");
+        fs::create_dir_all(sub.join("nested")).unwrap();
+        fs::write(sub.join("a"), b"a").unwrap();
+        fs::write(sub.join("nested/b"), b"b").unwrap();
+        fs::write(canonical.join("outside"), b"safe").unwrap();
+
+        let opq = Path::new("var/cache/.wh..wh..opq");
+        assert!(apply_whiteout_if_marker(&canonical, opq, &sub.join(".wh..wh..opq")).unwrap());
+        assert!(sub.is_dir());
+        assert!(!sub.join("a").exists());
+        assert!(!sub.join("nested").exists());
+        assert!(canonical.join("outside").exists());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -29,6 +29,7 @@ const FLAG_OPCODE_MASK: u16 = 0x7800;
 
 const RCODE_NOERROR: u16 = 0;
 const RCODE_NXDOMAIN: u16 = 3;
+const RCODE_NOTIMP: u16 = 4;
 
 /// Parsed single-question DNS query view.
 struct ParsedQuery<'a> {
@@ -94,7 +95,10 @@ impl StackDnsServer {
         let base_flags =
             FLAG_QR | FLAG_AA | (query.flags & FLAG_OPCODE_MASK) | (query.flags & FLAG_RD);
 
-        let (rcode, ancount, answer_rdata) = if query.qclass != QCLASS_IN {
+        let (rcode, ancount, answer_rdata) = if (query.flags & FLAG_OPCODE_MASK) != 0 {
+            // Non-QUERY opcode: NOTIMP with empty answer section.
+            (RCODE_NOTIMP, 0u16, None)
+        } else if query.qclass != QCLASS_IN {
             // Non-IN class query: NOERROR empty.
             (RCODE_NOERROR, 0u16, None)
         } else {
@@ -154,6 +158,14 @@ impl StackDnsServer {
                         }
                         Err(err) => {
                             log::debug!("stack DNS recv_from failed: {err}");
+                            if err.raw_os_error() == Some(9) {
+                                // EBADF: socket is closed/invalid, stop spinning.
+                                break;
+                            }
+                            tokio::select! {
+                                _ = &mut shutdown_rx => break,
+                                _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                            }
                         }
                     }
                 }
@@ -233,8 +245,8 @@ fn parse_query(packet: &[u8]) -> Option<ParsedQuery<'_>> {
     let flags = u16::from_be_bytes([packet[2], packet[3]]);
     let qdcount = u16::from_be_bytes([packet[4], packet[5]]);
 
-    // Ignore responses and queries with no questions.
-    if (flags & FLAG_QR) != 0 || qdcount == 0 {
+    // Ignore responses and queries that do not contain exactly one question.
+    if (flags & FLAG_QR) != 0 || qdcount != 1 {
         return None;
     }
 
@@ -478,5 +490,23 @@ mod tests {
         overlong.push(0);
         overlong.extend_from_slice(&[0, 1, 0, 1]);
         assert!(server.handle_query(&overlong).is_none());
+
+        // QDCOUNT > 1 rejected
+        let mut multi_q = build_query(0x2222, true, "web", QTYPE_A, QCLASS_IN);
+        multi_q[4] = 0;
+        multi_q[5] = 2;
+        assert!(server.handle_query(&multi_q).is_none());
+
+        // Non-zero opcode returns NOTIMP (RCODE=4) with ANCOUNT=0
+        let mut bad_op = build_query(0x3333, true, "web", QTYPE_A, QCLASS_IN);
+        bad_op[2] |= 0x08; // OPCODE = 1 (IQUERY)
+        let resp = server.handle_query(&bad_op).expect("expected NOTIMP reply");
+        let (id, flags, qd, an) = parse_header(&resp);
+        assert_eq!(id, 0x3333);
+        assert_eq!(flags & FLAG_QR, FLAG_QR);
+        assert_eq!(flags & FLAG_OPCODE_MASK, 0x0800);
+        assert_eq!(flags & 0x000F, RCODE_NOTIMP);
+        assert_eq!(qd, 1);
+        assert_eq!(an, 0);
     }
 }

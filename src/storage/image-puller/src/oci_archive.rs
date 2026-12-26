@@ -25,9 +25,12 @@ use uuid::Uuid;
 
 const OCI_LAYOUT_VERSION: &str = "1.0.0";
 const OCI_MANIFEST_MEDIA_TYPE: &str = "application/vnd.oci.image.manifest.v1+json";
+const DOCKER_MANIFEST_V2_MEDIA_TYPE: &str = "application/vnd.docker.distribution.manifest.v2+json";
 const OCI_CONFIG_MEDIA_TYPE: &str = "application/vnd.oci.image.config.v1+json";
 const OCI_LAYER_GZIP_MEDIA_TYPE: &str = "application/vnd.oci.image.layer.v1.tar+gzip";
 const OCI_REF_ANNOTATION: &str = "org.opencontainers.image.ref.name";
+const MAX_ARCHIVE_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
+const MAX_BLOB_BYTES: u64 = 2 * 1024 * 1024 * 1024; // 2 GiB
 
 /// Result of exporting a local rootfs image directory to an OCI archive tarball.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -228,8 +231,12 @@ fn build_rootfs_tar_recursive<W: Write>(
             .strip_prefix(root)
             .with_context(|| format!("Entry {} outside root {}", path.display(), root.display()))?;
 
-        // Exclude phantom-config.json at the root level (encoded into the OCI config blob).
-        if rel == Path::new(image_config::IMAGE_CONFIG_FILE) {
+        // Exclude phantom-config.json and .phantom-stamp at the root level.
+        // phantom-config.json is encoded into the OCI config blob; .phantom-stamp
+        // is regenerated per target image ref on load.
+        if rel == Path::new(image_config::IMAGE_CONFIG_FILE)
+            || rel == Path::new(crate::STAMP_FILE)
+        {
             continue;
         }
 
@@ -241,7 +248,15 @@ fn build_rootfs_tar_recursive<W: Write>(
             let mut header = Header::new_gnu();
             header.set_entry_type(EntryType::Directory);
             header.set_size(0);
-            header.set_mode(0o755);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                header.set_mode(meta.permissions().mode() & 0o7777);
+            }
+            #[cfg(not(unix))]
+            {
+                header.set_mode(0o755);
+            }
             header.set_cksum();
             builder
                 .append_data(&mut header, rel, std::io::empty())
@@ -307,9 +322,22 @@ pub fn save_image_tar(image_dir: &Path, image_ref: &str, output_tar: &Path) -> R
     let layer_hex = sha256_hex(&layer_gz_bytes);
     let layer_digest = format!("sha256:{layer_hex}");
 
-    // 3. Build OCI config blob (encoding phantom-config.json if present)
-    let runtime_cfg =
-        image_config::read_image_config(image_dir).map(|c| OciRuntimeConfigSpec::from(&c));
+    // 3. Build OCI config blob (encoding phantom-config.json if present).
+    // Distinguish missing config (None) from corrupt/unreadable config (error).
+    let cfg_path = image_dir.join(image_config::IMAGE_CONFIG_FILE);
+    let runtime_cfg = match fs::read_to_string(&cfg_path) {
+        Ok(content) => {
+            let parsed: OciImageConfig = serde_json::from_str(&content).with_context(|| {
+                format!("Corrupt image config file: {}", cfg_path.display())
+            })?;
+            Some(OciRuntimeConfigSpec::from(&parsed))
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+        Err(e) => {
+            return Err(e)
+                .with_context(|| format!("Failed to read image config: {}", cfg_path.display()));
+        }
+    };
     let image_spec = OciImageSpec {
         architecture: Some("amd64".to_string()),
         os: Some("linux".to_string()),
@@ -491,14 +519,72 @@ fn validate_layer_entry_path(path: &Path) -> Result<()> {
     Ok(())
 }
 
-fn extract_layer_bytes(layer_bytes: &[u8], canonical_dest: &Path) -> Result<()> {
-    let reader: Box<dyn Read> = if has_gzip_magic(layer_bytes) {
+struct LimitedHashingReader<R: Read> {
+    inner: R,
+    hasher: Sha256,
+    bytes_read: u64,
+    max_bytes: u64,
+}
+
+impl<R: Read> LimitedHashingReader<R> {
+    fn new(inner: R, max_bytes: u64) -> Self {
+        Self {
+            inner,
+            hasher: Sha256::new(),
+            bytes_read: 0,
+            max_bytes,
+        }
+    }
+
+    fn finish_hex(mut self) -> Result<String> {
+        // Drain any remaining bytes (e.g. trailing tar zero blocks) so the hash
+        // covers the entire uncompressed layer stream and still enforces max_bytes.
+        std::io::copy(&mut self, &mut std::io::sink())
+            .context("Failed to drain layer stream for diff_id verification")?;
+        let digest = self.hasher.finalize();
+        let mut out = String::with_capacity(64);
+        for b in digest {
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        Ok(out)
+    }
+}
+
+impl<R: Read> Read for LimitedHashingReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        if n == 0 {
+            return Ok(0);
+        }
+        self.bytes_read = self.bytes_read.saturating_add(n as u64);
+        if self.bytes_read > self.max_bytes {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "Uncompressed layer exceeds maximum allowed size of {} bytes",
+                    self.max_bytes
+                ),
+            ));
+        }
+        self.hasher.update(&buf[..n]);
+        Ok(n)
+    }
+}
+
+fn extract_layer_bytes(
+    layer_bytes: &[u8],
+    expected_diff_id: Option<&str>,
+    canonical_dest: &Path,
+) -> Result<()> {
+    let raw_reader: Box<dyn Read> = if has_gzip_magic(layer_bytes) {
         Box::new(GzDecoder::new(BufReader::new(layer_bytes)))
     } else {
         Box::new(BufReader::new(layer_bytes))
     };
 
-    let mut archive = Archive::new(reader);
+    let hashing_reader = LimitedHashingReader::new(raw_reader, MAX_BLOB_BYTES);
+    let mut archive = Archive::new(hashing_reader);
+    archive.set_preserve_permissions(true);
     for entry in archive
         .entries()
         .context("Failed to read layer tar entries")?
@@ -515,6 +601,17 @@ fn extract_layer_bytes(layer_bytes: &[u8], canonical_dest: &Path) -> Result<()> 
 
         let resolved_entry =
             crate::normalize_within_root(canonical_dest, canonical_dest, &entry_path)?;
+
+        // Strip any .phantom-stamp embedded in a layer; load_image_tar writes a fresh
+        // stamp matching the target image reference.
+        if resolved_entry == canonical_dest.join(crate::STAMP_FILE) {
+            continue;
+        }
+
+        // Apply OCI whiteout markers (.wh..wh..opq / .wh.<name>) without unpacking them.
+        if crate::apply_whiteout_if_marker(canonical_dest, &entry_path, &resolved_entry)? {
+            continue;
+        }
 
         if (entry_type == EntryType::Symlink || entry_type == EntryType::Link)
             && let Some(link_target) = entry
@@ -539,6 +636,17 @@ fn extract_layer_bytes(layer_bytes: &[u8], canonical_dest: &Path) -> Result<()> 
             );
         }
     }
+
+    let actual_diff_hex = archive.into_inner().finish_hex()?;
+    if let Some(expected) = expected_diff_id {
+        let expected_hex = validate_sha256_digest(expected)?.to_ascii_lowercase();
+        if actual_diff_hex != expected_hex {
+            bail!(
+                "Layer diff_id mismatch: expected sha256:{expected_hex}, got sha256:{actual_diff_hex}"
+            );
+        }
+    }
+
     Ok(())
 }
 
@@ -552,8 +660,20 @@ pub fn load_image_tar(
     images_root: &Path,
     override_ref: Option<&str>,
 ) -> Result<LoadReport> {
-    let mut raw_bytes = fs::read(input_tar)
+    let input_file = File::open(input_tar)
+        .with_context(|| format!("Failed to open OCI archive: {}", input_tar.display()))?;
+    let mut raw_bytes = Vec::new();
+    input_file
+        .take(MAX_ARCHIVE_BYTES + 1)
+        .read_to_end(&mut raw_bytes)
         .with_context(|| format!("Failed to read OCI archive: {}", input_tar.display()))?;
+    if raw_bytes.len() as u64 > MAX_ARCHIVE_BYTES {
+        bail!(
+            "OCI archive exceeds maximum allowed size of {} bytes: {}",
+            MAX_ARCHIVE_BYTES,
+            input_tar.display()
+        );
+    }
     if raw_bytes.is_empty() {
         bail!("OCI archive is empty: {}", input_tar.display());
     }
@@ -566,13 +686,14 @@ pub fn load_image_tar(
     };
 
     let mut entries_map: HashMap<String, Vec<u8>> = HashMap::new();
+    let mut total_unpacked: u64 = 0;
     {
         let mut archive = Archive::new(reader);
         for entry in archive
             .entries()
             .context("Failed to read OCI archive entries")?
         {
-            let mut entry = entry.context("Failed to read OCI archive entry")?;
+            let entry = entry.context("Failed to read OCI archive entry")?;
             let entry_type = entry.header().entry_type();
             let entry_path = entry
                 .path()
@@ -588,10 +709,27 @@ pub fn load_image_tar(
                     entry_path.display()
                 );
             }
+            if entries_map.contains_key(&key) {
+                bail!("Duplicate entry '{key}' in OCI archive");
+            }
             let mut buf = Vec::new();
             entry
+                .take(MAX_BLOB_BYTES + 1)
                 .read_to_end(&mut buf)
                 .with_context(|| format!("Failed to read OCI archive entry '{key}'"))?;
+            if buf.len() as u64 > MAX_BLOB_BYTES {
+                bail!(
+                    "OCI archive entry '{key}' exceeds maximum allowed size of {} bytes",
+                    MAX_BLOB_BYTES
+                );
+            }
+            total_unpacked = total_unpacked.saturating_add(buf.len() as u64);
+            if total_unpacked > MAX_ARCHIVE_BYTES {
+                bail!(
+                    "OCI archive total extracted contents exceed maximum allowed size of {} bytes",
+                    MAX_ARCHIVE_BYTES
+                );
+            }
             entries_map.insert(key, buf);
         }
     }
@@ -612,16 +750,23 @@ pub fn load_image_tar(
         );
     }
 
-    // 2. Parse index.json
+    // 2. Parse index.json and select first OCI or Docker v2 manifest
     let index_bytes = entries_map
         .get("index.json")
         .ok_or_else(|| anyhow::anyhow!("Missing required 'index.json' in OCI archive"))?;
     let index: OciIndex =
         serde_json::from_slice(index_bytes).context("Invalid 'index.json' JSON in OCI archive")?;
+    if index.manifests.is_empty() {
+        bail!("OCI archive index.json contains no manifests");
+    }
     let manifest_desc = index
         .manifests
-        .first()
-        .ok_or_else(|| anyhow::anyhow!("OCI archive index.json contains no manifests"))?;
+        .iter()
+        .find(|m| {
+            m.media_type == OCI_MANIFEST_MEDIA_TYPE
+                || m.media_type == DOCKER_MANIFEST_V2_MEDIA_TYPE
+        })
+        .unwrap_or(&index.manifests[0]);
 
     let image_ref = match override_ref {
         Some(r) => r.to_string(),
@@ -645,6 +790,13 @@ pub fn load_image_tar(
     let manifest_bytes = entries_map
         .get(&manifest_key)
         .ok_or_else(|| anyhow::anyhow!("Missing manifest blob '{manifest_key}'"))?;
+    if manifest_bytes.len() as u64 != manifest_desc.size {
+        bail!(
+            "Manifest size mismatch: descriptor says {} bytes, blob is {} bytes",
+            manifest_desc.size,
+            manifest_bytes.len()
+        );
+    }
     verify_blob_digest("Manifest", &manifest_desc.digest, manifest_bytes)?;
     let manifest: OciManifest =
         serde_json::from_slice(manifest_bytes).context("Invalid OCI manifest JSON")?;
@@ -655,20 +807,56 @@ pub fn load_image_tar(
     let config_bytes = entries_map
         .get(&config_key)
         .ok_or_else(|| anyhow::anyhow!("Missing config blob '{config_key}'"))?;
+    if config_bytes.len() as u64 != manifest.config.size {
+        bail!(
+            "Config size mismatch: descriptor says {} bytes, blob is {} bytes",
+            manifest.config.size,
+            config_bytes.len()
+        );
+    }
     verify_blob_digest("Config", &manifest.config.digest, config_bytes)?;
     let image_spec: OciImageSpec =
         serde_json::from_slice(config_bytes).context("Invalid OCI image config JSON")?;
 
+    // Validate rootfs type and diff_ids count when rootfs metadata is present.
+    let diff_ids: Option<&[String]> = if let Some(ref rootfs) = image_spec.rootfs {
+        if rootfs.rootfs_type != "layers" {
+            bail!(
+                "Unsupported OCI rootfs type {:?} (expected \"layers\")",
+                rootfs.rootfs_type
+            );
+        }
+        if rootfs.diff_ids.len() != manifest.layers.len() {
+            bail!(
+                "OCI rootfs diff_ids count ({}) does not match manifest layers count ({})",
+                rootfs.diff_ids.len(),
+                manifest.layers.len()
+            );
+        }
+        Some(rootfs.diff_ids.as_slice())
+    } else {
+        None
+    };
+
     // 5. Verify all layer blobs before creating destination staging dir
     let mut verified_layers = Vec::with_capacity(manifest.layers.len());
+    let mut layer_digests = Vec::with_capacity(manifest.layers.len());
     for layer_desc in &manifest.layers {
         let layer_hex = validate_sha256_digest(&layer_desc.digest)?.to_ascii_lowercase();
         let layer_key = format!("blobs/sha256/{layer_hex}");
         let layer_bytes = entries_map
             .get(&layer_key)
             .ok_or_else(|| anyhow::anyhow!("Missing layer blob '{layer_key}'"))?;
+        if layer_bytes.len() as u64 != layer_desc.size {
+            bail!(
+                "Layer size mismatch: descriptor says {} bytes, blob is {} bytes",
+                layer_desc.size,
+                layer_bytes.len()
+            );
+        }
         verify_blob_digest("Layer", &layer_desc.digest, layer_bytes)?;
         verified_layers.push(layer_bytes.as_slice());
+        layer_digests.push(format!("sha256:{layer_hex}"));
     }
 
     // 6. Extract layers safely into staging dir under images_root
@@ -685,8 +873,9 @@ pub fn load_image_tar(
                 staging_dir.display()
             )
         })?;
-        for layer_bytes in &verified_layers {
-            extract_layer_bytes(layer_bytes, &canonical_staging)?;
+        for (idx, layer_bytes) in verified_layers.iter().enumerate() {
+            let expected_diff = diff_ids.map(|ids| ids[idx].as_str());
+            extract_layer_bytes(layer_bytes, expected_diff, &canonical_staging)?;
         }
 
         let has_config = if let Some(spec_cfg) = image_spec.config {
@@ -696,6 +885,18 @@ pub fn load_image_tar(
         } else {
             false
         };
+
+        // Write a fresh .phantom-stamp matching the target image_ref (original or -t override)
+        // so usable_cached_rootfs accepts the loaded image.
+        if !layer_digests.is_empty() {
+            crate::write_stamp(
+                &staging_dir,
+                &image_ref,
+                &manifest_desc.digest,
+                &layer_digests,
+            )?;
+        }
+
         Ok(has_config)
     })();
 
@@ -1017,5 +1218,250 @@ mod tests {
             "unexpected error: {err}"
         );
         assert!(!tmp.path().join("escaped.txt").exists());
+    }
+
+    #[test]
+    fn test_save_load_rename_writes_matching_phantom_stamp() {
+        let tmp = TempDir::new("stamp-rename");
+        let src_img = tmp.path().join("src-img");
+        create_sample_image(&src_img);
+        // Simulate an existing stamp from the original image ref.
+        crate::write_stamp(
+            &src_img,
+            "orig/app:v1",
+            "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+            &["sha256:1111111111111111111111111111111111111111111111111111111111111111".to_string()],
+        )
+        .unwrap();
+
+        let tar_path = tmp.path().join("saved.tar.gz");
+        let images_root = tmp.path().join("images");
+        save_image_tar(&src_img, "orig/app:v1", &tar_path).unwrap();
+
+        let load = load_image_tar(&tar_path, &images_root, Some("retagged/app:v2")).unwrap();
+        let new_simple = crate::image_dir_name("retagged/app:v2").unwrap();
+        assert_eq!(
+            crate::stamp_state(&load.rootfs_path, &new_simple),
+            crate::CacheState::Valid
+        );
+        // Must NOT match the old image name.
+        let old_simple = crate::image_dir_name("orig/app:v1").unwrap();
+        assert!(matches!(
+            crate::stamp_state(&load.rootfs_path, &old_simple),
+            crate::CacheState::Invalid(_)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_save_load_preserves_directory_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new("dir-modes");
+        let src_img = tmp.path().join("src-img");
+        create_sample_image(&src_img);
+
+        let sticky = src_img.join("tmp");
+        let secret = src_img.join("private");
+        fs::create_dir_all(&sticky).unwrap();
+        fs::create_dir_all(&secret).unwrap();
+        fs::set_permissions(&sticky, fs::Permissions::from_mode(0o1777)).unwrap();
+        fs::set_permissions(&secret, fs::Permissions::from_mode(0o0700)).unwrap();
+
+        let tar_path = tmp.path().join("modes.tar");
+        let images_root = tmp.path().join("images");
+        save_image_tar(&src_img, "modes:v1", &tar_path).unwrap();
+        let load = load_image_tar(&tar_path, &images_root, None).unwrap();
+
+        let sticky_mode = fs::metadata(load.rootfs_path.join("tmp"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        let secret_mode = fs::metadata(load.rootfs_path.join("private"))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(sticky_mode, 0o1777, "expected 1777, got {:o}", sticky_mode);
+        assert_eq!(secret_mode, 0o0700, "expected 0700, got {:o}", secret_mode);
+    }
+
+    #[test]
+    fn test_load_rejects_diff_id_mismatch() {
+        let tmp = TempDir::new("diff-id-mismatch");
+        let tar_path = tmp.path().join("bad-diff.tar");
+        let images_root = tmp.path().join("images");
+
+        let mut layer_tar = Vec::new();
+        {
+            let mut b = Builder::new(&mut layer_tar);
+            append_bytes_entry(&mut b, "hello.txt", b"hello").unwrap();
+            b.finish().unwrap();
+        }
+        let mut layer_gz = Vec::new();
+        {
+            let mut enc = GzEncoder::new(&mut layer_gz, Compression::default());
+            enc.write_all(&layer_tar).unwrap();
+            enc.finish().unwrap();
+        }
+        let layer_hex = sha256_hex(&layer_gz);
+        let wrong_diff_id = format!("sha256:{}", sha256_hex(b"not the layer tar"));
+
+        let cfg_bytes = serde_json::to_vec(&OciImageSpec {
+            architecture: Some("amd64".to_string()),
+            os: Some("linux".to_string()),
+            config: None,
+            rootfs: Some(OciRootfsSpec {
+                rootfs_type: "layers".to_string(),
+                diff_ids: vec![wrong_diff_id],
+            }),
+        })
+        .unwrap();
+        let cfg_hex = sha256_hex(&cfg_bytes);
+
+        let manifest = OciManifest {
+            schema_version: 2,
+            media_type: Some(OCI_MANIFEST_MEDIA_TYPE.to_string()),
+            config: OciDescriptor {
+                media_type: OCI_CONFIG_MEDIA_TYPE.to_string(),
+                digest: format!("sha256:{cfg_hex}"),
+                size: cfg_bytes.len() as u64,
+                annotations: None,
+            },
+            layers: vec![OciDescriptor {
+                media_type: OCI_LAYER_GZIP_MEDIA_TYPE.to_string(),
+                digest: format!("sha256:{layer_hex}"),
+                size: layer_gz.len() as u64,
+                annotations: None,
+            }],
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let manifest_hex = sha256_hex(&manifest_bytes);
+
+        let mut ann = BTreeMap::new();
+        ann.insert(OCI_REF_ANNOTATION.to_string(), "test:baddiff".to_string());
+        let index_bytes = serde_json::to_vec(&OciIndex {
+            schema_version: 2,
+            manifests: vec![OciDescriptor {
+                media_type: OCI_MANIFEST_MEDIA_TYPE.to_string(),
+                digest: format!("sha256:{manifest_hex}"),
+                size: manifest_bytes.len() as u64,
+                annotations: Some(ann),
+            }],
+        })
+        .unwrap();
+        let layout_bytes = br#"{"imageLayoutVersion":"1.0.0"}"#;
+
+        let file = File::create(&tar_path).unwrap();
+        let mut builder = Builder::new(file);
+        append_bytes_entry(&mut builder, "oci-layout", layout_bytes).unwrap();
+        append_bytes_entry(&mut builder, "index.json", &index_bytes).unwrap();
+        append_bytes_entry(
+            &mut builder,
+            &format!("blobs/sha256/{manifest_hex}"),
+            &manifest_bytes,
+        )
+        .unwrap();
+        append_bytes_entry(&mut builder, &format!("blobs/sha256/{cfg_hex}"), &cfg_bytes).unwrap();
+        append_bytes_entry(
+            &mut builder,
+            &format!("blobs/sha256/{layer_hex}"),
+            &layer_gz,
+        )
+        .unwrap();
+        builder.finish().unwrap();
+
+        let err = load_image_tar(&tar_path, &images_root, None).unwrap_err();
+        assert!(
+            err.to_string().contains("diff_id mismatch"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_load_rejects_descriptor_size_mismatch_and_duplicate_entry() {
+        let tmp = TempDir::new("size-dup");
+        let images_root = tmp.path().join("images");
+
+        // 1. Descriptor size mismatch
+        let tar_size = tmp.path().join("bad-size.tar");
+        let cfg_bytes = serde_json::to_vec(&OciImageSpec::default()).unwrap();
+        let cfg_hex = sha256_hex(&cfg_bytes);
+        let manifest = OciManifest {
+            schema_version: 2,
+            media_type: Some(OCI_MANIFEST_MEDIA_TYPE.to_string()),
+            config: OciDescriptor {
+                media_type: OCI_CONFIG_MEDIA_TYPE.to_string(),
+                digest: format!("sha256:{cfg_hex}"),
+                size: cfg_bytes.len() as u64 + 10,
+                annotations: None,
+            },
+            layers: vec![],
+        };
+        let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+        let manifest_hex = sha256_hex(&manifest_bytes);
+        let mut ann = BTreeMap::new();
+        ann.insert(OCI_REF_ANNOTATION.to_string(), "test:badsize".to_string());
+        let index_bytes = serde_json::to_vec(&OciIndex {
+            schema_version: 2,
+            manifests: vec![OciDescriptor {
+                media_type: OCI_MANIFEST_MEDIA_TYPE.to_string(),
+                digest: format!("sha256:{manifest_hex}"),
+                size: manifest_bytes.len() as u64,
+                annotations: Some(ann),
+            }],
+        })
+        .unwrap();
+        let layout_bytes = br#"{"imageLayoutVersion":"1.0.0"}"#;
+        {
+            let file = File::create(&tar_size).unwrap();
+            let mut builder = Builder::new(file);
+            append_bytes_entry(&mut builder, "oci-layout", layout_bytes).unwrap();
+            append_bytes_entry(&mut builder, "index.json", &index_bytes).unwrap();
+            append_bytes_entry(
+                &mut builder,
+                &format!("blobs/sha256/{manifest_hex}"),
+                &manifest_bytes,
+            )
+            .unwrap();
+            append_bytes_entry(&mut builder, &format!("blobs/sha256/{cfg_hex}"), &cfg_bytes)
+                .unwrap();
+            builder.finish().unwrap();
+        }
+        let err = load_image_tar(&tar_size, &images_root, None).unwrap_err();
+        assert!(
+            err.to_string().contains("size mismatch"),
+            "unexpected error: {err}"
+        );
+
+        // 2. Duplicate archive entry
+        let tar_dup = tmp.path().join("dup.tar");
+        {
+            let file = File::create(&tar_dup).unwrap();
+            let mut builder = Builder::new(file);
+            append_bytes_entry(&mut builder, "oci-layout", layout_bytes).unwrap();
+            append_bytes_entry(&mut builder, "oci-layout", layout_bytes).unwrap();
+            builder.finish().unwrap();
+        }
+        let err = load_image_tar(&tar_dup, &images_root, None).unwrap_err();
+        assert!(
+            err.to_string().contains("Duplicate entry"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn test_save_rejects_corrupt_phantom_config() {
+        let tmp = TempDir::new("corrupt-cfg");
+        let src_img = tmp.path().join("src-img");
+        fs::create_dir_all(&src_img).unwrap();
+        fs::write(src_img.join(image_config::IMAGE_CONFIG_FILE), "{bad json").unwrap();
+        let tar_path = tmp.path().join("out.tar");
+        let err = save_image_tar(&src_img, "broken:v1", &tar_path).unwrap_err();
+        assert!(
+            err.to_string().contains("Corrupt image config"),
+            "unexpected error: {err}"
+        );
     }
 }

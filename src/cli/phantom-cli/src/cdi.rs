@@ -272,12 +272,33 @@ fn apply_edits(res: &mut GpuResolution, edits: Option<&CdiContainerEdits>) -> Re
 }
 
 fn dedup_resolution(res: &mut GpuResolution) {
-    let mut seen_devs = std::collections::HashSet::new();
-    res.devices
-        .retain(|d| seen_devs.insert((d.host_path.clone(), d.container_path.clone())));
-    let mut seen_vols = std::collections::HashSet::new();
-    res.volumes
-        .retain(|v| seen_vols.insert((v.source.clone(), v.target.clone())));
+    let mut seen_devs: std::collections::HashMap<(PathBuf, PathBuf), usize> =
+        std::collections::HashMap::new();
+    let mut deduped_devs: Vec<DeviceMount> = Vec::with_capacity(res.devices.len());
+    for dev in res.devices.drain(..) {
+        let key = (dev.host_path.clone(), dev.container_path.clone());
+        if let Some(&idx) = seen_devs.get(&key) {
+            deduped_devs[idx].read_only |= dev.read_only;
+        } else {
+            seen_devs.insert(key, deduped_devs.len());
+            deduped_devs.push(dev);
+        }
+    }
+    res.devices = deduped_devs;
+
+    let mut seen_vols: std::collections::HashMap<(PathBuf, PathBuf), usize> =
+        std::collections::HashMap::new();
+    let mut deduped_vols: Vec<VolumeMount> = Vec::with_capacity(res.volumes.len());
+    for vol in res.volumes.drain(..) {
+        let key = (vol.source.clone(), vol.target.clone());
+        if let Some(&idx) = seen_vols.get(&key) {
+            deduped_vols[idx].read_only |= vol.read_only;
+        } else {
+            seen_vols.insert(key, deduped_vols.len());
+            deduped_vols.push(vol);
+        }
+    }
+    res.volumes = deduped_vols;
 }
 
 fn discover_dri_devices(dri_dir: &Path) -> Result<Vec<DeviceMount>> {

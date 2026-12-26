@@ -38,6 +38,49 @@ fn resolve_within(root: &Path, path: &str) -> Result<PathBuf> {
     Ok(out)
 }
 
+/// Ensure that `dest` (and its deepest existing ancestor) does not traverse
+/// symlinks escaping `root`.
+fn ensure_dest_within_root(root: &Path, dest: &Path) -> Result<()> {
+    let canonical_root = root
+        .canonicalize()
+        .with_context(|| format!("Failed to canonicalize rootfs dir: {}", root.display()))?;
+
+    let mut check = dest;
+    while !check.exists() && check.symlink_metadata().is_err() {
+        match check.parent() {
+            Some(parent) => check = parent,
+            None => break,
+        }
+    }
+
+    if let Ok(meta) = check.symlink_metadata()
+        && meta.file_type().is_symlink()
+    {
+        anyhow::bail!(
+            "Destination '{}' traverses a symlink in rootfs '{}'",
+            dest.display(),
+            root.display()
+        );
+    }
+
+    let canonical_check = check.canonicalize().with_context(|| {
+        format!(
+            "Failed to canonicalize destination ancestor: {}",
+            check.display()
+        )
+    })?;
+
+    if !canonical_check.starts_with(&canonical_root) {
+        anyhow::bail!(
+            "Destination '{}' escapes build rootfs '{}' via symlink",
+            dest.display(),
+            root.display()
+        );
+    }
+
+    Ok(())
+}
+
 /// Convert an image reference or tag into a safe, single-component directory
 /// name below `~/.phantom/rootfs`.
 ///
@@ -168,10 +211,22 @@ impl BuildContext {
 /// Build stage executor
 pub struct BuildExecutor {
     pub context: BuildContext,
-    /// Track build stages with their output directories (stage name -> output dir)
+    /// Track build stages with their output directories (lowercase stage name or index -> output dir)
     pub stages: HashMap<String, PathBuf>,
     /// Current stage name being built
     pub current_stage: Option<String>,
+    /// Current 0-based stage index being built
+    current_stage_index: usize,
+    /// Counter for assigning sequential 0-based stage indices
+    next_stage_index: usize,
+    /// Sibling snapshot directories created during `finalize_stage` for cleanup on drop
+    stage_snapshots: Vec<PathBuf>,
+}
+
+impl Drop for BuildExecutor {
+    fn drop(&mut self) {
+        self.cleanup_stage_snapshots();
+    }
 }
 
 impl BuildExecutor {
@@ -180,24 +235,67 @@ impl BuildExecutor {
             context,
             stages: HashMap::new(),
             current_stage: None,
+            current_stage_index: 0,
+            next_stage_index: 0,
+            stage_snapshots: Vec::new(),
         }
+    }
+
+    /// Remove all sibling stage snapshot directories created during this build.
+    pub fn cleanup_stage_snapshots(&mut self) {
+        for dir in self.stage_snapshots.drain(..) {
+            if dir.exists()
+                && let Err(e) = fs::remove_dir_all(&dir)
+            {
+                log::warn!(
+                    "Failed to remove stage snapshot directory {}: {}",
+                    dir.display(),
+                    e
+                );
+            }
+        }
+    }
+
+    /// Reset per-stage build state so subsequent stages do not inherit state from earlier stages.
+    fn reset_stage_state(&mut self) {
+        self.context.workdir = PathBuf::from("/");
+        self.context.environment = HashMap::from([(
+            "PATH".to_string(),
+            "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin".to_string(),
+        )]);
+        self.context.layers.clear();
+        self.context.image_config = ImageConfig::default();
     }
 
     /// Execute a build stage
     pub async fn execute_stage(&mut self, stage: &BuildStage) -> Result<String> {
+        let stage_index = self.next_stage_index;
+        self.next_stage_index += 1;
+        self.execute_stage_at(stage_index, stage).await
+    }
+
+    /// Execute a build stage at a specific 0-based stage index.
+    pub async fn execute_stage_at(
+        &mut self,
+        stage_index: usize,
+        stage: &BuildStage,
+    ) -> Result<String> {
         log::info!(
-            "Building stage: {}",
+            "Building stage {}: {}",
+            stage_index,
             stage.name.as_deref().unwrap_or("<unnamed>")
         );
         log::info!("  Base image: {}", stage.base_image);
 
-        // Set current stage name
+        // Reset per-stage state so stages are isolated from one another.
+        self.reset_stage_state();
         self.current_stage = stage.name.clone();
+        self.current_stage_index = stage_index;
 
         // Pull base image if needed
         self.pull_base_image(&stage.base_image).await?;
 
-        // Prepare build rootfs
+        // Prepare clean build rootfs
         self.prepare_build_rootfs(&stage.base_image).await?;
 
         // Execute each instruction
@@ -271,7 +369,13 @@ impl BuildExecutor {
 
     /// Prepare temporary rootfs for build operations
     pub async fn prepare_build_rootfs(&mut self, base_image: &str) -> Result<()> {
-        // Create build rootfs directory
+        // Remove any rootfs left over from a previous stage so files cannot leak.
+        if self.context.build_rootfs.exists() {
+            std::fs::remove_dir_all(&self.context.build_rootfs)
+                .context("Failed to remove existing build rootfs directory")?;
+        }
+
+        // Create clean build rootfs directory
         std::fs::create_dir_all(&self.context.build_rootfs)
             .context("Failed to create build rootfs directory")?;
 
@@ -527,8 +631,9 @@ impl BuildExecutor {
             crate::parser::validate_stage_name(stage_name)?;
             log::info!("    COPY --from={} {} {}", stage_name, source, destination);
 
-            // Multi-stage copy: get source from previous stage output
-            let source_dir = self.stages.get(stage_name).ok_or_else(|| {
+            // Multi-stage copy: get source from previous stage output (case-insensitive or numeric index)
+            let lookup_key = stage_name.to_ascii_lowercase();
+            let source_dir = self.stages.get(&lookup_key).ok_or_else(|| {
                 anyhow::anyhow!(
                     "Stage '{}' not found. Available stages: {:?}",
                     stage_name,
@@ -572,6 +677,8 @@ impl BuildExecutor {
             {
                 dest_path = dest_path.join(file_name);
             }
+
+            ensure_dest_within_root(&self.context.build_rootfs, &dest_path)?;
 
             // Create parent directories
             if let Some(parent) = dest_path.parent() {
@@ -618,31 +725,50 @@ impl BuildExecutor {
                 dest_path = dest_path.join(file_name);
             }
 
-            // Create parent directories
-            if let Some(parent) = dest_path.parent() {
-                std::fs::create_dir_all(parent).context(format!(
-                    "Failed to create parent directory for: {}",
-                    destination
-                ))?;
-            }
+            if source_path.exists() || source_path.symlink_metadata().is_ok() {
+                let canonical_context = self.context.context_path.canonicalize().with_context(|| {
+                    format!(
+                        "Failed to canonicalize context dir: {}",
+                        self.context.context_path.display()
+                    )
+                })?;
+                let canonical_source = source_path.canonicalize().with_context(|| {
+                    format!("Failed to canonicalize COPY source '{}'", source_path.display())
+                })?;
+                if !canonical_source.starts_with(&canonical_context) {
+                    anyhow::bail!(
+                        "Source '{}' escapes build context via symlink",
+                        source
+                    );
+                }
 
-            // Copy file or directory
-            if source_path.is_dir() {
-                // Copy directory recursively
-                copy_dir_recursive(&source_path, &dest_path)?;
-                log::info!(
-                    "      → Copied directory: {} -> {}",
-                    source_path.display(),
-                    dest_path.display()
-                );
-            } else if source_path.exists() {
-                std::fs::copy(&source_path, &dest_path)
-                    .context(format!("Failed to copy {} to {}", source, destination))?;
-                log::info!(
-                    "      → Copied file: {} -> {}",
-                    source_path.display(),
-                    dest_path.display()
-                );
+                ensure_dest_within_root(&self.context.build_rootfs, &dest_path)?;
+
+                // Create parent directories
+                if let Some(parent) = dest_path.parent() {
+                    std::fs::create_dir_all(parent).context(format!(
+                        "Failed to create parent directory for: {}",
+                        destination
+                    ))?;
+                }
+
+                // Copy file or directory
+                if canonical_source.is_dir() {
+                    copy_dir_recursive(&canonical_source, &dest_path)?;
+                    log::info!(
+                        "      → Copied directory: {} -> {}",
+                        canonical_source.display(),
+                        dest_path.display()
+                    );
+                } else {
+                    std::fs::copy(&canonical_source, &dest_path)
+                        .context(format!("Failed to copy {} to {}", source, destination))?;
+                    log::info!(
+                        "      → Copied file: {} -> {}",
+                        canonical_source.display(),
+                        dest_path.display()
+                    );
+                }
             } else {
                 // Handle glob patterns (simplified)
                 log::warn!(
@@ -700,7 +826,7 @@ impl BuildExecutor {
                 hasher.update(&data);
                 let actual = format!("{:x}", hasher.finalize());
                 let expected_clean = expected.strip_prefix("sha256:").unwrap_or(expected);
-                if actual != expected_clean {
+                if !actual.eq_ignore_ascii_case(expected_clean) {
                     anyhow::bail!(
                         "Checksum mismatch for {}: expected {}, got {}",
                         source,
@@ -722,11 +848,9 @@ impl BuildExecutor {
                 ))?;
             }
 
-            // Check if it's a tarball for auto-extraction
-            let is_tarball = source.ends_with(".tar.gz")
-                || source.ends_with(".tgz")
-                || source.ends_with(".tar.bz2")
-                || source.ends_with(".tar.xz");
+            // Check if it's a tarball for auto-extraction (matches supported decoders)
+            let is_tarball =
+                source.ends_with(".tar") || source.ends_with(".tar.gz") || source.ends_with(".tgz");
 
             if is_tarball {
                 log::info!("      Extracting tarball...");
@@ -807,14 +931,17 @@ impl BuildExecutor {
     fn substitute_vars(&self, text: &str) -> String {
         let mut result = text.to_string();
 
-        // Substitute ARG variables
-        for (name, value) in &self.context.build_args {
+        // Sort keys by descending length so `$FOO` never corrupts `$FOO_BAR`.
+        let mut arg_entries: Vec<_> = self.context.build_args.iter().collect();
+        arg_entries.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        for (name, value) in arg_entries {
             result = result.replace(&format!("${{{}}}", name), value);
             result = result.replace(&format!("${}", name), value);
         }
 
-        // Substitute ENV variables
-        for (key, value) in &self.context.environment {
+        let mut env_entries: Vec<_> = self.context.environment.iter().collect();
+        env_entries.sort_by_key(|a| std::cmp::Reverse(a.0.len()));
+        for (key, value) in env_entries {
             result = result.replace(&format!("${{{}}}", key), value);
             result = result.replace(&format!("${}", key), value);
         }
@@ -824,49 +951,65 @@ impl BuildExecutor {
 
     /// Finalize stage - save stage output directory for multi-stage copies
     fn finalize_stage(&mut self) -> Result<()> {
-        if let Some(stage_name) = self.current_stage.take() {
-            crate::parser::validate_stage_name(&stage_name)?;
-            // Store stage snapshot as a sibling directory outside build_rootfs
-            // so copying does not recurse into itself.
-            let parent = self
-                .context
+        let stage_name = self.current_stage.take();
+        let stage_index = self.current_stage_index;
+        let snapshot_label = if let Some(ref name) = stage_name {
+            crate::parser::validate_stage_name(name)?;
+            name.to_ascii_lowercase()
+        } else {
+            stage_index.to_string()
+        };
+
+        // Store stage snapshot as a sibling directory outside build_rootfs
+        // so copying does not recurse into itself.
+        let parent = self
+            .context
+            .build_rootfs
+            .parent()
+            .ok_or_else(|| anyhow::anyhow!("Build rootfs has no parent directory"))?;
+        let stage_output = parent.join(format!(
+            "{}-stage-{}",
+            self.context
                 .build_rootfs
-                .parent()
-                .ok_or_else(|| anyhow::anyhow!("Build rootfs has no parent directory"))?;
-            let stage_output = parent.join(format!(
-                "{}-stage-{}",
-                self.context
-                    .build_rootfs
-                    .file_name()
-                    .and_then(|n| n.to_str())
-                    .unwrap_or("build"),
-                stage_name
-            ));
-            if stage_output.exists() {
-                fs::remove_dir_all(&stage_output).with_context(|| {
-                    format!(
-                        "Failed to clean existing stage output directory: {}",
-                        stage_output.display()
-                    )
-                })?;
-            }
-            fs::create_dir_all(&stage_output).context(format!(
-                "Failed to create stage output directory: {}",
-                stage_output.display()
-            ))?;
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("build"),
+            snapshot_label
+        ));
+        if stage_output.exists() {
+            fs::remove_dir_all(&stage_output).with_context(|| {
+                format!(
+                    "Failed to clean existing stage output directory: {}",
+                    stage_output.display()
+                )
+            })?;
+        }
+        fs::create_dir_all(&stage_output).context(format!(
+            "Failed to create stage output directory: {}",
+            stage_output.display()
+        ))?;
 
-            // Copy current build rootfs to stage output
-            copy_dir_recursive(&self.context.build_rootfs, &stage_output)?;
+        // Copy current build rootfs to stage output
+        copy_dir_recursive(&self.context.build_rootfs, &stage_output)?;
 
-            // Register stage
-            log::info!("    ✓ Stage '{}' finalized", stage_name);
-            self.stages.insert(stage_name, stage_output);
+        // Register stage snapshot for cleanup on Drop
+        self.stage_snapshots.push(stage_output.clone());
+
+        // Register numeric 0-based index and (if named) lowercased stage name
+        self.stages
+            .insert(stage_index.to_string(), stage_output.clone());
+        if let Some(name) = stage_name {
+            let lower = name.to_ascii_lowercase();
+            log::info!("    ✓ Stage '{}' (index {}) finalized", name, stage_index);
+            self.stages.insert(lower, stage_output);
+        } else {
+            log::info!("    ✓ Stage {} finalized", stage_index);
         }
         Ok(())
     }
 
     /// Save image configuration
-    fn save_image_config(&self, image_path: &Path) -> Result<()> {
+    pub fn save_image_config(&self, image_path: &Path) -> Result<()> {
         let config_path = image_path.join("phantom-config.json");
         fs::create_dir_all(image_path)?;
         fs::write(
@@ -903,14 +1046,8 @@ impl BuildExecutor {
 
         let image_id = format!("sha256:{}", hex::encode(hasher.finalize()));
 
-        // Save image configuration
-        let home = std::env::var("HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| PathBuf::from("/tmp"));
-        let simple_name = image_dir_name(&stage.base_image)?;
-        let image_path = home.join(".phantom").join("rootfs").join(&simple_name);
-
-        if let Err(e) = self.save_image_config(&image_path) {
+        // Save image configuration into the newly built rootfs (never mutating the base image).
+        if let Err(e) = self.save_image_config(&self.context.build_rootfs) {
             log::warn!("Failed to save image config: {}", e);
         }
 
@@ -1219,5 +1356,169 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_multistage_execution_isolation_and_cleanup() {
+        let base = std::env::temp_dir().join(format!(
+            "phantom-build-w1b-multistage-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ctx_dir = base.join("ctx");
+        fs::create_dir_all(&ctx_dir).unwrap();
+        fs::write(ctx_dir.join("artifact.txt"), b"from-stage-0").unwrap();
+
+        let ff = crate::parser::Fragmentfile::from_string(
+            r#"
+FROM scratch AS Builder
+WORKDIR /build
+ENV STAGE_ONLY=secret
+COPY artifact.txt /build/artifact.txt
+
+FROM scratch AS Runtime
+COPY --from=builder /build/artifact.txt /app/from-name.txt
+COPY --from=0 /build/artifact.txt /app/from-index.txt
+"#,
+        )
+        .unwrap();
+        let stages = ff.stages();
+
+        let mut ctx = BuildContext::new(&ctx_dir);
+        ctx.build_rootfs = base.join("rootfs");
+        ctx.enable_cache = false;
+
+        let snapshot_path;
+        {
+            let mut executor = BuildExecutor::new(ctx);
+            executor.execute_stage_at(0, &stages[0]).await.unwrap();
+            assert_eq!(executor.context.workdir, PathBuf::from("/build"));
+            assert_eq!(
+                executor.context.environment.get("STAGE_ONLY").map(String::as_str),
+                Some("secret")
+            );
+            snapshot_path = executor.stages.get("builder").unwrap().clone();
+            assert!(snapshot_path.exists());
+
+            executor.execute_stage_at(1, &stages[1]).await.unwrap();
+            // Stage 1 must not inherit Stage 0's workdir, env, or files
+            assert_eq!(executor.context.workdir, PathBuf::from("/"));
+            assert!(!executor.context.environment.contains_key("STAGE_ONLY"));
+            assert!(!executor.context.build_rootfs.join("build/artifact.txt").exists());
+            assert_eq!(
+                fs::read(executor.context.build_rootfs.join("app/from-name.txt")).unwrap(),
+                b"from-stage-0"
+            );
+            assert_eq!(
+                fs::read(executor.context.build_rootfs.join("app/from-index.txt")).unwrap(),
+                b"from-stage-0"
+            );
+        }
+
+        // Snapshot directory must be cleaned up on Drop
+        assert!(
+            !snapshot_path.exists(),
+            "stage snapshot {:?} was not cleaned up on Drop",
+            snapshot_path
+        );
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_finalize_image_does_not_mutate_base_image_config() {
+        let base = std::env::temp_dir().join(format!(
+            "phantom-build-w1b-basecfg-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let rootfs_dir = base.join("build-rootfs");
+        fs::create_dir_all(&rootfs_dir).unwrap();
+
+        let base_img_dir = std::env::var("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|_| PathBuf::from("/tmp"))
+            .join(".phantom")
+            .join("rootfs")
+            .join("nonexistent-w1b-base-test-img");
+        let _ = fs::remove_dir_all(&base_img_dir);
+
+        let mut ctx = BuildContext::new(&base);
+        ctx.build_rootfs = rootfs_dir.clone();
+        ctx.image_config.user = "appuser".to_string();
+        let executor = BuildExecutor::new(ctx);
+
+        let stage = BuildStage {
+            name: None,
+            base_image: "nonexistent-w1b-base-test-img".to_string(),
+            instructions: vec![],
+        };
+        executor.finalize_image(&stage).await.unwrap();
+
+        // Must write into build_rootfs, never into the base image directory.
+        assert!(rootfs_dir.join("phantom-config.json").exists());
+        assert!(!base_img_dir.exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn test_plain_copy_rejects_symlink_escape() {
+        let base = std::env::temp_dir().join(format!(
+            "phantom-build-w1b-symlink-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = fs::remove_dir_all(&base);
+        let ctx_dir = base.join("ctx");
+        let rootfs_dir = base.join("rootfs");
+        let outside = base.join("outside");
+        fs::create_dir_all(&ctx_dir).unwrap();
+        fs::create_dir_all(&rootfs_dir).unwrap();
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), b"top-secret").unwrap();
+        fs::write(ctx_dir.join("ok.txt"), b"ok").unwrap();
+
+        // Source symlink escaping build context
+        std::os::unix::fs::symlink(outside.join("secret.txt"), ctx_dir.join("escape.txt"))
+            .unwrap();
+        // Destination parent symlink escaping build rootfs
+        std::os::unix::fs::symlink(&outside, rootfs_dir.join("escape-dir")).unwrap();
+
+        let mut ctx = BuildContext::new(&ctx_dir);
+        ctx.build_rootfs = rootfs_dir;
+        let mut executor = BuildExecutor::new(ctx);
+
+        assert!(
+            executor
+                .execute_copy(None, "escape.txt", "/dest.txt")
+                .await
+                .is_err(),
+            "source symlink escape must be rejected"
+        );
+        assert!(
+            executor
+                .execute_copy(None, "ok.txt", "/escape-dir/pwned.txt")
+                .await
+                .is_err(),
+            "destination parent symlink escape must be rejected"
+        );
+        assert!(!outside.join("pwned.txt").exists());
+
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn test_substitute_vars_longest_key_first() {
+        let mut ctx = BuildContext::new(".");
+        ctx.environment.insert("FOO".to_string(), "short".to_string());
+        ctx.environment
+            .insert("FOO_BAR".to_string(), "long".to_string());
+        let executor = BuildExecutor::new(ctx);
+
+        assert_eq!(executor.substitute_vars("$FOO_BAR $FOO"), "long short");
+        assert_eq!(executor.substitute_vars("${FOO_BAR} ${FOO}"), "long short");
     }
 }

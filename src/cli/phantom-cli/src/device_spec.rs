@@ -205,10 +205,18 @@ pub fn mount_and_seal_devices(devices: &[ChildDeviceBind]) -> Result<(), &'stati
         let target_fd = openat(
             &dir_fd,
             leaf.as_c_str(),
-            OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+            OFlag::O_CREAT
+                | OFlag::O_WRONLY
+                | OFlag::O_NOFOLLOW
+                | OFlag::O_CLOEXEC
+                | OFlag::O_NONBLOCK,
             Mode::from_bits_truncate(0o600),
         )
         .map_err(|_| "create device mountpoint")?;
+        let st = nix::sys::stat::fstat(&target_fd).map_err(|_| "fstat device mountpoint")?;
+        if (st.st_mode & libc::S_IFMT) != libc::S_IFREG {
+            return Err("device mountpoint is not a regular file");
+        }
 
         let mut proc_buf = [0u8; 48];
         let proc_cstr = format_proc_fd(target_fd.as_raw_fd(), &mut proc_buf)?;

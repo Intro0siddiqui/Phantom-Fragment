@@ -318,6 +318,10 @@ impl Config {
         if user_config.security.cpu_quota.is_some() {
             self.security.cpu_quota = user_config.security.cpu_quota;
         }
+        // Merge services (user overrides built-in)
+        for (name, service) in user_config.services {
+            self.services.insert(name, service);
+        }
     }
 
     pub fn from_file(path: &PathBuf) -> Result<Self> {
@@ -437,10 +441,58 @@ impl Config {
             if svc.image.trim().is_empty() {
                 anyhow::bail!("service '{}' must declare a non-empty image", name);
             }
-            if let Some(ref hc) = svc.healthcheck
-                && crate::healthcheck::split_probe_command(&hc.test).is_none()
+            if let Some(ref profile_name) = svc.profile
+                && !self.profiles.contains_key(profile_name)
             {
-                anyhow::bail!("service '{}' has invalid healthcheck probe command", name);
+                anyhow::bail!(
+                    "service '{}' references unknown profile '{}'",
+                    name,
+                    profile_name
+                );
+            }
+            for arg in &svc.command {
+                if arg.contains('\0') {
+                    anyhow::bail!("service '{}' command contains a NUL byte", name);
+                }
+            }
+            for (k, v) in &svc.env {
+                if k.is_empty() || k.contains('\0') || k.contains('=') {
+                    anyhow::bail!(
+                        "service '{}' has invalid environment variable key '{}'",
+                        name,
+                        k
+                    );
+                }
+                if v.contains('\0') {
+                    anyhow::bail!(
+                        "service '{}' environment variable '{}' value contains a NUL byte",
+                        name,
+                        k
+                    );
+                }
+            }
+            if let Some(ref hc) = svc.healthcheck {
+                if crate::healthcheck::split_probe_command(&hc.test).is_none() {
+                    anyhow::bail!("service '{}' has invalid healthcheck probe command", name);
+                }
+                if hc.interval_secs == 0 {
+                    anyhow::bail!(
+                        "service '{}' healthcheck interval_secs must be greater than 0",
+                        name
+                    );
+                }
+                if hc.timeout_secs == 0 {
+                    anyhow::bail!(
+                        "service '{}' healthcheck timeout_secs must be greater than 0",
+                        name
+                    );
+                }
+                if hc.retries == 0 {
+                    anyhow::bail!(
+                        "service '{}' healthcheck retries must be greater than 0",
+                        name
+                    );
+                }
             }
             for raw in &svc.volumes {
                 crate::volume_spec::parse_volume_spec(raw, volumes_dir).with_context(|| {

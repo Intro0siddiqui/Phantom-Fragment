@@ -33,7 +33,20 @@ impl ImageReference {
     /// - "ghcr.io/user/app:latest" -> ghcr.io/user/app:latest
     /// - "myregistry.com:5000/app:v1" -> myregistry.com:5000/app:v1
     pub fn parse(s: &str) -> Result<Self, String> {
-        let parts: Vec<&str> = s.split('/').collect();
+        let (name_part, digest) = if let Some((name, d)) = s.split_once('@') {
+            if d.is_empty() || !d.contains(':') || d.chars().any(char::is_whitespace) {
+                return Err(format!("Invalid digest in image reference: {:?}", s));
+            }
+            (name, Some(d.to_string()))
+        } else {
+            (s, None)
+        };
+
+        if name_part.is_empty() {
+            return Err("Empty repository".to_string());
+        }
+
+        let parts: Vec<&str> = name_part.split('/').collect();
 
         let (registry, repo_start) =
             if parts.len() > 1 && (parts[0].contains('.') || parts[0].contains(':')) {
@@ -52,10 +65,19 @@ impl ImageReference {
         };
 
         let (repository, tag) = if let Some(colon_pos) = repo_with_tag.rfind(':') {
-            let repo = repo_with_tag[..colon_pos].to_string();
-            let tag = repo_with_tag[colon_pos + 1..].to_string();
-            (repo, tag)
+            let repo = &repo_with_tag[..colon_pos];
+            let tag = &repo_with_tag[colon_pos + 1..];
+            if repo.is_empty() {
+                return Err("Empty repository".to_string());
+            }
+            if tag.is_empty() {
+                return Err("Empty tag".to_string());
+            }
+            (repo.to_string(), tag.to_string())
         } else {
+            if repo_with_tag.is_empty() {
+                return Err("Empty repository".to_string());
+            }
             (repo_with_tag, "latest".to_string())
         };
 
@@ -70,7 +92,7 @@ impl ImageReference {
             registry,
             repository,
             tag,
-            digest: None,
+            digest,
         })
     }
 
@@ -268,5 +290,40 @@ mod tests {
         assert_eq!(cfg.working_dir, None);
         assert!(cfg.env.is_empty());
         assert!(cfg.exposed_ports.is_empty());
+    }
+
+    #[test]
+    fn test_parse_with_digest() {
+        let digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let ref_ = ImageReference::parse(&format!("alpine@{digest}")).unwrap();
+        assert_eq!(ref_.registry, "docker.io");
+        assert_eq!(ref_.repository, "library/alpine");
+        assert_eq!(ref_.tag, "latest");
+        assert_eq!(ref_.digest.as_deref(), Some(digest));
+
+        let ref_tagged =
+            ImageReference::parse(&format!("ghcr.io/org/app:v1.2@{digest}")).unwrap();
+        assert_eq!(ref_tagged.registry, "ghcr.io");
+        assert_eq!(ref_tagged.repository, "org/app");
+        assert_eq!(ref_tagged.tag, "v1.2");
+        assert_eq!(ref_tagged.digest.as_deref(), Some(digest));
+    }
+
+    #[test]
+    fn test_parse_rejects_empty_tag_or_repo() {
+        for bad in [
+            "",
+            ":latest",
+            "alpine:",
+            "ghcr.io/",
+            "ghcr.io/user/app:",
+            "alpine@",
+            "@sha256:abc",
+        ] {
+            assert!(
+                ImageReference::parse(bad).is_err(),
+                "expected ImageReference::parse({bad:?}) to fail"
+            );
+        }
     }
 }

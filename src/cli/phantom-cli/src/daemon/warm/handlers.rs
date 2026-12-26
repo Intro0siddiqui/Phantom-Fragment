@@ -367,6 +367,14 @@ fn handle_session_exec(
     let started_msg = read_message_with_fds(&mother_stream, &mut started_fds.0)
         .context("Failed to read start confirmation from mother")?;
     let started_resp = parse_exec_response(&started_msg.payload)?;
+    if started_resp.exit_code != 0 || started_resp.error.is_some() {
+        anyhow::bail!(
+            "warm mother failed to start session '{}': exit_code={} error={}",
+            session_name,
+            started_resp.exit_code,
+            started_resp.error.as_deref().unwrap_or("unknown error")
+        );
+    }
     let (command_pid, command_pid_is_host) = if let Some(&pfd) = started_fds.0.first() {
         let host_pid = extract_host_pid_from_pidfd(pfd);
         drop(started_fds);
@@ -381,8 +389,8 @@ fn handle_session_exec(
 
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
-        .as_secs();
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
 
     let port_forwarder = if !ports.is_empty() {
         Some(
@@ -631,6 +639,15 @@ fn execute_command(
         .mother_pool
         .schedule_replenish(&state.config, state.daemon_id);
 
+    if request.env.contains_key(VOLUMES_ENV)
+        || request.env.contains_key(CAP_ADD_ENV)
+        || request.env.contains_key(PORTS_ENV)
+    {
+        anyhow::bail!(
+            "PHANTOM_VOLUMES, PHANTOM_CAP_ADD, and PHANTOM_PORTS are only supported on session create requests"
+        );
+    }
+
     let mut mother_request = request.clone();
     mother_request.env.remove(PROFILE_ENV);
     mother_request.env.remove(RESTART_POLICY_ENV);
@@ -755,8 +772,8 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
         m.state = SessionState::Running;
         m.last_attached = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_secs();
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
     });
 
     let (relay_daemon, relay_client) = UnixStream::pair()?;

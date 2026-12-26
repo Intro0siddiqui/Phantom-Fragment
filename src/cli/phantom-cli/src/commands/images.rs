@@ -262,6 +262,13 @@ pub(crate) fn prune_cached_images(base_dir: &Path) -> Result<(usize, u64)> {
     {
         let entry = entry?;
         let path = entry.path();
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name.starts_with("temp-"))
+        {
+            continue;
+        }
         ensure_safe_child_path(base_dir, &canon_base, &path)?;
         let meta = fs::symlink_metadata(&path)?;
         if meta.is_dir() {
@@ -273,8 +280,13 @@ pub(crate) fn prune_cached_images(base_dir: &Path) -> Result<(usize, u64)> {
     let mut freed_bytes = 0u64;
     for path in targets {
         let size = dir_size(&path);
-        fs::remove_dir_all(&path)
-            .with_context(|| format!("Failed to remove cached image '{}'", path.display()))?;
+        fs::remove_dir_all(&path).with_context(|| {
+            format!(
+                "Failed to remove cached image '{}' ({} image(s) already removed)",
+                path.display(),
+                removed_count
+            )
+        })?;
         removed_count += 1;
         freed_bytes = freed_bytes.saturating_add(size);
     }
@@ -495,10 +507,14 @@ pub fn exec(ctx: CommandContext, args: ImagesArgs) -> Result<()> {
         // Show layer sharing statistics
         use image_store_rs::{ImageStore, StorageConfig};
 
-        let home = std::env::var("HOME")
-            .or_else(|_| std::env::var("USERPROFILE"))
-            .unwrap_or_else(|_| ".".to_string());
-        let cache_base = PathBuf::from(&home).join(".phantom").join("cache");
+        let cache_base = if nix::unistd::Uid::effective().is_root() {
+            PathBuf::from("/var/lib/phantom/cache")
+        } else {
+            let home = std::env::var("HOME")
+                .or_else(|_| std::env::var("USERPROFILE"))
+                .unwrap_or_else(|_| ".".to_string());
+            PathBuf::from(&home).join(".phantom").join("cache")
+        };
 
         let config = StorageConfig {
             base_path: cache_base,

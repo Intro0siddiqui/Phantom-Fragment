@@ -112,7 +112,18 @@ pub fn exec(ctx: CommandContext, command: ProfileCommands) -> Result<()> {
             let builtin_profiles = get_builtin_profiles();
             let builtin = builtin_profiles.iter().find(|p| p.0 == name);
 
-            let profile_info = if let Some((_, isolation, network, mem)) = builtin {
+            let profile_info = if let Some(profile) = config.get_profile(&name) {
+                serde_json::json!({
+                    "name": name,
+                    "isolation": profile.isolation,
+                    "network": profile.network,
+                    "memory_mb": profile.memory_mb.unwrap_or(512),
+                    "cpu_count": profile.cpu_count.unwrap_or(1),
+                    "cpu_affinity": profile.cpu_affinity,
+                    "numa_node": profile.numa_node,
+                    "seccomp_rules": profile.seccomp_rules
+                })
+            } else if let Some((_, isolation, network, mem)) = builtin {
                 let mem_val = mem.trim_end_matches(" MB");
                 serde_json::json!({
                     "name": name,
@@ -125,17 +136,6 @@ pub fn exec(ctx: CommandContext, command: ProfileCommands) -> Result<()> {
                         "hardened" => "Full seccomp + network restrictions",
                         _ => "Custom profile"
                     }
-                })
-            } else if let Some(profile) = config.get_profile(&name) {
-                serde_json::json!({
-                    "name": name,
-                    "isolation": profile.isolation,
-                    "network": profile.network,
-                    "memory_mb": profile.memory_mb.unwrap_or(512),
-                    "cpu_count": profile.cpu_count.unwrap_or(1),
-                    "cpu_affinity": profile.cpu_affinity,
-                    "numa_node": profile.numa_node,
-                    "seccomp_rules": profile.seccomp_rules
                 })
             } else {
                 anyhow::bail!("Profile '{}' not found", name);

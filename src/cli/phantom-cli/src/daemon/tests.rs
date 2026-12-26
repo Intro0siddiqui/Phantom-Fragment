@@ -2920,6 +2920,26 @@ read dummy
             .join(&unique_image);
         fs::create_dir_all(&pool_dir).unwrap();
 
+        struct PoolTestCleanup {
+            pool_dir: std::path::PathBuf,
+            sessions: Vec<String>,
+        }
+        impl Drop for PoolTestCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.pool_dir);
+                for s in &self.sessions {
+                    let _ = SessionStore::delete_session(s);
+                }
+            }
+        }
+        let s1 = format!("acc_s1_{}", daemon_pid);
+        let s2 = format!("acc_s2_{}", daemon_pid);
+        let s3 = format!("acc_s3_{}", daemon_pid);
+        let _cleanup = PoolTestCleanup {
+            pool_dir: pool_dir.clone(),
+            sessions: vec![s1.clone(), s2.clone(), s3.clone()],
+        };
+
         fs::write(pool_dir.join("daemon_0.pid"), daemon_pid.to_string()).unwrap();
         let pool_sock = pool_dir.join("daemon_0.sock");
         let _ = fs::remove_file(&pool_sock);
@@ -2933,10 +2953,6 @@ read dummy
             2,
         )
         .unwrap();
-
-        let s1 = format!("acc_s1_{}", daemon_pid);
-        let s2 = format!("acc_s2_{}", daemon_pid);
-        let s3 = format!("acc_s3_{}", daemon_pid);
 
         // 1. 1-slot pool: two session create calls succeed; both appear in session list; both commands alive
         crate::commands::session::create(
@@ -3108,6 +3124,25 @@ read dummy
             .join(&unique_image);
         fs::create_dir_all(&pool_dir).unwrap();
 
+        struct PoolTestCleanup {
+            pool_dir: std::path::PathBuf,
+            sessions: Vec<String>,
+        }
+        impl Drop for PoolTestCleanup {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir_all(&self.pool_dir);
+                for s in &self.sessions {
+                    let _ = SessionStore::delete_session(s);
+                }
+            }
+        }
+        let s1 = format!("nat_s1_{}", daemon_pid);
+        let s2 = format!("nat_s2_{}", daemon_pid);
+        let _cleanup = PoolTestCleanup {
+            pool_dir: pool_dir.clone(),
+            sessions: vec![s1.clone(), s2.clone()],
+        };
+
         fs::write(pool_dir.join("daemon_0.pid"), daemon_pid.to_string()).unwrap();
         let pool_sock = pool_dir.join("daemon_0.sock");
         let _ = fs::remove_file(&pool_sock);
@@ -3121,9 +3156,6 @@ read dummy
             2,
         )
         .unwrap();
-
-        let s1 = format!("nat_s1_{}", daemon_pid);
-        let s2 = format!("nat_s2_{}", daemon_pid);
 
         // Create s2 first (sleeper)
         crate::commands::session::create(

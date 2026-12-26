@@ -159,7 +159,8 @@ fn ips_conflict(a: IpAddr, b: IpAddr) -> bool {
     match (a, b) {
         (IpAddr::V4(va), IpAddr::V4(vb)) => va.is_unspecified() || vb.is_unspecified(),
         (IpAddr::V6(va), IpAddr::V6(vb)) => va.is_unspecified() || vb.is_unspecified(),
-        _ => false,
+        (IpAddr::V4(va), IpAddr::V6(vb)) => va.is_unspecified() && vb.is_unspecified(),
+        (IpAddr::V6(va), IpAddr::V4(vb)) => va.is_unspecified() && vb.is_unspecified(),
     }
 }
 
@@ -321,22 +322,38 @@ pub async fn start_forwards(
     guest_ip: IpAddr,
     udp_idle_ttl: Duration,
 ) -> anyhow::Result<PortForwardHandle> {
-    let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let mut tasks = Vec::with_capacity(specs.len());
+    enum BoundSocket {
+        Tcp(TcpListener, SocketAddr),
+        Udp(Arc<UdpSocket>, SocketAddr),
+    }
 
+    let mut bound = Vec::with_capacity(specs.len());
     for spec in specs {
         let target = spec.guest_addr(guest_ip);
         match spec.protocol {
             Protocol::Tcp => {
                 let listener = TcpListener::bind(spec.host_addr()).await?;
-                let mut rx = shutdown_rx.clone();
+                bound.push(BoundSocket::Tcp(listener, target));
+            }
+            Protocol::Udp => {
+                let socket = Arc::new(UdpSocket::bind(spec.host_addr()).await?);
+                bound.push(BoundSocket::Udp(socket, target));
+            }
+        }
+    }
+
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let mut tasks = Vec::with_capacity(bound.len());
+
+    for entry in bound {
+        let mut rx = shutdown_rx.clone();
+        match entry {
+            BoundSocket::Tcp(listener, target) => {
                 tasks.push(tokio::spawn(async move {
                     run_tcp_proxy(listener, target, &mut rx).await;
                 }));
             }
-            Protocol::Udp => {
-                let socket = Arc::new(UdpSocket::bind(spec.host_addr()).await?);
-                let mut rx = shutdown_rx.clone();
+            BoundSocket::Udp(socket, target) => {
                 tasks.push(tokio::spawn(async move {
                     run_udp_proxy(socket, target, udp_idle_ttl, &mut rx).await;
                 }));
@@ -766,6 +783,21 @@ mod tests {
             err,
             ParsePortSpecError::DuplicateBinding {
                 host_port: 9090,
+                protocol: Protocol::Tcp,
+                ..
+            }
+        ));
+
+        // Dual-stack wildcard collision (0.0.0.0 vs [::])
+        let err = parse_port_specs(&[
+            "0.0.0.0:9091:90/tcp".to_string(),
+            "[::]:9091:91/tcp".to_string(),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 9091,
                 protocol: Protocol::Tcp,
                 ..
             }

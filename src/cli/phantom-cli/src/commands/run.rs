@@ -307,6 +307,8 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         );
     }
 
+    validate_warm_flags(&args)?;
+
     // ============ UNIFIED PRIVILEGE CHECK ============
     // Check security feature requirements BEFORE attempting to use them.
     // This ensures we only prompt ONCE for all features needing elevation.
@@ -329,8 +331,6 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
 
     // Determine if we should use graceful mode for security features
     let graceful_security = privilege_choice == PrivilegeChoice::ContinueWithout;
-
-    validate_warm_flags(&args)?;
 
     let CommandContext {
         config: app_config,
@@ -404,11 +404,9 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         gpu_env.extend(resolved.env);
     }
 
-    let parsed_ports: Vec<network_rs::port_forward::PortForwardSpec> = publish
-        .iter()
-        .map(|raw| raw.parse::<network_rs::port_forward::PortForwardSpec>())
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| anyhow::anyhow!("Invalid --publish specification: {e}"))?;
+    let parsed_ports: Vec<network_rs::port_forward::PortForwardSpec> =
+        network_rs::parse_port_specs(&publish)
+            .map_err(|e| anyhow::anyhow!("Invalid --publish specification: {e}"))?;
 
     let app_config = if let Some(config_path) = config_path_opt {
         Config::from_file(&PathBuf::from(&config_path)).unwrap_or_else(|e| {
@@ -796,7 +794,9 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
                 anyhow::bail!("--publish requires networking (--network / -n)");
             }
             for pf in &parsed_ports {
-                if pf.host_ip.is_loopback() && pf.host_port == pf.guest_port {
+                if (pf.host_ip.is_loopback() || pf.host_ip.is_unspecified())
+                    && pf.host_port == pf.guest_port
+                {
                     anyhow::bail!(
                         "Port forward {}:{} -> 127.0.0.1:{} collides on the same loopback port",
                         pf.host_ip,
@@ -850,7 +850,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             ),
             cap_add_mask,
             workdir: effective_workdir,
-            use_subid: subuid || effective_user.is_some(),
+            use_subid: subuid || inside_uid != 0 || inside_gid != 0,
         };
         ui::info("Engine:", "native");
         let exit_code = match crate::engine::native::execute(&spec) {

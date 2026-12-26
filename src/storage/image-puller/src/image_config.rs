@@ -84,13 +84,19 @@ pub fn write_image_config(image_path: &Path, config: &OciImageConfig) -> Result<
         .with_context(|| format!("Failed to create image directory: {}", image_path.display()))?;
     let json =
         serde_json::to_string_pretty(config).context("Failed to serialize OciImageConfig")?;
-    let tmp_path = image_path.join(format!(".{IMAGE_CONFIG_FILE}.tmp.{}", std::process::id()));
+    let tmp_path = image_path.join(format!(".{IMAGE_CONFIG_FILE}.tmp.{}", uuid::Uuid::new_v4()));
     let final_path = image_path.join(IMAGE_CONFIG_FILE);
 
-    fs::write(&tmp_path, json)
-        .with_context(|| format!("Failed to write temp image config: {}", tmp_path.display()))?;
-    fs::rename(&tmp_path, &final_path)
-        .with_context(|| format!("Failed to publish image config: {}", final_path.display()))?;
+    if let Err(err) = fs::write(&tmp_path, json) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("Failed to write temp image config: {}", tmp_path.display()));
+    }
+    if let Err(err) = fs::rename(&tmp_path, &final_path) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err)
+            .with_context(|| format!("Failed to publish image config: {}", final_path.display()));
+    }
     Ok(())
 }
 
@@ -192,7 +198,20 @@ fn unquote_env_value(val: &str, line_no: usize) -> Result<String> {
     match first {
         Some(quote @ ('"' | '\'')) => {
             if val.len() >= 2 && val.ends_with(quote) {
-                Ok(val[1..val.len() - 1].to_string())
+                let inner = &val[1..val.len() - 1];
+                let mut chars = inner.chars();
+                while let Some(c) = chars.next() {
+                    if quote == '"' && c == '\\' {
+                        let _ = chars.next();
+                        continue;
+                    }
+                    if c == quote {
+                        // Opening quote closed before end of value (e.g. `"a" "b"`).
+                        // Leave raw value intact rather than stripping unrelated outer quotes.
+                        return Ok(val.to_string());
+                    }
+                }
+                Ok(inner.to_string())
             } else {
                 bail!("Line {line_no}: unterminated quote in environment value");
             }
@@ -204,6 +223,7 @@ fn unquote_env_value(val: &str, line_no: usize) -> Result<String> {
 /// Parse an `--env-file` file into `(KEY, VALUE)` pairs.
 ///
 /// - Ignores blank lines and lines starting with `#` (after trimming).
+/// - Supports optional leading `export `.
 /// - Supports `KEY=VAL` with optional matching single or double quotes.
 /// - Supports bare `KEY` inherited from the host environment.
 /// - Rejects NUL bytes, invalid keys, unterminated quotes, and unset bare keys.
@@ -222,6 +242,10 @@ pub fn parse_env_file(path: &Path) -> Result<Vec<(String, String)>> {
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
+        let line = line
+            .strip_prefix("export ")
+            .map(str::trim_start)
+            .unwrap_or(line);
 
         if let Some((key, raw_val)) = line.split_once('=') {
             validate_env_key(key).with_context(|| format!("Line {line_no}: invalid env key"))?;
@@ -457,6 +481,8 @@ EMPTY=
 WITH_EQ=a=b=c
 SINGLE='quoted value'
 DOUBLE=\"double quoted\"
+MULTI=\"a\" \"b\"
+export EXPORTED=yes
 PATH
 ",
         )
@@ -472,6 +498,8 @@ PATH
                 ("WITH_EQ".to_string(), "a=b=c".to_string()),
                 ("SINGLE".to_string(), "quoted value".to_string()),
                 ("DOUBLE".to_string(), "double quoted".to_string()),
+                ("MULTI".to_string(), "\"a\" \"b\"".to_string()),
+                ("EXPORTED".to_string(), "yes".to_string()),
                 ("PATH".to_string(), path_val),
             ]
         );

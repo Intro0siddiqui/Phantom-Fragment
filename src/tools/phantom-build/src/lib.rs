@@ -84,24 +84,32 @@ pub async fn run(args: Args) -> Result<()> {
         log::info!("    {} instruction(s)", stage.instructions.len());
     }
 
-    // Determine target stage
-    let target_stage = if let Some(target) = &args.target {
+    // Determine target stage index (case-insensitive match)
+    let target_idx = if let Some(target) = &args.target {
+        let target_lower = target.to_ascii_lowercase();
         stages
             .iter()
-            .find(|s| s.name.as_ref() == Some(target))
+            .position(|s| {
+                s.name
+                    .as_ref()
+                    .is_some_and(|n| n.to_ascii_lowercase() == target_lower)
+            })
             .ok_or_else(|| anyhow::anyhow!("Target stage '{}' not found", target))?
     } else {
         stages
-            .last()
+            .len()
+            .checked_sub(1)
             .ok_or_else(|| anyhow::anyhow!("No stages in Fragmentfile"))?
     };
 
+    let target_stage = &stages[target_idx];
     log::info!(
-        "Target stage: {}",
+        "Target stage: {} (index {})",
         target_stage
             .name
             .as_ref()
-            .unwrap_or(&"<unnamed>".to_string())
+            .unwrap_or(&"<unnamed>".to_string()),
+        target_idx
     );
 
     // Build the image
@@ -137,7 +145,9 @@ pub async fn run(args: Args) -> Result<()> {
     }
 
     let mut executor = BuildExecutor::new(context);
-    executor.execute_stage(target_stage).await?;
+    for (idx, stage) in stages[..=target_idx].iter().enumerate() {
+        executor.execute_stage_at(idx, stage).await?;
+    }
 
     if let Some(tag) = &args.tag {
         // Validate before the installer removes/renames into this path.

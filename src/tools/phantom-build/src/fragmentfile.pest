@@ -14,21 +14,25 @@ value = { quoted_string | unquoted_string }
 // Stage names: non-empty ASCII alphanumeric, '_', or '-'
 stage_name = @{ (ASCII_ALPHANUMERIC | "_" | "-")+ }
 
+// Raw rest of line (supports backslash-newline continuations)
+rest_of_line = @{ (!NEWLINE ~ (("\\" ~ NEWLINE) | ANY))+ }
+
 // Instructions
 from_instruction = { "FROM" ~ value ~ (^"AS" ~ stage_name)? }
-run_mount = @{ "--mount=" ~ (!WHITESPACE ~ ANY)+ }
-run_instruction = { "RUN" ~ run_mount* ~ value+ }
-// Path can include slashes, dots, dashes, etc (for COPY paths)
-path = @{ (ASCII_ALPHANUMERIC | "/" | "." | "-" | "_" | ":" | "*")+ }
-copy_from = { "--from=" ~ stage_name }
+run_mount = @{ "--mount=" ~ (!WHITESPACE ~ !NEWLINE ~ ANY)+ }
+run_instruction = { "RUN" ~ run_mount* ~ rest_of_line }
+// Path can include slashes, dots, dashes, variables ($/{/}), or be quoted (for COPY paths)
+unquoted_path = @{ (ASCII_ALPHANUMERIC | "/" | "." | "-" | "_" | ":" | "*" | "$" | "{" | "}")+ }
+path = { quoted_string | unquoted_path }
+copy_from = @{ "--from=" ~ stage_name }
 copy_instruction = { "COPY" ~ copy_from? ~ path+ }
 add_instruction = { "ADD" ~ value ~ value }
 workdir_instruction = { "WORKDIR" ~ value }
 env_instruction = { "ENV" ~ identifier ~ "=" ~ value }
 port = @{ ASCII_DIGIT+ }
 expose_instruction = { "EXPOSE" ~ port }
-cmd_instruction = { "CMD" ~ value+ }
-entrypoint_instruction = { "ENTRYPOINT" ~ value+ }
+cmd_instruction = { "CMD" ~ rest_of_line }
+entrypoint_instruction = { "ENTRYPOINT" ~ rest_of_line }
 user_instruction = { "USER" ~ value }
 label_instruction = { "LABEL" ~ identifier ~ "=" ~ value }
 arg_instruction = { "ARG" ~ identifier ~ ("=" ~ value)? }

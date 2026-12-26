@@ -139,7 +139,8 @@ fn store_cached_token(
 
     let key = token_cache_key(registry, service, scope);
     let path = dir.join(format!("{key}.json"));
-    let tmp_path = dir.join(format!(".{key}.tmp-{}", std::process::id()));
+    let nonce: u64 = rand::random();
+    let tmp_path = dir.join(format!(".{key}.tmp-{}-{nonce:016x}", std::process::id()));
 
     let cached = CachedToken {
         token: token.to_string(),
@@ -153,7 +154,21 @@ fn store_cached_token(
         }
     };
 
-    if let Err(e) = std::fs::write(&tmp_path, json) {
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut opts = std::fs::OpenOptions::new();
+        opts.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let mut file = opts.open(&tmp_path)?;
+        file.write_all(json.as_bytes())?;
+        file.flush()
+    })();
+
+    if let Err(e) = write_res {
         log::warn!("Token cache: cannot write temp file for {registry}: {e}");
         let _ = std::fs::remove_file(&tmp_path);
         return;
@@ -162,6 +177,51 @@ fn store_cached_token(
         log::warn!("Token cache: cannot store token for {registry}: {e}");
         let _ = std::fs::remove_file(&tmp_path);
     }
+}
+
+/// Format an `Authorization` header value from a registry token.
+///
+/// Omits the header when `token` is empty; preserves values that already
+/// include a `Basic ` or `Bearer ` scheme prefix.
+fn auth_header_value(token: &str) -> Option<String> {
+    if token.is_empty() {
+        None
+    } else if token.starts_with("Basic ") || token.starts_with("Bearer ") {
+        Some(token.to_string())
+    } else {
+        Some(format!("Bearer {}", token))
+    }
+}
+
+/// Validate a `sha256:<64 hex chars>` digest string and return the hex portion.
+fn validate_sha256_digest(digest: &str) -> Result<&str> {
+    let hex = digest.strip_prefix("sha256:").ok_or_else(|| {
+        RegistryError::InvalidManifest(format!(
+            "Unsupported or missing sha256 prefix in digest: {digest:?}"
+        ))
+    })?;
+    if hex.len() != 64 || !hex.chars().all(|c| c.is_ascii_hexdigit()) {
+        return Err(RegistryError::InvalidManifest(format!(
+            "Invalid sha256 digest hex: {digest:?}"
+        )));
+    }
+    Ok(hex)
+}
+
+/// Verify that `bytes` match `expected_digest` (strict `sha256:<64 hex>` format,
+/// case-insensitive hex comparison).
+fn verify_sha256_digest(label: &str, expected_digest: &str, bytes: &[u8]) -> Result<()> {
+    let expected_hex = validate_sha256_digest(expected_digest)?;
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let actual_hex = format!("{:x}", hasher.finalize());
+    if !actual_hex.eq_ignore_ascii_case(expected_hex) {
+        return Err(RegistryError::InvalidManifest(format!(
+            "{label} digest mismatch: expected {}, got {}",
+            expected_hex, actual_hex
+        )));
+    }
+    Ok(())
 }
 
 /// OCI Registry Client
@@ -384,10 +444,9 @@ impl RegistryClient {
             reference.tag
         );
 
-        let response = self
+        let mut request = self
             .client
             .get(&url)
-            .header("Authorization", format!("Bearer {}", token))
             .header("Accept", "application/vnd.oci.image.manifest.v1+json")
             .header(
                 "Accept",
@@ -397,10 +456,12 @@ impl RegistryClient {
             .header(
                 "Accept",
                 "application/vnd.docker.distribution.manifest.list.v2+json",
-            )
-            .send()
-            .await
-            .map_err(RegistryError::Network)?;
+            );
+        if let Some(auth_val) = auth_header_value(token) {
+            request = request.header("Authorization", auth_val);
+        }
+
+        let response = request.send().await.map_err(RegistryError::Network)?;
 
         if !response.status().is_success() {
             return Err(RegistryError::Other(format!(
@@ -441,15 +502,19 @@ impl RegistryClient {
                 platform_manifest.digest
             );
 
-            let platform_response = self
+            let mut platform_request = self
                 .client
                 .get(&platform_url)
-                .header("Authorization", format!("Bearer {}", token))
                 .header("Accept", "application/vnd.oci.image.manifest.v1+json")
                 .header(
                     "Accept",
                     "application/vnd.docker.distribution.manifest.v2+json",
-                )
+                );
+            if let Some(auth_val) = auth_header_value(token) {
+                platform_request = platform_request.header("Authorization", auth_val);
+            }
+
+            let platform_response = platform_request
                 .send()
                 .await
                 .map_err(RegistryError::Network)?;
@@ -465,6 +530,12 @@ impl RegistryClient {
                 .bytes()
                 .await
                 .map_err(RegistryError::Network)?;
+
+            verify_sha256_digest(
+                "Platform manifest",
+                &platform_manifest.digest,
+                &platform_bytes,
+            )?;
 
             ImageManifest::from_bytes(&platform_bytes)
                 .map_err(|e| RegistryError::InvalidManifest(e.to_string()))
@@ -546,8 +617,8 @@ impl RegistryClient {
         );
 
         let mut request = self.client.get(&url);
-        if !token.is_empty() {
-            request = request.header("Authorization", format!("Bearer {}", token));
+        if let Some(auth_val) = auth_header_value(token) {
+            request = request.header("Authorization", auth_val);
         }
 
         let response = request.send().await.map_err(RegistryError::Network)?;
@@ -561,17 +632,7 @@ impl RegistryClient {
 
         let bytes = response.bytes().await.map_err(RegistryError::Network)?;
 
-        if let Some(expected_hex) = digest.strip_prefix("sha256:") {
-            let mut hasher = Sha256::new();
-            hasher.update(&bytes);
-            let actual_hex = format!("{:x}", hasher.finalize());
-            if !actual_hex.eq_ignore_ascii_case(expected_hex) {
-                return Err(RegistryError::InvalidManifest(format!(
-                    "Image config digest mismatch: expected {}, got {}",
-                    expected_hex, actual_hex
-                )));
-            }
-        }
+        verify_sha256_digest("Image config", digest, &bytes)?;
 
         let blob: OciConfigBlob = serde_json::from_slice(&bytes).map_err(|e| {
             RegistryError::InvalidManifest(format!("Failed to parse image config blob: {}", e))
@@ -786,6 +847,58 @@ mod tests {
         store_cached_token(&dir, reg, svc, scope, "tok123", Some(30), now);
         assert!(!token_cache_path(&dir, reg, svc, scope).exists());
         assert_eq!(cached_token(&dir, reg, svc, scope, now), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_auth_header_value_formatting() {
+        assert_eq!(auth_header_value(""), None);
+        assert_eq!(
+            auth_header_value("rawtok").as_deref(),
+            Some("Bearer rawtok")
+        );
+        assert_eq!(
+            auth_header_value("Bearer already").as_deref(),
+            Some("Bearer already")
+        );
+        assert_eq!(
+            auth_header_value("Basic dXNlcjpwYXNz").as_deref(),
+            Some("Basic dXNlcjpwYXNz")
+        );
+    }
+
+    #[test]
+    fn test_verify_sha256_digest_strict_and_case_insensitive() {
+        let data = b"hello manifest";
+        let mut hasher = Sha256::new();
+        hasher.update(data);
+        let hex_lower = format!("{:x}", hasher.finalize());
+        let hex_upper = hex_lower.to_ascii_uppercase();
+
+        assert!(verify_sha256_digest("Test", &format!("sha256:{hex_lower}"), data).is_ok());
+        assert!(verify_sha256_digest("Test", &format!("sha256:{hex_upper}"), data).is_ok());
+        assert!(verify_sha256_digest("Test", &format!("sha256:{hex_lower}"), b"other").is_err());
+        assert!(verify_sha256_digest("Test", "sha512:deadbeef", data).is_err());
+        assert!(verify_sha256_digest("Test", "sha256:tooshort", data).is_err());
+        assert!(verify_sha256_digest("Test", "notadigest", data).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn test_token_cache_file_mode_is_0600() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = temp_cache_dir("mode0600");
+        let reg = "docker.io";
+        let svc = "registry.docker.io";
+        let scope = "repository:library/alpine:pull";
+        let now = 1_700_000_000u64;
+
+        store_cached_token(&dir, reg, svc, scope, "secret", Some(300), now);
+        let path = token_cache_path(&dir, reg, svc, scope);
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "expected 0600, got {:o}", mode);
 
         let _ = std::fs::remove_dir_all(&dir);
     }

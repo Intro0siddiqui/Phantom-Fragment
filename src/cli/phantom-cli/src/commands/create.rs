@@ -149,11 +149,22 @@ pub async fn exec(ctx: CommandContext<'_>, args: CreateArgs) -> anyhow::Result<(
         working_dir: None,
     };
     let req_components = analyzer.analyze(&command);
+    let components_desc = if req_components.reason.trim().is_empty() {
+        let mut names: Vec<String> = req_components
+            .components
+            .iter()
+            .map(|c| format!("{:?}", c))
+            .collect();
+        names.sort();
+        names.join(", ")
+    } else {
+        req_components.reason.clone()
+    };
     println!(
         "  {} {} components ({})",
         "Components:".yellow(),
         req_components.components.len(),
-        req_components.reason.dimmed()
+        components_desc.dimmed()
     );
 
     let needs_network = req_components.components.contains(&Component::TcpStack);

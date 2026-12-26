@@ -202,7 +202,7 @@ pub fn run(args: Args) -> Result<()> {
 /// Without this, a container name containing a newline would terminate the
 /// comment and inject attacker-controlled instructions (e.g. `RUN ...`) into
 /// the generated Fragmentfile.
-fn sanitize_comment(value: &str) -> String {
+pub(crate) fn sanitize_comment(value: &str) -> String {
     value
         .chars()
         .map(|c| if c == '\n' || c == '\r' { ' ' } else { c })
@@ -326,19 +326,57 @@ fn analyze_file(input: &PathBuf) -> Result<()> {
     Ok(())
 }
 
+/// Return `Some(prefix)` if `line` ends with an unescaped trailing backslash (`\`).
+fn strip_continuation_backslash(line: &str) -> Option<&str> {
+    let trimmed = line.trim_end();
+    let backslashes = trimmed.bytes().rev().take_while(|&b| b == b'\\').count();
+    if backslashes % 2 == 1 {
+        Some(trimmed[..trimmed.len() - 1].trim_end())
+    } else {
+        None
+    }
+}
+
 /// Optimize Dockerfile content
 fn optimize_dockerfile(content: &str) -> Result<String> {
+    // First join trailing-backslash continuation lines into single logical instructions
+    let mut logical_lines: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let mut continuing = false;
+
+    for line in content.lines() {
+        if continuing {
+            let trimmed = line.trim_start();
+            if !current.is_empty() && !trimmed.is_empty() {
+                current.push(' ');
+            }
+            if let Some(without_bs) = strip_continuation_backslash(trimmed) {
+                current.push_str(without_bs);
+            } else {
+                current.push_str(trimmed);
+                logical_lines.push(std::mem::take(&mut current));
+                continuing = false;
+            }
+        } else if let Some(without_bs) = strip_continuation_backslash(line) {
+            current.push_str(without_bs);
+            continuing = true;
+        } else {
+            logical_lines.push(line.to_string());
+        }
+    }
+    if continuing && !current.is_empty() {
+        logical_lines.push(current);
+    }
+
     // Simple optimization: merge consecutive RUN commands
-    let lines: Vec<&str> = content.lines().collect();
     let mut optimized = Vec::new();
     let mut pending_runs = Vec::new();
 
-    for line in lines {
+    for line in &logical_lines {
         let trimmed = line.trim();
 
-        if trimmed.starts_with("RUN ") {
-            let cmd = trimmed.strip_prefix("RUN ").unwrap().trim();
-            pending_runs.push(cmd.to_string());
+        if let Some(cmd) = trimmed.strip_prefix("RUN ") {
+            pending_runs.push(cmd.trim().to_string());
         } else {
             // Flush pending RUNs
             if !pending_runs.is_empty() {
@@ -534,6 +572,23 @@ ENV FOO=bar
 
         let output = optimize_dockerfile(input).unwrap();
         assert!(output.contains("RUN apt-get update && \\\n"));
+        assert!(output.contains("ENV FOO=bar"));
+    }
+
+    #[test]
+    fn test_optimize_dockerfile_multiline_run_continuation() {
+        let input = "FROM ubuntu\n\
+RUN apt-get update \\\n\
+    && apt-get install -y curl\n\
+RUN rm -rf /var/lib/apt/lists/*\n\
+ENV FOO=bar\n";
+
+        let output = optimize_dockerfile(input).unwrap();
+        assert!(
+            output.contains("RUN apt-get update && apt-get install -y curl && \\\n    rm -rf /var/lib/apt/lists/*"),
+            "unexpected output:\n{}",
+            output
+        );
         assert!(output.contains("ENV FOO=bar"));
     }
 }

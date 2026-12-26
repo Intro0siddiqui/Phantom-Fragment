@@ -243,6 +243,14 @@ fn spawn_session_instance(
     let started_msg = read_message_with_fds(&mother_stream, &mut started_fds.0)
         .context("Failed to read start confirmation from restarted mother")?;
     let started_resp = parse_exec_response(&started_msg.payload)?;
+    if started_resp.exit_code != 0 || started_resp.error.is_some() {
+        anyhow::bail!(
+            "restarted warm mother failed to start session '{}': exit_code={} error={}",
+            session_name,
+            started_resp.exit_code,
+            started_resp.error.as_deref().unwrap_or("unknown error")
+        );
+    }
     let (command_pid, command_pid_is_host) = if let Some(&pfd) = started_fds.0.first() {
         let host_pid = super::handlers::extract_host_pid_from_pidfd(pfd);
         drop(started_fds);
@@ -728,7 +736,15 @@ pub(super) fn mother_waiter_loop(
         }
     }
 
-    let _ = SessionStore::set_dead(&session_name, final_exit_code);
+    let is_checkpointed = SessionStore::new()
+        .load(&session_name)
+        .ok()
+        .flatten()
+        .map(|m| m.state == crate::session::SessionState::Checkpointed)
+        .unwrap_or(false);
+    if !is_checkpointed {
+        let _ = SessionStore::set_dead(&session_name, final_exit_code);
+    }
 
     // The command is gone, so is the reason to keep its writable layer.
     crate::layer::remove(&crate::layer::session_layer_dir(

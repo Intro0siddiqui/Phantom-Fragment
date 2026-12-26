@@ -464,10 +464,10 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
                 &sub_uid_map,
                 &sub_gid_map,
             ) {
-                Ok(()) => b'O',
+                Ok(outcome) => outcome.to_sync_byte(),
                 Err(e) => {
                     log::debug!(
-                        "native: apply_newidmap failed for pid {}: {:#}; falling back to single-UID map",
+                        "native: apply_newidmap validation failed for pid {}: {:#}; falling back to single-UID map",
                         child,
                         e
                     );
@@ -671,19 +671,40 @@ fn run_sandbox(
         report(report_fd, b'U', "unshare");
     }
 
+    // Linux clears PR_SET_PDEATHSIG on unshare(CLONE_NEWUSER). Re-arm it and
+    // re-check getppid() in case the CLI died during the unshare window.
+    let _ = nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL);
+    if nix::unistd::getppid().as_raw() != cli_pid {
+        kernel_rs::exit_raw(SETUP_FAILED);
+    }
+
     if !ctx.spec.privileged_root {
-        let mapped_by_parent = if let Some((ready_w, done_r)) = ctx.subid_sync {
+        let outcome = if let Some((ready_w, done_r)) = ctx.subid_sync {
             write_raw(ready_w, b"M");
             let _ = nix::unistd::close(ready_w);
             let mut reply = [0u8; 1];
             let got = read_one_byte_raw(done_r, &mut reply);
             let _ = nix::unistd::close(done_r);
-            got == 1 && reply[0] == b'O'
+            if got == 1 {
+                crate::subid::SubidApplyOutcome::from_sync_byte(reply[0])
+            } else {
+                crate::subid::SubidApplyOutcome {
+                    uid_mapped: false,
+                    gid_mapped: false,
+                }
+            }
         } else {
-            false
+            crate::subid::SubidApplyOutcome {
+                uid_mapped: false,
+                gid_mapped: false,
+            }
         };
 
-        if !mapped_by_parent {
+        if !outcome.uid_mapped && write_proc_file("/proc/self/uid_map", uid_map.as_bytes()).is_err()
+        {
+            report(report_fd, b'U', "write /proc/self/uid_map");
+        }
+        if !outcome.gid_mapped {
             // Supplementary groups inherited from the host cannot be cleared here:
             // `setgroups(2)` is only allowed once `gid_map` exists, and an unprivileged
             // `gid_map` write requires `setgroups=deny`, which permanently blocks
@@ -694,9 +715,6 @@ fn run_sandbox(
                 && e.kind() != std::io::ErrorKind::NotFound
             {
                 report(report_fd, b'U', "write /proc/self/setgroups");
-            }
-            if write_proc_file("/proc/self/uid_map", uid_map.as_bytes()).is_err() {
-                report(report_fd, b'U', "write /proc/self/uid_map");
             }
             if write_proc_file("/proc/self/gid_map", gid_map.as_bytes()).is_err() {
                 report(report_fd, b'U', "write /proc/self/gid_map");

@@ -560,16 +560,14 @@ impl SeizedProcess {
         // rather than inside the parasite page being unmapped.
         let _ = self.set_regs(&orig_regs);
         let unmap_res = self.remote_munmap(region, PAGE_SIZE * 2);
-        let mut final_regs = orig_regs;
-        // Avoid re-entering kernel restart_syscall/ERESTART* after injected syscalls
-        // have executed on the tracee: returning -EINTR lets libc cleanly retry or return.
-        let orig_rax_i = orig_regs.orig_rax as i64;
-        let rax_i = orig_regs.rax as i64;
-        if orig_rax_i >= 0 && is_erestart(rax_i) {
-            final_regs.orig_rax = u64::MAX;
-            final_regs.rax = (-libc::EINTR as i64) as u64;
-        }
-        let restore_res = self.set_regs(&final_regs);
+        // Preserve orig_regs (including any pending -ERESTART* return code):
+        // the read-only parasite and mmap/munmap do not clobber the kernel's
+        // restart_block, so keeping orig_rax/rax lets the live tracee transparently
+        // restart nanosleep/clock_nanosleep/etc. on PTRACE_DETACH instead of
+        // receiving a spurious -EINTR (which causes busybox sleep to exit 0).
+        // `restore.rs::sanitize_erestart` still converts -ERESTART* to -EINTR
+        // for newly forked restored processes that lack the original restart_block.
+        let restore_res = self.set_regs(&orig_regs);
         let restore_xstate = self.set_xstate(&orig_xstate);
         unmap_res.context("munmap parasite pages")?;
         restore_res.context("restore original regs after parasite")?;
@@ -710,5 +708,97 @@ mod tests {
                 "expected {code} NOT to be treated as ERESTART*"
             );
         }
+    }
+
+    #[test]
+    fn live_run_parasite_preserves_nanosleep_without_eintr() {
+        let mut ready_fds = [0i32; 2];
+        let mut result_fds = [0i32; 2];
+        assert_eq!(unsafe { libc::pipe(ready_fds.as_mut_ptr()) }, 0);
+        assert_eq!(unsafe { libc::pipe(result_fds.as_mut_ptr()) }, 0);
+
+        let pid = unsafe { libc::fork() };
+        assert!(pid >= 0, "fork failed");
+
+        if pid == 0 {
+            unsafe {
+                libc::close(ready_fds[0]);
+                libc::close(result_fds[0]);
+                libc::prctl(libc::PR_SET_PTRACER, libc::PR_SET_PTRACER_ANY, 0, 0, 0);
+                let byte = 1u8;
+                libc::write(ready_fds[1], &byte as *const u8 as *const libc::c_void, 1);
+                libc::close(ready_fds[1]);
+
+                let req = libc::timespec {
+                    tv_sec: 1,
+                    tv_nsec: 0,
+                };
+                let mut rem = libc::timespec {
+                    tv_sec: 0,
+                    tv_nsec: 0,
+                };
+                let rc = libc::nanosleep(&req, &mut rem);
+                let err = if rc == 0 {
+                    0i32
+                } else {
+                    *libc::__errno_location()
+                };
+                let payload = err.to_ne_bytes();
+                libc::write(
+                    result_fds[1],
+                    payload.as_ptr() as *const libc::c_void,
+                    payload.len(),
+                );
+                libc::close(result_fds[1]);
+                libc::_exit(0);
+            }
+        }
+
+        unsafe {
+            libc::close(ready_fds[1]);
+            libc::close(result_fds[1]);
+        }
+        let mut ready = [0u8; 1];
+        assert_eq!(
+            unsafe { libc::read(ready_fds[0], ready.as_mut_ptr() as *mut libc::c_void, 1) },
+            1
+        );
+        unsafe { libc::close(ready_fds[0]) };
+
+        // Give the child a moment to enter nanosleep(1s).
+        std::thread::sleep(std::time::Duration::from_millis(100));
+
+        let mut seized = SeizedProcess::seize(pid).expect("PTRACE_SEIZE sleeping child");
+        let orig_regs = seized.get_regs().expect("get_regs");
+        let mut blob = Vec::new();
+        blob.extend_from_slice(&[0x48, 0xb8]);
+        blob.extend_from_slice(&PARASITE_MAGIC.to_le_bytes());
+        blob.extend_from_slice(&[0x48, 0x89, 0x07]); // mov [rdi], rax
+        blob.extend_from_slice(&[0xc7, 0x47, 0x08, 0x00, 0x00, 0x00, 0x00]); // status = 0
+        blob.extend_from_slice(&[0xc7, 0x47, 0x0c, 0x00, 0x00, 0x00, 0x00]); // sig_count = 0
+        blob.push(0xcc); // int3
+
+        let output = seized.run_parasite(&blob).expect("run_parasite");
+        assert_eq!(output.magic, PARASITE_MAGIC);
+
+        let regs_after = seized.get_regs().expect("get_regs after");
+        assert_eq!(regs_after.orig_rax, orig_regs.orig_rax);
+        assert_eq!(regs_after.rax, orig_regs.rax);
+
+        seized.detach().expect("detach");
+
+        let mut err_buf = [0u8; 4];
+        let n = unsafe { libc::read(result_fds[0], err_buf.as_mut_ptr() as *mut libc::c_void, 4) };
+        unsafe {
+            libc::close(result_fds[0]);
+            let mut status = 0i32;
+            libc::waitpid(pid, &mut status, 0);
+        }
+        assert_eq!(n, 4, "expected child to report nanosleep errno");
+        let child_errno = i32::from_ne_bytes(err_buf);
+        assert_eq!(
+            child_errno, 0,
+            "nanosleep should restart cleanly after parasite detach, not fail with errno {child_errno}"
+        );
     }
 }

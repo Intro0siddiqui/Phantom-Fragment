@@ -113,6 +113,9 @@ fn write_ready_fd(fd: i32) -> Result<()> {
         .with_context(|| format!("failed to write readiness newline to fd {fd}"))?;
     file.flush()
         .with_context(|| format!("failed to flush readiness fd {fd}"))?;
+    drop(file);
+    nix::unistd::close(fd)
+        .with_context(|| format!("failed to close inherited readiness fd {fd}"))?;
     Ok(())
 }
 
@@ -223,7 +226,9 @@ mod tests {
         };
 
         notify_ready(&cfg).expect("notify_ready should succeed on live pipe fd");
-        drop(writer);
+        // Original inherited fd was closed by notify_ready, so reader must reach EOF
+        // without dropping `writer`. Forget `writer` to avoid double-closing the fd.
+        std::mem::forget(writer);
 
         let mut buf = Vec::new();
         reader.read_to_end(&mut buf).expect("read from pipe");

@@ -219,21 +219,38 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
         }
         VolumeCommands::Prune { force } => {
             std::fs::create_dir_all(&volume_dir)?;
-            let registry = crate::fragment_registry::FragmentRegistry::new().ok();
-            let active_names: std::collections::HashSet<String> = registry
-                .as_ref()
-                .map(|r| {
-                    r.list()
-                        .into_iter()
-                        .filter(|f| f.status == crate::fragment_registry::FragmentStatus::Running)
-                        .map(|f| f.name.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
+            let mut active_names: std::collections::HashSet<String> =
+                std::collections::HashSet::new();
+
+            if let Ok(registry) = crate::fragment_registry::FragmentRegistry::new() {
+                for f in registry.list() {
+                    if f.status == crate::fragment_registry::FragmentStatus::Running {
+                        active_names.insert(f.name.clone());
+                    }
+                }
+            }
+
+            let store = crate::session::SessionStore::new();
+            if let Ok(sessions) = store.list() {
+                for meta in sessions {
+                    if !matches!(meta.state, crate::session::SessionState::Dead) {
+                        for vol in meta.volumes {
+                            if let Some(name) = vol.volume_name {
+                                active_names.insert(name);
+                            }
+                        }
+                    }
+                }
+            }
+
             let mut removed = 0;
             let mut skipped = 0;
             for entry in std::fs::read_dir(&volume_dir)? {
                 let entry = entry?;
+                let path = entry.path();
+                if !path.is_dir() || !path.join("volume.json").exists() {
+                    continue;
+                }
                 let vol_name = entry.file_name().to_string_lossy().to_string();
                 if active_names.contains(&vol_name) {
                     skipped += 1;
@@ -242,7 +259,7 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
                 if !force {
                     println!("Would remove: {}", vol_name);
                 } else {
-                    std::fs::remove_dir_all(entry.path())?;
+                    std::fs::remove_dir_all(&path)?;
                     removed += 1;
                 }
             }

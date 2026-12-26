@@ -159,25 +159,72 @@ fn close_inherited_fds(keep: RawFd) {
     }
 }
 
-fn read_one_byte_eintr(fd: &OwnedFd, buf: &mut [u8; 1]) -> usize {
-    loop {
-        match nix::unistd::read(fd, buf) {
-            Ok(n) => return n,
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(_) => return 0,
+fn write_stderr_raw(msg: &[u8]) {
+    let mut off = 0usize;
+    while off < msg.len() {
+        // SAFETY: async-signal-safe raw write(2) to stderr with a valid slice.
+        let n = unsafe {
+            libc::write(
+                libc::STDERR_FILENO,
+                msg[off..].as_ptr().cast::<libc::c_void>(),
+                msg.len() - off,
+            )
+        };
+        if n > 0 {
+            off += n as usize;
+        } else if n == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        } else {
+            break;
         }
     }
 }
 
-fn write_one_byte_eintr(fd: &OwnedFd, byte: u8) -> bool {
+fn read_one_byte_raw(fd: RawFd, buf: &mut [u8; 1]) -> usize {
+    loop {
+        // SAFETY: async-signal-safe read(2) into a 1-byte stack buffer.
+        let n = unsafe { libc::read(fd, buf.as_mut_ptr().cast::<libc::c_void>(), 1) };
+        if n >= 0 {
+            return n as usize;
+        }
+        if std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return 0;
+    }
+}
+
+fn write_one_byte_raw(fd: RawFd, byte: u8) -> bool {
     let buf = [byte];
     loop {
-        match nix::unistd::write(fd, &buf) {
-            Ok(n) => return n == 1,
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(_) => return false,
+        // SAFETY: async-signal-safe write(2) from a 1-byte stack buffer.
+        let n = unsafe { libc::write(fd, buf.as_ptr().cast::<libc::c_void>(), 1) };
+        if n == 1 {
+            return true;
         }
+        if n == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
+            continue;
+        }
+        return false;
     }
+}
+
+fn read_one_byte_eintr(fd: &OwnedFd, buf: &mut [u8; 1]) -> usize {
+    read_one_byte_raw(fd.as_raw_fd(), buf)
+}
+
+fn write_one_byte_eintr(fd: &OwnedFd, byte: u8) -> bool {
+    write_one_byte_raw(fd.as_raw_fd(), byte)
+}
+
+fn insert_pending_signal(pending_signals: &mut HashMap<u64, u8>, target_id: u64, signo: u8) {
+    if pending_signals.len() >= MAX_PENDING_EXECS
+        && !pending_signals.contains_key(&target_id)
+        && let Some(&oldest_id) = pending_signals.keys().min()
+    {
+        pending_signals.remove(&oldest_id);
+    }
+    pending_signals.insert(target_id, signo);
 }
 
 /// Apply the sandbox to the mother process, once, before it starts serving.
@@ -189,10 +236,10 @@ fn write_one_byte_eintr(fd: &OwnedFd, byte: u8) -> bool {
 fn sandbox_mother(
     config: &DaemonConfig,
     setup: &MotherSetup,
-    subid_sync: Option<(OwnedFd, OwnedFd)>,
+    subid_sync: Option<(RawFd, RawFd)>,
 ) -> ! {
-    if let Err(e) = prepare_namespaces(setup, subid_sync) {
-        log::error!("warm mother: namespace setup failed: {:#}", e);
+    if prepare_namespaces(setup, subid_sync).is_err() {
+        write_stderr_raw(b"warm mother: namespace setup failed\n");
         // Fail closed: never serve a request without the sandbox.
         kernel_rs::exit_raw(127);
     }
@@ -206,8 +253,8 @@ fn sandbox_mother(
         Ok(ForkResult::Child) => {
             // SAFETY: socket EOF on MOTHER_SOCKET_FD handles daemon termination.
             // Do not use PR_SET_PDEATHSIG from multithreaded caller.
-            if let Err(e) = enter_root(config, setup) {
-                log::error!("warm mother: entering the rootfs failed: {:#}", e);
+            if enter_root(config, setup).is_err() {
+                write_stderr_raw(b"warm mother: entering the rootfs failed\n");
                 kernel_rs::exit_raw(127);
             }
             mother_loop(MOTHER_SOCKET_FD)
@@ -227,8 +274,8 @@ fn sandbox_mother(
             };
             kernel_rs::exit_raw(code);
         }
-        Err(e) => {
-            log::error!("warm mother: fork failed: {}", e);
+        Err(_) => {
+            write_stderr_raw(b"warm mother: fork failed\n");
             kernel_rs::exit_raw(127);
         }
     }
@@ -236,7 +283,7 @@ fn sandbox_mother(
 
 /// Namespace and identity setup that must happen before the PID-namespace init
 /// exists: user/mount/PID/IPC/UTS namespaces, uid/gid maps, private mounts.
-fn prepare_namespaces(setup: &MotherSetup, subid_sync: Option<(OwnedFd, OwnedFd)>) -> Result<()> {
+fn prepare_namespaces(setup: &MotherSetup, subid_sync: Option<(RawFd, RawFd)>) -> Result<()> {
     // Open the host's /dev/null before the root switch: the image is not
     // guaranteed to have one, and every exec child redirects 0/1/2 from it.
     // The fixed fd number keeps the loop free of bookkeeping.
@@ -290,35 +337,47 @@ fn prepare_namespaces(setup: &MotherSetup, subid_sync: Option<(OwnedFd, OwnedFd)
     }
 
     let had_subid_sync = subid_sync.is_some();
-    let mapped_by_parent = if let Some((ready_w, done_r)) = subid_sync {
-        let sent = write_one_byte_eintr(&ready_w, b'M');
-        drop(ready_w);
+    let outcome = if let Some((ready_w, done_r)) = subid_sync {
+        let sent = write_one_byte_raw(ready_w, b'M');
+        let _ = nix::unistd::close(ready_w);
         let mut reply = [0u8; 1];
         let got = if sent {
-            read_one_byte_eintr(&done_r, &mut reply)
+            read_one_byte_raw(done_r, &mut reply)
         } else {
             0
         };
-        drop(done_r);
-        got == 1 && reply[0] == b'O'
+        let _ = nix::unistd::close(done_r);
+        if got == 1 {
+            crate::subid::SubidApplyOutcome::from_sync_byte(reply[0])
+        } else {
+            crate::subid::SubidApplyOutcome {
+                uid_mapped: false,
+                gid_mapped: false,
+            }
+        }
     } else {
-        false
+        crate::subid::SubidApplyOutcome {
+            uid_mapped: false,
+            gid_mapped: false,
+        }
     };
 
     if had_subid_sync {
         close_inherited_fds(MOTHER_DEVNULL_FD);
     }
 
-    if !mapped_by_parent {
+    if !outcome.uid_mapped
+        && let Err(e) = write_proc_file("/proc/self/uid_map", setup.uid_map.as_bytes())
+    {
+        anyhow::bail!("Failed to write /proc/self/uid_map: {}", e);
+    }
+    if !outcome.gid_mapped {
         // `setgroups` does not exist on older kernels; anything else is fatal
         // because gid_map would then be unusable.
         if let Err(e) = write_proc_file("/proc/self/setgroups", b"deny")
             && e.kind() != std::io::ErrorKind::NotFound
         {
             anyhow::bail!("Failed to write /proc/self/setgroups: {}", e);
-        }
-        if let Err(e) = write_proc_file("/proc/self/uid_map", setup.uid_map.as_bytes()) {
-            anyhow::bail!("Failed to write /proc/self/uid_map: {}", e);
         }
         if let Err(e) = write_proc_file("/proc/self/gid_map", setup.gid_map.as_bytes()) {
             anyhow::bail!("Failed to write /proc/self/gid_map: {}", e);
@@ -510,13 +569,7 @@ fn mother_loop(mother_fd: RawFd) -> ! {
                     msg.payload[7],
                     msg.payload[8],
                 ]);
-                if pending_signals.len() >= MAX_PENDING_EXECS
-                    && !pending_signals.contains_key(&target_id)
-                    && let Some(&oldest_id) = pending_signals.keys().min()
-                {
-                    pending_signals.remove(&oldest_id);
-                }
-                pending_signals.insert(target_id, signo);
+                insert_pending_signal(&mut pending_signals, target_id, signo);
             }
             close_fds(&fds);
             continue;
@@ -927,7 +980,7 @@ fn wait_for_child_with_pidfd(
                     let signal = Signal::try_from(signo as i32).unwrap_or(Signal::SIGTERM);
                     let _ = kill(child, signal);
                 } else if let Some(id) = target_id {
-                    pending_signals.insert(id, signo);
+                    insert_pending_signal(pending_signals, id, signo);
                 }
                 close_fds(&fds);
             }
@@ -1101,6 +1154,34 @@ pub(super) fn spawn_mother_process_with_volumes(
             {
                 let _ = nix::unistd::close(lfd);
             }
+            // Convert all subid pipe OwnedFds to raw fds before duping onto
+            // MOTHER_SOCKET_FD (3) or MOTHER_DEVNULL_FD (4) so no OwnedFd can
+            // ever be dropped after its fd number is overwritten or closed.
+            let child_subid_sync =
+                subid_sync_pipes.map(|(ready_r, ready_w, done_r, done_w, _, _)| {
+                    let ready_r_fd = ready_r.into_raw_fd();
+                    let ready_w_fd = ready_w.into_raw_fd();
+                    let done_r_fd = done_r.into_raw_fd();
+                    let done_w_fd = done_w.into_raw_fd();
+                    let _ = nix::unistd::close(ready_r_fd);
+                    let _ = nix::unistd::close(done_w_fd);
+                    let relocate = |fd: RawFd| -> RawFd {
+                        if fd > MOTHER_DEVNULL_FD {
+                            fd
+                        } else {
+                            // SAFETY: F_DUPFD_CLOEXEC is async-signal-safe.
+                            let new_fd = unsafe {
+                                libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, MOTHER_DEVNULL_FD + 1)
+                            };
+                            if new_fd < 0 {
+                                kernel_rs::exit_raw(127);
+                            }
+                            let _ = nix::unistd::close(fd);
+                            new_fd
+                        }
+                    };
+                    (relocate(ready_w_fd), relocate(done_r_fd))
+                });
             if mother_fd != MOTHER_SOCKET_FD {
                 if kernel_rs::dup_cloexec(mother_fd, MOTHER_SOCKET_FD).is_err() {
                     kernel_rs::exit_raw(127);
@@ -1109,12 +1190,6 @@ pub(super) fn spawn_mother_process_with_volumes(
             } else {
                 let _ = kernel_rs::set_cloexec(MOTHER_SOCKET_FD);
             }
-            let child_subid_sync =
-                subid_sync_pipes.map(|(ready_r, ready_w, done_r, done_w, _, _)| {
-                    drop(ready_r);
-                    drop(done_w);
-                    (ready_w, done_r)
-                });
             if child_subid_sync.is_none() {
                 close_inherited_fds(MOTHER_SOCKET_FD);
             }
@@ -1140,10 +1215,10 @@ pub(super) fn spawn_mother_process_with_volumes(
                         &uid_map,
                         &gid_map,
                     ) {
-                        Ok(()) => b'O',
+                        Ok(outcome) => outcome.to_sync_byte(),
                         Err(e) => {
                             log::debug!(
-                                "warm mother: apply_newidmap failed for pid {}: {:#}; falling back to single-UID map",
+                                "warm mother: apply_newidmap validation failed for pid {}: {:#}; falling back to single-UID map",
                                 child,
                                 e
                             );
