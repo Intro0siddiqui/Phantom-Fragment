@@ -63,6 +63,18 @@ fn get_process_memory(pid: u32) -> Option<u64> {
     None
 }
 
+/// Compute the display label for a security layer given process liveness and
+/// whether the layer is configured on the fragment.
+fn security_layer_state(is_alive: bool, configured: bool) -> &'static str {
+    if is_alive && configured {
+        "Active"
+    } else if configured {
+        "Inactive (stopped)"
+    } else {
+        "Inactive"
+    }
+}
+
 pub fn exec(ctx: CommandContext, args: StatusArgs) -> Result<()> {
     let CommandContext { registry, .. } = ctx;
 
@@ -77,8 +89,9 @@ pub fn exec(ctx: CommandContext, args: StatusArgs) -> Result<()> {
     // Process State section
     println!("{}:", "Process State".cyan().bold());
 
+    let is_alive = fragment.pid.map(pid_exists).unwrap_or(false);
+
     if let Some(pid) = fragment.pid {
-        let is_alive = pid_exists(pid);
         let status_str = if is_alive { "Running" } else { "Stopped" };
         let status_colored = if is_alive {
             status_str.green()
@@ -117,24 +130,38 @@ pub fn exec(ctx: CommandContext, args: StatusArgs) -> Result<()> {
     // Security Layers section
     println!("{}:", "Security Layers".cyan().bold());
 
-    // Check security features (simplified - just show what's configured)
     let security_checks = vec![
         ("Namespace Isolation", fragment.mode != "direct"),
         ("Seccomp Filter", fragment.profile != "direct"),
-        ("Landlock", true), // Always enabled in sandbox/hardened
-        ("BPF-LSM", true),  // Assume active if available
+        ("Landlock", fragment.profile != "direct"),
+        ("BPF-LSM", fragment.profile != "direct"),
         ("Cgroups v2", fragment.memory_kb > 0),
     ];
 
-    for (name, active) in security_checks {
-        let icon = if active {
+    for (name, configured) in security_checks {
+        let status = security_layer_state(is_alive, configured);
+        let icon = if is_alive && configured {
             "✓".green()
+        } else if configured {
+            "○".dimmed()
         } else {
             "⚠".yellow()
         };
-        let status = if active { "Active" } else { "Inactive" };
         println!("  {} {}: {}", icon, name, status);
     }
 
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn dead_or_unassigned_pid_never_reports_active_security_layers() {
+        assert_eq!(security_layer_state(false, true), "Inactive (stopped)");
+        assert_eq!(security_layer_state(false, false), "Inactive");
+        assert_eq!(security_layer_state(true, true), "Active");
+        assert_eq!(security_layer_state(true, false), "Inactive");
+    }
 }

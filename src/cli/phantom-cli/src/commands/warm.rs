@@ -48,6 +48,9 @@ pub enum WarmCommands {
         /// Pool size for warm benchmark
         #[arg(long, default_value = "5")]
         size: usize,
+        /// Optional pool image name to benchmark (defaults to first responsive pool)
+        #[arg(long)]
+        image: Option<String>,
     },
     /// Start daemon supervision for a pool (auto-restart on crash)
     Supervise {
@@ -285,8 +288,12 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             println!("{} All fragment pools removed.", "✓".green().bold());
             Ok(())
         }
-        WarmCommands::Benchmark { iterations, size } => {
-            run_benchmark(iterations, size).await?;
+        WarmCommands::Benchmark {
+            iterations,
+            size,
+            image,
+        } => {
+            run_benchmark(iterations, size, image.as_deref()).await?;
             Ok(())
         }
         WarmCommands::Supervise { image } => {
@@ -479,8 +486,53 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
     }
 }
 
+/// Locate a responsive warm daemon socket among registered pools.
+///
+/// Filters out stale/dead pools whose daemons have exited instead of blindly
+/// picking `pools.first()`.
+fn find_live_pool_socket(
+    pools: &[crate::fragment_pool::FragmentPoolMeta],
+    preferred_image: Option<&str>,
+) -> Option<(crate::fragment_pool::FragmentPoolMeta, PathBuf)> {
+    for pool_meta in pools {
+        if let Some(img) = preferred_image
+            && pool_meta.image != img
+        {
+            continue;
+        }
+
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        if let Ok(pool) = FragmentPool::load(&pool_meta.image) {
+            let meta = pool.get_pool();
+            for &pid in meta.available_pids.iter().chain(meta.busy_pids.iter()) {
+                if is_process_alive(pid)
+                    && let Some(sock) = pool.socket_path_for_pid(pid)
+                    && !candidates.contains(&sock)
+                {
+                    candidates.push(sock);
+                }
+            }
+        }
+
+        let socket_path_file = pool_dir(&pool_meta.image).join("socket.path");
+        if let Ok(raw) = std::fs::read_to_string(&socket_path_file) {
+            let sock = PathBuf::from(raw.trim());
+            if !sock.as_os_str().is_empty() && !candidates.contains(&sock) {
+                candidates.push(sock);
+            }
+        }
+
+        for sock in candidates {
+            if sock.exists() && crate::daemon::ping_daemon(&sock).unwrap_or(false) {
+                return Some((pool_meta.clone(), sock));
+            }
+        }
+    }
+    None
+}
+
 /// Run warm vs cold start benchmark
-async fn run_benchmark(iterations: usize, _size: usize) -> Result<()> {
+async fn run_benchmark(iterations: usize, _size: usize, image: Option<&str>) -> Result<()> {
     if iterations == 0 {
         anyhow::bail!("--iterations must be at least 1");
     }
@@ -490,7 +542,7 @@ async fn run_benchmark(iterations: usize, _size: usize) -> Result<()> {
 
     println!(
         "
-{} Running baseline cold process benchmark ({} iterations)...
+{} Running baseline host /bin/true benchmark ({} iterations)...
 ",
         "→".yellow(),
         iterations
@@ -506,24 +558,111 @@ async fn run_benchmark(iterations: usize, _size: usize) -> Result<()> {
     println!("Host /bin/true average: {:.2}ms", cold_avg);
 
     let pools = FragmentPool::list().unwrap_or_default();
-    if let Some(pool_meta) = pools.first() {
+    let Some((pool_meta, socket_path)) = find_live_pool_socket(&pools, image) else {
+        if let Some(img) = image {
+            println!(
+                "
+{} No live warm daemon responding for image '{}'. Create one with `phantom warm create {} [size]`.",
+                "⚠".yellow(),
+                img,
+                img
+            );
+        } else if pools.is_empty() {
+            println!(
+                "
+{} No active warm pools found. Create one with `phantom warm create <image> [size]`.",
+                "ℹ".cyan()
+            );
+        } else {
+            println!(
+                "
+{} Found {} registered pool(s), but none have a live responding daemon. Recreate one with `phantom warm create <image> [size]`.",
+                "⚠".yellow(),
+                pools.len()
+            );
+        }
+        return Ok(());
+    };
+
+    println!(
+        "
+{} Benchmarking live warm pool '{}' ({} slots, socket {:?}) for {} iterations...",
+        "→".yellow(),
+        pool_meta.image,
+        pool_meta.pool_size,
+        socket_path,
+        iterations
+    );
+
+    let request = crate::daemon::ExecRequest {
+        command: "/bin/true".to_string(),
+        args: Vec::new(),
+        env: std::collections::HashMap::new(),
+        cwd: None,
+        hardware_profile: None,
+        session: None,
+        freeze_after: None,
+        detach: false,
+    };
+
+    let mut warm_total = 0.0;
+    let mut warm_min = f64::INFINITY;
+    let mut warm_max = 0.0_f64;
+    let mut succeeded = 0usize;
+    let mut last_error: Option<String> = None;
+
+    for _ in 0..iterations {
+        let start = Instant::now();
+        match crate::daemon::exec_in_daemon(&socket_path, &request) {
+            Ok(resp) if resp.exit_code == 0 && resp.error.is_none() => {
+                let elapsed_ms = start.elapsed().as_secs_f64() * 1000.0;
+                warm_total += elapsed_ms;
+                warm_min = warm_min.min(elapsed_ms);
+                warm_max = warm_max.max(elapsed_ms);
+                succeeded += 1;
+            }
+            Ok(resp) => {
+                last_error = Some(
+                    resp.error
+                        .unwrap_or_else(|| format!("exit code {}", resp.exit_code)),
+                );
+            }
+            Err(e) => {
+                last_error = Some(e.to_string());
+            }
+        }
+    }
+
+    if succeeded == 0 {
         println!(
-            "
-{} Active warm pool detected: '{}' ({} slots).",
-            "✓".green(),
-            pool_meta.image,
-            pool_meta.pool_size
-        );
-        println!(
-            "   Run `phantom run --warm {} /bin/true` in a loop to measure end-to-end warm latency.",
-            pool_meta.image
+            "{} Warm benchmark failed on all {} iterations: {}",
+            "⚠".yellow(),
+            iterations,
+            last_error.as_deref().unwrap_or("unknown error")
         );
     } else {
+        let warm_avg = warm_total / succeeded as f64;
         println!(
-            "
-{} No active warm pools found. Create one with `phantom warm create <image> [size]`.",
-            "ℹ".cyan()
+            "{} Warm '{}' /bin/true: avg {:.2}ms (min {:.2}ms, max {:.2}ms, {}/{} ok)",
+            "✓".green(),
+            pool_meta.image,
+            warm_avg,
+            warm_min,
+            warm_max,
+            succeeded,
+            iterations
         );
+        if cold_avg > 0.0 {
+            println!(
+                "  Ratio vs host /bin/true: {:.2}x",
+                warm_avg / cold_avg
+            );
+        }
+        if succeeded < iterations
+            && let Some(err) = last_error
+        {
+            println!("  {} Last failure: {}", "⚠".yellow(), err);
+        }
     }
 
     Ok(())
@@ -637,4 +776,30 @@ pub(crate) fn start_daemon_in_rootfs(
     }
 
     Ok(daemon_pid)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::fragment_pool::FragmentPoolMeta;
+    use std::collections::HashMap;
+
+    #[test]
+    fn find_live_pool_socket_ignores_stale_pools() {
+        let stale = FragmentPoolMeta {
+            image: "stale-nonexistent-pool-test".to_string(),
+            rootfs_path: "/nonexistent/rootfs".to_string(),
+            pool_size: 1,
+            available_pids: vec![999_999],
+            busy_pids: vec![],
+            created_at: 0,
+            last_used: 0,
+            zygote_enabled: false,
+            profile: Some("sandbox".to_string()),
+            busy_leases: HashMap::new(),
+            sessions: HashMap::new(),
+            max_sessions: 16,
+        };
+        assert!(find_live_pool_socket(&[stale], None).is_none());
+    }
 }
