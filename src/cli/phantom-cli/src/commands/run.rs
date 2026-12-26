@@ -181,6 +181,9 @@ fn validate_warm_flags(args: &RunArgs) -> anyhow::Result<()> {
     if args.user.is_some() {
         anyhow::bail!("--user is not supported with --warm; re-run without --warm");
     }
+    if args.subuid {
+        anyhow::bail!("--subuid is not supported with --warm; re-run without --warm");
+    }
     Ok(())
 }
 
@@ -240,6 +243,10 @@ pub struct RunArgs {
     /// Override the image ENTRYPOINT (empty string clears it)
     #[arg(long = "entrypoint")]
     pub entrypoint: Option<String>,
+
+    /// Enable rootless multi-UID/GID mapping via /etc/subuid and newuidmap
+    #[arg(long)]
+    pub subuid: bool,
 
     /// Run as true root (requires sudo)
     #[arg(short = 'r', long)]
@@ -346,6 +353,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         workdir: cli_workdir,
         user: cli_user,
         entrypoint: entrypoint_override,
+        subuid,
         root,
         upper_size,
         memory,
@@ -842,6 +850,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             ),
             cap_add_mask,
             workdir: effective_workdir,
+            use_subid: subuid || effective_user.is_some(),
         };
         ui::info("Engine:", "native");
         let exit_code = match crate::engine::native::execute(&spec) {

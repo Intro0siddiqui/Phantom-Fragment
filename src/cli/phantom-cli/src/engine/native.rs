@@ -101,6 +101,8 @@ pub(crate) struct NativeSpec {
     pub(crate) cap_add_mask: u64,
     /// Optional working directory inside the image rootfs (`-w` / OCI `WorkingDir`).
     pub(crate) workdir: Option<String>,
+    /// Enable multi-UID/GID mapping via `/etc/subuid` + `newuidmap`/`newgidmap`.
+    pub(crate) use_subid: bool,
 }
 
 /// Why the native engine could not run the command.
@@ -378,7 +380,7 @@ pub(crate) fn execute(spec: &NativeSpec) -> std::result::Result<i32, NativeFailu
 
     let command = Command::new(spec)?;
 
-    let subid_pair = if !spec.privileged_root {
+    let subid_pair = if !spec.privileged_root && spec.use_subid {
         crate::subid::resolve_subid_pair(host_uid, host_gid)
     } else {
         None

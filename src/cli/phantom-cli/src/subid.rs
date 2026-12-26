@@ -4,7 +4,7 @@ use anyhow::{Context, Result, bail};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Child, Command, Stdio};
 
 const NEWUIDMAP_BIN: &str = "/usr/bin/newuidmap";
 const NEWGIDMAP_BIN: &str = "/usr/bin/newgidmap";
@@ -259,11 +259,20 @@ pub fn resolve_subid_pair(host_uid: u32, host_gid: u32) -> Option<(SubIdMapping,
     ))
 }
 
-fn run_idmap_helper(binary: &str, args: &[String]) -> Result<()> {
-    let output = Command::new(binary)
+fn spawn_idmap_helper(binary: &str, args: &[String]) -> Result<Child> {
+    Command::new(binary)
         .args(args)
-        .output()
-        .with_context(|| format!("failed to execute {}", binary))?;
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped())
+        .spawn()
+        .with_context(|| format!("failed to spawn {}", binary))
+}
+
+fn finish_idmap_helper(binary: &str, child: Child) -> Result<()> {
+    let output = child
+        .wait_with_output()
+        .with_context(|| format!("failed to wait for {}", binary))?;
 
     if !output.status.success() {
         let stderr = String::from_utf8_lossy(&output.stderr);
@@ -278,7 +287,7 @@ fn run_idmap_helper(binary: &str, args: &[String]) -> Result<()> {
     Ok(())
 }
 
-/// Applies UID and GID mappings to `pid` using `/usr/bin/newuidmap` and `/usr/bin/newgidmap`.
+/// Applies UID and GID mappings to `pid` concurrently using `/usr/bin/newuidmap` and `/usr/bin/newgidmap`.
 pub fn apply_newidmap(
     pid: u32,
     inside_uid: u32,
@@ -289,8 +298,19 @@ pub fn apply_newidmap(
     let uid_args = build_newidmap_args(pid, inside_uid, uid_map)?;
     let gid_args = build_newidmap_args(pid, inside_gid, gid_map)?;
 
-    run_idmap_helper(NEWUIDMAP_BIN, &uid_args)?;
-    run_idmap_helper(NEWGIDMAP_BIN, &gid_args)?;
+    let uid_child = spawn_idmap_helper(NEWUIDMAP_BIN, &uid_args)?;
+    let gid_child = match spawn_idmap_helper(NEWGIDMAP_BIN, &gid_args) {
+        Ok(child) => child,
+        Err(err) => {
+            let _ = finish_idmap_helper(NEWUIDMAP_BIN, uid_child);
+            return Err(err);
+        }
+    };
+
+    let uid_res = finish_idmap_helper(NEWUIDMAP_BIN, uid_child);
+    let gid_res = finish_idmap_helper(NEWGIDMAP_BIN, gid_child);
+    uid_res?;
+    gid_res?;
 
     Ok(())
 }
