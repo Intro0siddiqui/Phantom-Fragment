@@ -11,6 +11,12 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 ## [Unreleased]
 
 ### Added
+- **OCI runtime parity, service ports, init-agnostic supervision, and image pruning** (`0c0b215`, 2026-12-26):
+  - Persisted full OCI image runtime config (`Entrypoint`, `Cmd`, `Env`, `WorkingDir`, `User`, `ExposedPorts`) to `phantom-config.json` on `phantom pull`, and added `-e/--env`, `--env-file`, `-w/--workdir`, `-u/--user`, and `--entrypoint` to `phantom run` (`--workdir`, `--user`, and `--entrypoint` fail closed with `--warm`; reserved wire-carrier keys stripped).
+  - Added `-e/--env`, `--env-file`, and `-p/--publish` to `phantom session create` (alongside `-P/--profile`), wired through the daemon-side `PHANTOM_PORTS` carrier.
+  - Enabled `[services.*]` `ports = [...]` in `phantom services` (requires `network = true`) with stack-wide cross-service host port collision validation (including `0.0.0.0` vs `127.0.0.1` wildcard checks).
+  - Added init-agnostic supervision (`supervision.rs`, `#![deny(unsafe_code)]`) with `phantom services up --foreground`, `--supervised`, `--ready-fd <FD>` (must be `>= 3`), and `--stop-timeout <SECS>` (default `10`), `phantom services status --check`, `phantom services logs [service] [-n/--tail] [--follow] [-t/--timestamps]`, `PHANTOM_STATE_DIR`/`PHANTOM_RUNTIME_DIR` overrides, and best-effort `NOTIFY_SOCKET` (`READY=1`/`STOPPING=1`) without `libsystemd`.
+  - Added symlink-safe `phantom images --remove <IMAGE>`, `phantom images --prune`, top-level `phantom rmi <IMAGE>`, and UTC ISO-8601 timestamps on `volume inspect`.
 - **Rootless-safe `--cap-add` and `cap_add = [...]`** (2026-12-25):
   - Added safe-Rust capability parser/validator in `capabilities-rs` (`cap_spec.rs`, `#![deny(unsafe_code)]`) normalizing case and optional `CAP_` prefix, rejecting `ALL`, unknown names, empty strings, NUL bytes, and host-dangerous capabilities (`CAP_SYS_ADMIN`, `CAP_SYS_MODULE`, `CAP_SYS_RAWIO`, `CAP_SYS_BOOT`, `CAP_SYS_TIME`, `CAP_BPF`, `CAP_PERFMON`, `CAP_MAC_ADMIN`, `CAP_MAC_OVERRIDE`, `CAP_SYSLOG`) while preserving `PR_SET_NO_NEW_PRIVS`, Seccomp, and Landlock.
   - Added `phantom_drop_caps_except` in `kernel-rs` (`kernel.zig` + safe Rust wrapper) to retain only requested capabilities across bounding/effective/permitted/inheritable/ambient sets (best-effort ambient raise) while dropping all others.
