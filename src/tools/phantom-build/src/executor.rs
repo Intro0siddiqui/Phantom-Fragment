@@ -1051,6 +1051,14 @@ impl BuildExecutor {
             log::warn!("Failed to save image config: {}", e);
         }
 
+        // The build rootfs is seeded from the base image, including its
+        // `.phantom-stamp`, which names the *base* image. Installing the
+        // built tree under a new tag would leave a mismatched stamp that
+        // the puller's cache validation rejects (deleting the built
+        // rootfs on first run). A missing stamp is accepted as a legacy
+        // unstamped tree, so drop the inherited one.
+        let _ = std::fs::remove_file(self.context.build_rootfs.join(".phantom-stamp"));
+
         // Save cache metadata
         if self.context.enable_cache {
             let cache_metadata = self.context.cache_dir.join("metadata.json");

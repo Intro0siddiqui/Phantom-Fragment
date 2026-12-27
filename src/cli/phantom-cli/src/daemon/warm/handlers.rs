@@ -620,15 +620,33 @@ fn execute_command(
     let chroot_cwd = validate_and_translate_cwd(&state.config, request.cwd.as_deref())?;
     validate_command_in_rootfs(&state.config, &request.command)?;
 
-    // O(1) exclusive checkout; empty queue signals clean cold-start fallback.
-    let mother = state.mother_pool.checkout().ok_or_else(|| {
-        anyhow::anyhow!(
-            "{} no ready mother in pool '{}' (target={})",
-            POOL_BUSY_MARKER,
-            state.config.mother_name,
-            state.mother_pool.target_size
-        )
-    })?;
+    // Checkout is normally O(1) and non-blocking, but a replenishing
+    // mother is only milliseconds away during bursts. Wait briefly
+    // (driving replenishment) before signalling busy, so concurrent
+    // clients queue on the pool instead of failing instantly; genuine
+    // overload still falls through to the cold-start marker below.
+    let mother = {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+        loop {
+            if let Some(m) = state.mother_pool.checkout() {
+                break m;
+            }
+            if std::time::Instant::now() >= deadline
+                || !state.running.load(std::sync::atomic::Ordering::SeqCst)
+            {
+                anyhow::bail!(
+                    "{} no ready mother in pool '{}' (target={})",
+                    POOL_BUSY_MARKER,
+                    state.config.mother_name,
+                    state.mother_pool.target_size
+                );
+            }
+            state
+                .mother_pool
+                .schedule_replenish(&state.config, state.daemon_id);
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    };
     let guard = CheckedOutMother {
         pool: &state.mother_pool,
         handle: Some(mother),

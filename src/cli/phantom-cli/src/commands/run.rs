@@ -776,7 +776,9 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
 
         // Per-fragment writable layer: a size-capped tmpfs stacked over the
         // shared read-only image. The guard removes the (empty) directory when
-        // the run ends.
+        // the run ends. First sweep layers leaked by SIGKILLed runs, whose
+        // guards never got to drop.
+        crate::layer::sweep_stale_run_layers(&paths.layers());
         let layer_paths = crate::layer::prepare(
             crate::layer::run_layer_dir(&paths.layers()),
             rootfs_path.clone(),
@@ -948,7 +950,24 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         }
 
         match engine.spawn(mode, &cmd_str, hardware.as_ref(), security_policy.as_ref()) {
-            Ok(outcome) => ui::success_with_prefix("✓", &format!("Executed ({})", outcome)),
+            Ok(outcome) => {
+                ui::success_with_prefix("✓", &format!("Executed ({})", outcome));
+                // Host-command `run` is synchronous from the caller's point
+                // of view: wait for the child and propagate its exit code
+                // instead of detaching and masking failures with exit 0.
+                let code = match outcome {
+                    execution_rs::SpawnOutcome::Completed(code) => code,
+                    execution_rs::SpawnOutcome::Pid(pid) => engine
+                        .wait_child(pid, true)
+                        .ok()
+                        .flatten()
+                        .filter(|c| *c >= 0)
+                        .unwrap_or(1),
+                };
+                if code != 0 {
+                    std::process::exit(code);
+                }
+            }
             Err(e) => {
                 ui::error_with_prefix("✗ Error:", &format!("Execution failed: {:?}", e));
                 std::process::exit(1);

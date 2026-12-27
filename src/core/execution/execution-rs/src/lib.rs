@@ -755,12 +755,17 @@ impl AdaptiveEngine {
                     log::info!("✅ Network namespace created for {:?} mode", mode);
                 }
                 None => {
-                    return Err(PhantomError::Internal(format!(
-                        "Failed to create network namespace for {:?} mode (requires CAP_SYS_ADMIN)",
+                    // Creating a netns needs CAP_SYS_ADMIN in the current
+                    // user namespace. On an unprivileged host (no userns
+                    // around the host fork-exec path) that fails EPERM;
+                    // degrade gracefully like the cgroup/capability paths
+                    // instead of aborting the command before exec.
+                    log::warn!(
+                        "Failed to create network namespace for {:?} mode (requires CAP_SYS_ADMIN); continuing with host network namespace",
                         mode
-                    )));
+                    );
                 }
-            }
+            };
         }
 
         Ok(())

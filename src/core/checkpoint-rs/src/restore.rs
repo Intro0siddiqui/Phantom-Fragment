@@ -1057,8 +1057,18 @@ fn restore_in_child(
             let orig_rax_i = r.orig_rax as i64;
             let rax_i = r.rax as i64;
             if orig_rax_i >= 0 && crate::ptrace::is_erestart(rax_i) {
-                r.orig_rax = u64::MAX;
-                r.rax = (-libc::EINTR as i64) as u64;
+                // The interrupted syscall never completed; the kernel
+                // would restart it by rewinding RIP to the `syscall`
+                // instruction (captured RIP points just past it, with
+                // rcx holding the same return address) and re-executing
+                // with rax = syscall number. Doing the same here keeps
+                // e.g. nanosleep sleeping (restarted in full) instead of
+                // surfacing a synthetic -EINTR that musl/busybox sleep
+                // treats as completion. Signal-without-SA_RESTART cases
+                // lose their EINTR, which is preferable to the process
+                // silently exiting on restore.
+                r.rip = r.rip.wrapping_sub(2);
+                r.rax = r.orig_rax;
             }
         };
         let mut regs = snap.regs;

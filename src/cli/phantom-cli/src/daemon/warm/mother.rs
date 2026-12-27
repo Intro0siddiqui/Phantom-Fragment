@@ -295,12 +295,24 @@ fn prepare_namespaces(setup: &MotherSetup, subid_sync: Option<(RawFd, RawFd)>) -
     .map_err(|e| anyhow::anyhow!("Failed to open /dev/null: {}", e))?;
     if null_fd.as_raw_fd() == MOTHER_DEVNULL_FD {
         let _ = null_fd.into_raw_fd();
-    } else if let Err(errno) = kernel_rs::dup_cloexec(null_fd.as_raw_fd(), MOTHER_DEVNULL_FD) {
-        anyhow::bail!(
-            "Failed to move /dev/null to fd {}: errno {}",
-            MOTHER_DEVNULL_FD,
-            errno
-        );
+    } else {
+        match kernel_rs::dup_cloexec(null_fd.as_raw_fd(), MOTHER_DEVNULL_FD) {
+            Ok(()) => {
+                // Close the original descriptor through its OwnedFd
+                // *now*: `close_inherited_fds` below closes every fd
+                // above MOTHER_DEVNULL_FD behind Rust's back, and
+                // dropping an already-closed OwnedFd afterwards trips
+                // std's IO-safety abort.
+                drop(null_fd);
+            }
+            Err(errno) => {
+                anyhow::bail!(
+                    "Failed to move /dev/null to fd {}: errno {}",
+                    MOTHER_DEVNULL_FD,
+                    errno
+                );
+            }
+        }
     }
 
     // Join the cgroup the parent created. The path is precomputed so the

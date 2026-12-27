@@ -461,7 +461,16 @@ impl SessionStore {
 
             let is_checkpointed = meta.state == SessionState::Checkpointed
                 && meta.checkpoint_dir.as_ref().is_some_and(|d| d.exists());
-            if is_checkpointed || session_is_alive(&meta) {
+            // A restartable session whose process just exited sits in
+            // supervisor backoff with a dead pid until the daemon relay
+            // respawns it. Reaping its record here would delete the JSON
+            // the relay then reads to decide on respawn, permanently
+            // vanishing the session; while the daemon is reachable the
+            // relay loop owns the respawn/give-up decision.
+            let restart_pending = meta.restart_policy != crate::healthcheck::RestartPolicy::No
+                && !meta.stop_requested
+                && crate::daemon::ping_daemon(&meta.socket).unwrap_or(false);
+            if is_checkpointed || restart_pending || session_is_alive(&meta) {
                 live.push(meta);
             } else {
                 // Dead record: reap file and lock

@@ -185,6 +185,35 @@ pub fn run_layer_dir(base: &Path) -> PathBuf {
     base.join(format!("run-{}-{}", std::process::id(), nanos))
 }
 
+/// Remove `run-<pid>-<nanos>` layer directories whose owning CLI pid is
+/// gone. A cold run killed with SIGKILL cannot run `LayerGuard`'s Drop, so
+/// its layer leaks; the next run sweeps dirs owned by dead pids. A live or
+/// reused pid is never touched.
+pub fn sweep_stale_run_layers(base: &Path) {
+    let Ok(entries) = fs::read_dir(base) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name();
+        let Some(rest) = name
+            .to_string_lossy()
+            .strip_prefix("run-")
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        let Some((pid_str, _)) = rest.split_once('-') else {
+            continue;
+        };
+        let Ok(pid) = pid_str.parse::<u32>() else {
+            continue;
+        };
+        if pid != std::process::id() && !crate::healthcheck::is_pid_alive(pid) {
+            remove(&entry.path());
+        }
+    }
+}
+
 /// Removes a layer tree when it goes out of scope.
 pub struct LayerGuard {
     pub paths: LayerPaths,
@@ -441,5 +470,28 @@ mod tests {
         assert!(a.ends_with("layers/session-alpha"));
         assert_eq!(r.parent(), Some(Path::new("/layers")));
         assert!(r.file_name().unwrap().to_string_lossy().starts_with("run-"));
+    }
+
+    #[test]
+    fn sweep_removes_only_dead_pid_run_layers() {
+        let dir = std::env::temp_dir().join(format!("phantom-layer-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        // Dead pid (far above pid_max on any sane host): swept.
+        let dead = dir.join("run-99999999-1");
+        fs::create_dir_all(&dead).unwrap();
+        // Own pid: never swept.
+        let alive = dir.join(format!("run-{}-1", std::process::id()));
+        fs::create_dir_all(&alive).unwrap();
+        // Non-run dirs: untouched.
+        let other = dir.join("session-keep");
+        fs::create_dir_all(&other).unwrap();
+
+        sweep_stale_run_layers(&dir);
+
+        assert!(!dead.exists());
+        assert!(alive.exists());
+        assert!(other.exists());
+        let _ = fs::remove_dir_all(&dir);
     }
 }

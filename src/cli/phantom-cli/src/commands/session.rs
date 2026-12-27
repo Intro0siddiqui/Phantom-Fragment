@@ -680,6 +680,52 @@ pub fn checkpoint(
     Ok(())
 }
 
+/// Rewrite file-backed VMA paths that were recorded against the session
+/// overlay's `merged` view (only mounted inside the checkpointed
+/// process's namespace, so the path does not exist host-side at restore
+/// time) to real host paths: the restored session upper first, then the
+/// image rootfs lower. Without this, `restore_in_child` fails opening
+/// e.g. `<layers>/session-<name>/merged/bin/busybox` with ENOENT.
+fn rewrite_merged_backing_paths(
+    ckpt_dir: &std::path::Path,
+    session_layer: &std::path::Path,
+    image_rootfs: Option<&std::path::Path>,
+) -> Result<()> {
+    let proc_path = ckpt_dir.join(checkpoint_rs::bundle::PROC_FILE);
+    let Ok(raw) = std::fs::read_to_string(&proc_path) else {
+        return Ok(());
+    };
+    let mut doc: serde_json::Value =
+        serde_json::from_str(&raw).context("parse checkpoint proc.json for backing rewrite")?;
+    let merged_prefix = format!("{}/", session_layer.join("merged").display());
+    let Some(paths) = doc.get_mut("vma_paths").and_then(|v| v.as_array_mut()) else {
+        return Ok(());
+    };
+    let mut changed = false;
+    for p in paths.iter_mut() {
+        let Some(s) = p.as_str() else { continue };
+        let Some(rel) = s.strip_prefix(&merged_prefix) else {
+            continue;
+        };
+        let upper_cand = session_layer.join("upper").join(rel);
+        let lower_cand = image_rootfs.map(|r| r.join(rel));
+        let cand = if upper_cand.exists() {
+            Some(upper_cand)
+        } else {
+            lower_cand.filter(|c| c.exists())
+        };
+        if let Some(cand) = cand {
+            *p = serde_json::Value::String(cand.to_string_lossy().into_owned());
+            changed = true;
+        }
+    }
+    if changed {
+        std::fs::write(&proc_path, serde_json::to_string_pretty(&doc)?)
+            .context("write rewritten checkpoint proc.json")?;
+    }
+    Ok(())
+}
+
 pub fn restore(
     name: &str,
     use_user_pid_ns: bool,
@@ -733,13 +779,23 @@ pub fn restore(
     }
 
     // Restore the session's overlay upper layer if a snapshot was saved.
+    let session_layer = crate::layer::session_layer_dir(&paths.layers(), name);
     let saved_upper = ckpt_dir.join("upper");
     if saved_upper.exists() {
-        let session_layer = crate::layer::session_layer_dir(&paths.layers(), name);
         let upper_dst = session_layer.join("upper");
         copy_dir_recursive(&saved_upper, &upper_dst)
             .context("restore session overlay upper layer")?;
     }
+
+    // Backing-file VMAs were recorded against the unmounted merged view;
+    // point them at the restored upper / image rootfs before restoring.
+    let image_rootfs = meta_opt.as_ref().map(|m| {
+        paths
+            .rootfs()
+            .join(m.image.replace(':', "-").replace('/', "_"))
+    });
+    rewrite_merged_backing_paths(&ckpt_dir, &session_layer, image_rootfs.as_deref())
+        .context("rewrite checkpoint backing paths")?;
 
     let allocate_pty = meta_opt.as_ref().is_none_or(|m| m.pty);
     let relay_sock = crate::daemon::relay::relay_socket_path(store.dir(), name);
