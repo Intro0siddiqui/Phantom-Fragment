@@ -99,6 +99,12 @@ opt-level = 3
 [profile.release.package.checkpoint-rs]
 opt-level = 3
 
+# The phantom binary crate (CLI dispatch and sandbox setup on the
+# cold/warm execution path) builds at opt-level 3; everything else
+# stays at opt-z for size. Measured: -8% cold vs all-z, +57% binary size.
+[profile.release.package.phantom]
+opt-level = 3
+
 [profile.dev]
 opt-level = 0
 debug = 0
