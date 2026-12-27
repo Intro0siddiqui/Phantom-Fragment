@@ -915,7 +915,7 @@ fn stream_daemon_session_logs(
     Ok(())
 }
 
-fn fetch_daemon_session_logs(
+pub(crate) fn fetch_daemon_session_logs(
     socket_path: &Path,
     session_name: &str,
     lines_to_show: usize,

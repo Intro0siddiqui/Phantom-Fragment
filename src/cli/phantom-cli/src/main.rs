@@ -328,7 +328,7 @@ fn run_cli() -> anyhow::Result<()> {
                 Commands::Inspect(args) => commands::inspect::exec(ctx, args)?,
                 Commands::Update(args) => commands::update::exec(ctx, args)?,
                 Commands::Restart(args) => commands::restart::exec(ctx, args)?,
-                Commands::Monitor(args) => commands::monitor::exec(ctx, args)?,
+                Commands::Monitor(args) => block_on(commands::monitor::exec(ctx, args))??,
                 Commands::Benchmark(args) => commands::benchmark::exec(ctx, args)?,
                 Commands::Volume { command } => block_on(commands::volume::exec(ctx, command))??,
                 Commands::Security { command } => {

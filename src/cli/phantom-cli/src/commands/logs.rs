@@ -3,11 +3,12 @@ use colored::*;
 use tokio_stream::StreamExt;
 
 use crate::commands::CommandContext;
-use crate::io_utils::{follow_file, get_log_path, read_file_lines, strip_timestamp, tail_file};
+use crate::io_utils::{follow_file_from, get_log_path, strip_timestamp, tail_file};
+use crate::session::{SessionStore, session_is_alive};
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct LogsArgs {
-    #[arg(help = "Fragment name")]
+    #[arg(help = "Fragment or session name")]
     pub name: String,
 
     #[arg(short = 'n', long, help = "Number of lines to show from the end")]
@@ -22,10 +23,47 @@ pub struct LogsArgs {
 
 pub async fn exec(_ctx: CommandContext<'_>, args: LogsArgs) -> Result<()> {
     let log_path = get_log_path(&args.name);
+    let lines_to_show = args.tail.unwrap_or(50);
 
     if !log_path.exists() {
+        let store = SessionStore::new();
+        if let Some(meta) = store.load(&args.name)? {
+            if !session_is_alive(&meta) {
+                anyhow::bail!(
+                    "Session '{}' is not running (state: {}) and has no saved log file",
+                    args.name,
+                    meta.state
+                );
+            }
+            if args.follow {
+                println!(
+                    "{} Following live session logs for '{}' (Ctrl+C to exit)",
+                    "→".yellow(),
+                    args.name.cyan().bold()
+                );
+                println!("{}", "─".repeat(80).dimmed());
+            } else {
+                println!("Logs for session '{}'", args.name.cyan().bold());
+                println!("{}", "─".repeat(80).dimmed());
+            }
+            let socket = meta.socket.clone();
+            let name = args.name.clone();
+            let follow = args.follow;
+            return tokio::task::spawn_blocking(move || {
+                crate::commands::services::fetch_daemon_session_logs(
+                    &socket,
+                    &name,
+                    lines_to_show,
+                    follow,
+                    "",
+                )
+            })
+            .await
+            .context("session log task panicked")?;
+        }
+
         anyhow::bail!(
-            "No logs found for fragment '{}'\n  Logs may not be enabled for this fragment",
+            "No logs found for fragment or session '{}'\n  Logs may not be enabled for this fragment",
             args.name
         );
     }
@@ -38,7 +76,8 @@ pub async fn exec(_ctx: CommandContext<'_>, args: LogsArgs) -> Result<()> {
         );
         println!("{}", "─".repeat(80).dimmed());
 
-        let lines = read_file_lines(log_path.clone()).context("Failed to read logs")?;
+        let start_offset = std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0);
+        let lines = tail_file(log_path.clone(), lines_to_show).context("Failed to read logs")?;
 
         for line in lines {
             if args.timestamps {
@@ -48,7 +87,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: LogsArgs) -> Result<()> {
             }
         }
 
-        let mut stream = follow_file(log_path)
+        let mut stream = follow_file_from(log_path, start_offset)
             .await
             .context("Failed to follow logs")?;
         while let Some(line_result) = stream.next().await {
@@ -60,7 +99,6 @@ pub async fn exec(_ctx: CommandContext<'_>, args: LogsArgs) -> Result<()> {
             }
         }
     } else {
-        let lines_to_show = args.tail.unwrap_or(50);
         let lines = tail_file(log_path, lines_to_show).context("Failed to read logs")?;
 
         println!("Logs for fragment '{}'", args.name.cyan().bold());

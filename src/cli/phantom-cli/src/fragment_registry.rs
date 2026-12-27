@@ -199,6 +199,28 @@ impl FragmentRegistry {
         }
     }
 
+    /// Update persisted memory/CPU resource limits for a fragment.
+    pub fn update_resources(
+        &mut self,
+        name: &str,
+        memory_kb: Option<u64>,
+        cpu_count: Option<u32>,
+    ) -> Result<()> {
+        let _lock = RegistryLock::acquire(&self.lock_path())?;
+        self.reload_locked()?;
+        if let Some(fragment) = self.fragments.get_mut(name) {
+            if let Some(mem) = memory_kb {
+                fragment.memory_kb = mem;
+            }
+            if let Some(cpus) = cpu_count {
+                fragment.cpu_count = Some(cpus);
+            }
+            self.save_locked()
+        } else {
+            anyhow::bail!("Fragment not found: {}", name)
+        }
+    }
+
     /// Remove a fragment from the registry
     pub fn remove(&mut self, name: &str) -> Result<()> {
         let _lock = RegistryLock::acquire(&self.lock_path())?;

@@ -104,23 +104,10 @@ pub fn tail_file(path: PathBuf, n: usize) -> anyhow::Result<Vec<String>> {
     Ok(ring.into_iter().collect())
 }
 
-pub fn read_file_lines(path: PathBuf) -> anyhow::Result<Vec<String>> {
-    let file = File::open(path)?;
-    let reader = BufReader::new(file);
-    Ok(reader.lines().map_while(Result::ok).collect())
-}
-
 pub fn get_log_path(name: &str) -> PathBuf {
     use crate::config::PhantomPaths;
     let paths = PhantomPaths::new();
     paths.logs().join(format!("{}.log", name.replace('/', "-")))
-}
-
-pub async fn follow_file(
-    path: PathBuf,
-) -> anyhow::Result<impl tokio_stream::Stream<Item = std::io::Result<String>>> {
-    let start_offset = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
-    follow_file_from(path, start_offset).await
 }
 
 pub async fn follow_file_from(
