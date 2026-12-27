@@ -740,12 +740,33 @@ fn status(file: &Path, project_arg: Option<&str>, check: bool) -> Result<()> {
     Ok(())
 }
 
-fn fetch_daemon_session_logs(
+/// Extract all newline-terminated lines from `pending`, stripping any trailing
+/// `\r` (PTY CRLF) and leaving any incomplete trailing bytes in `pending`.
+fn drain_complete_lines(pending: &mut Vec<u8>) -> Vec<String> {
+    let mut lines = Vec::new();
+    while let Some(pos) = pending.iter().position(|&b| b == b'\n') {
+        let mut raw: Vec<u8> = pending.drain(..=pos).collect();
+        if raw.last() == Some(&b'\n') {
+            raw.pop();
+        }
+        if raw.last() == Some(&b'\r') {
+            raw.pop();
+        }
+        lines.push(String::from_utf8_lossy(&raw).into_owned());
+    }
+    lines
+}
+
+/// Attach to a live warm daemon session, emit its buffered tail lines, and
+/// optionally stream subsequent output line-by-line until EOF or `shutdown`.
+fn stream_daemon_session_logs(
     socket_path: &Path,
     session_name: &str,
     lines_to_show: usize,
     follow: bool,
     prefix: &str,
+    shutdown: Option<&AtomicBool>,
+    mut emit_line: impl FnMut(String) -> bool,
 ) -> Result<()> {
     use std::collections::VecDeque;
     use std::io::{Read, Write};
@@ -794,6 +815,9 @@ fn fetch_daemon_session_logs(
     let mut buf = [0u8; 4096];
     let drain_deadline = Instant::now() + Duration::from_secs(1);
     while initial.len() < MAX_INITIAL_BYTES && Instant::now() < drain_deadline {
+        if shutdown.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            return Ok(());
+        }
         match relay.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => initial.extend_from_slice(&buf[..n]),
@@ -817,7 +841,9 @@ fn fetch_daemon_session_logs(
             ring.push_back(line);
         }
         for line in ring {
-            println!("{}{}", prefix, line);
+            if !emit_line(format!("{}{}", prefix, line)) {
+                return Ok(());
+            }
         }
     }
 
@@ -826,8 +852,14 @@ fn fetch_daemon_session_logs(
     }
 
     let _ = relay.set_read_timeout(None);
+    let raw_passthrough = prefix.is_empty() && shutdown.is_none();
     let mut stdout = std::io::stdout();
+    let mut pending = Vec::new();
+
     loop {
+        if shutdown.is_some_and(|s| s.load(Ordering::Relaxed)) {
+            break;
+        }
         use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
         let (ctrl_ev, relay_ev) = {
             let mut pfds = [
@@ -851,13 +883,154 @@ fn fetch_daemon_session_logs(
             match relay.read(&mut buf) {
                 Ok(0) => break,
                 Ok(n) => {
-                    let _ = stdout.write_all(&buf[..n]);
-                    let _ = stdout.flush();
+                    if raw_passthrough {
+                        let _ = stdout.write_all(&buf[..n]);
+                        let _ = stdout.flush();
+                    } else {
+                        pending.extend_from_slice(&buf[..n]);
+                        for line in drain_complete_lines(&mut pending) {
+                            if !emit_line(format!("{}{}", prefix, line)) {
+                                return Ok(());
+                            }
+                        }
+                    }
                 }
                 Err(_) => break,
             }
         } else if relay_ev.contains(PollFlags::POLLHUP) {
             break;
+        }
+    }
+
+    if !raw_passthrough && !pending.is_empty() {
+        while pending.last() == Some(&b'\r') {
+            pending.pop();
+        }
+        if !pending.is_empty() {
+            let tail = String::from_utf8_lossy(&pending);
+            let _ = emit_line(format!("{}{}", prefix, tail));
+        }
+    }
+
+    Ok(())
+}
+
+fn fetch_daemon_session_logs(
+    socket_path: &Path,
+    session_name: &str,
+    lines_to_show: usize,
+    follow: bool,
+    prefix: &str,
+) -> Result<()> {
+    stream_daemon_session_logs(
+        socket_path,
+        session_name,
+        lines_to_show,
+        follow,
+        prefix,
+        None,
+        |line| {
+            println!("{}", line);
+            true
+        },
+    )
+}
+
+enum FollowSource {
+    File {
+        log_path: PathBuf,
+        start_offset: u64,
+        prefix: String,
+        timestamps: bool,
+    },
+    DaemonSession {
+        socket: PathBuf,
+        session_name: String,
+        service_name: String,
+        lines_to_show: usize,
+        prefix: String,
+    },
+}
+
+/// Multiplex live log lines from multiple file-backed and daemon-session-backed
+/// services over a single bounded channel so stdout lines never interleave.
+async fn follow_log_sources(
+    sources: Vec<FollowSource>,
+    shutdown: Arc<AtomicBool>,
+    mut emit_line: impl FnMut(String),
+) -> Result<()> {
+    let (tx, mut rx) = tokio::sync::mpsc::channel::<String>(256);
+
+    for source in sources {
+        let tx = tx.clone();
+        let shutdown_worker = Arc::clone(&shutdown);
+        match source {
+            FollowSource::File {
+                log_path,
+                start_offset,
+                prefix,
+                timestamps,
+            } => {
+                tokio::spawn(async move {
+                    let Ok(mut stream) = follow_file_from(log_path, start_offset).await else {
+                        return;
+                    };
+                    loop {
+                        if shutdown_worker.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        match tokio::time::timeout(Duration::from_millis(200), stream.next()).await
+                        {
+                            Ok(Some(Ok(line))) => {
+                                let rendered = if timestamps {
+                                    line
+                                } else {
+                                    strip_timestamp(&line)
+                                };
+                                if tx.send(format!("{}{}", prefix, rendered)).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(Some(Err(_))) | Ok(None) => break,
+                            Err(_) => continue,
+                        }
+                    }
+                });
+            }
+            FollowSource::DaemonSession {
+                socket,
+                session_name,
+                service_name,
+                lines_to_show,
+                prefix,
+            } => {
+                tokio::task::spawn_blocking(move || {
+                    if let Err(e) = stream_daemon_session_logs(
+                        &socket,
+                        &session_name,
+                        lines_to_show,
+                        true,
+                        &prefix,
+                        Some(&shutdown_worker),
+                        |line| tx.blocking_send(line).is_ok(),
+                    ) {
+                        eprintln!(
+                            "Warning: failed to follow active session '{}' for service '{}': {}",
+                            session_name, service_name, e
+                        );
+                    }
+                });
+            }
+        }
+    }
+
+    drop(tx);
+
+    while !shutdown.load(Ordering::Relaxed) {
+        match tokio::time::timeout(Duration::from_millis(200), rx.recv()).await {
+            Ok(Some(line)) => emit_line(line),
+            Ok(None) => break,
+            Err(_) => continue,
         }
     }
 
@@ -895,6 +1068,7 @@ async fn logs(
 
     let mut found_any = false;
     let lines_to_show = tail.unwrap_or(50);
+    let mut follow_sources = Vec::new();
 
     for (svc_name, sess_name) in &targets {
         let log_path = get_log_path(sess_name);
@@ -909,21 +1083,31 @@ async fn logs(
                 && session_is_alive(&meta)
             {
                 found_any = true;
-                fetch_daemon_session_logs(
-                    &meta.socket,
-                    sess_name,
-                    lines_to_show,
-                    follow && targets.len() == 1,
-                    &prefix,
-                )
-                .with_context(|| {
-                    format!(
-                        "Failed to read logs from active session '{}' for service '{}'",
-                        sess_name, svc_name
+                if follow && targets.len() > 1 {
+                    follow_sources.push(FollowSource::DaemonSession {
+                        socket: meta.socket,
+                        session_name: sess_name.clone(),
+                        service_name: svc_name.clone(),
+                        lines_to_show,
+                        prefix,
+                    });
+                } else {
+                    fetch_daemon_session_logs(
+                        &meta.socket,
+                        sess_name,
+                        lines_to_show,
+                        follow,
+                        &prefix,
                     )
-                })?;
-                if follow && targets.len() == 1 {
-                    return Ok(());
+                    .with_context(|| {
+                        format!(
+                            "Failed to read logs from active session '{}' for service '{}'",
+                            sess_name, svc_name
+                        )
+                    })?;
+                    if follow {
+                        return Ok(());
+                    }
                 }
             }
             continue;
@@ -958,7 +1142,13 @@ async fn logs(
             return Ok(());
         }
 
-        let lines = tail_file(log_path, lines_to_show).context("Failed to read service logs")?;
+        let start_offset = if follow {
+            std::fs::metadata(&log_path).map(|m| m.len()).unwrap_or(0)
+        } else {
+            0
+        };
+        let lines =
+            tail_file(log_path.clone(), lines_to_show).context("Failed to read service logs")?;
         for line in &lines {
             let rendered = if timestamps {
                 line.clone()
@@ -966,6 +1156,15 @@ async fn logs(
                 strip_timestamp(line)
             };
             println!("{}{}", prefix, rendered);
+        }
+
+        if follow {
+            follow_sources.push(FollowSource::File {
+                log_path,
+                start_offset,
+                prefix,
+                timestamps,
+            });
         }
     }
 
@@ -977,10 +1176,16 @@ async fn logs(
         );
     }
 
-    if follow && targets.len() > 1 {
-        anyhow::bail!(
-            "following logs across multiple services is not supported yet; specify a single service name"
-        );
+    if follow && !follow_sources.is_empty() {
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_sig = Arc::clone(&shutdown);
+        let _ = ctrlc::set_handler(move || {
+            shutdown_sig.store(true, Ordering::SeqCst);
+        });
+        follow_log_sources(follow_sources, shutdown, |line| {
+            println!("{}", line);
+        })
+        .await?;
     }
 
     Ok(())
@@ -1112,6 +1317,74 @@ mod tests {
             }
             other => panic!("unexpected command: {other:?}"),
         }
+    }
+
+    #[test]
+    fn drain_complete_lines_handles_crlf_and_partial_chunks() {
+        let mut buf = b"first\r\nsecond\npart".to_vec();
+        assert_eq!(drain_complete_lines(&mut buf), vec!["first", "second"]);
+        assert_eq!(buf, b"part");
+
+        buf.extend_from_slice(b"ial\n");
+        assert_eq!(drain_complete_lines(&mut buf), vec!["partial"]);
+        assert!(buf.is_empty());
+    }
+
+    #[tokio::test]
+    async fn follow_log_sources_multiplexes_multiple_services() {
+        use std::io::Write;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let log_a = dir.path().join("svc_a.log");
+        let log_b = dir.path().join("svc_b.log");
+        std::fs::write(&log_a, "initial a\n").expect("write a");
+        std::fs::write(&log_b, "initial b\n").expect("write b");
+
+        let off_a = std::fs::metadata(&log_a).unwrap().len();
+        let off_b = std::fs::metadata(&log_b).unwrap().len();
+
+        let sources = vec![
+            FollowSource::File {
+                log_path: log_a.clone(),
+                start_offset: off_a,
+                prefix: "[api] ".to_string(),
+                timestamps: true,
+            },
+            FollowSource::File {
+                log_path: log_b.clone(),
+                start_offset: off_b,
+                prefix: "[worker] ".to_string(),
+                timestamps: true,
+            },
+        ];
+
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let shutdown_writer = Arc::clone(&shutdown);
+        let writer = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(80)).await;
+            let mut fa = std::fs::OpenOptions::new().append(true).open(&log_a).unwrap();
+            let mut fb = std::fs::OpenOptions::new().append(true).open(&log_b).unwrap();
+            writeln!(fa, "api-1").unwrap();
+            writeln!(fb, "worker-1").unwrap();
+            writeln!(fa, "api-2").unwrap();
+            fa.flush().unwrap();
+            fb.flush().unwrap();
+
+            tokio::time::sleep(Duration::from_millis(400)).await;
+            shutdown_writer.store(true, Ordering::SeqCst);
+        });
+
+        let mut collected = Vec::new();
+        follow_log_sources(sources, shutdown, |line| {
+            collected.push(line);
+        })
+        .await
+        .expect("follow_log_sources");
+
+        writer.await.expect("writer task");
+        assert!(collected.contains(&"[api] api-1".to_string()), "got: {collected:?}");
+        assert!(collected.contains(&"[api] api-2".to_string()), "got: {collected:?}");
+        assert!(collected.contains(&"[worker] worker-1".to_string()), "got: {collected:?}");
     }
 
     #[test]
