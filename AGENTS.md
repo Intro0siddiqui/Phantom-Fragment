@@ -81,11 +81,10 @@ cargo fmt
 cargo clippy --workspace --all-targets -- -D warnings
 cargo check --workspace
 zig fmt src/memory/discipline/memory-zig/src/main.zig
-zig fmt src/core/zygote-rs/src/zygote.zig
 zig fmt src/security/bpf-lsm/bpf-lsm-zig/src/*.zig
 ```
 
-## Workspace Structure (29 members in root `Cargo.toml`)
+## Workspace Structure (25 members in root `Cargo.toml`)
 
 ```text
 src/
@@ -106,16 +105,12 @@ src/
 │   ├── wasm-rs                   # WebAssembly execution
 │   ├── kernel-rs                 # Low-level kernel Zig/Rust helpers
 │   ├── checkpoint-rs             # Rootless zero-CRIU checkpoint/restore (x86_64)
-│   ├── zygote-rs                 # Pre-fork spawn accelerator (Zig; NOT a sandbox/resume)
 │   ├── task-analyzer-rs          # Command analysis
 │   ├── network-rs                # Network setup & port_forward.rs (TCP/UDP relay)
-│   ├── compression-rs            # Zstd/Gzip/LZ4 compression
-│   └── config-rs                 # Present on disk (not listed in workspace `members`)
+│   └── compression-rs            # Zstd/Gzip/LZ4 compression
 ├── security/
-│   ├── bpf-lsm/bpf-lsm-rs        # Rust BPF-LSM integration (optional `aya`)
 │   ├── bpf-lsm/bpf-lsm-zig       # Standalone zero-libbpf Zig 0.17.1 + C eBPF-LSM helper
 │   ├── orchestration/security-rs # Security orchestrator
-│   ├── policy-dsl-rs             # YAML policy DSL
 │   ├── seccomp-rs                # Syscall filtering
 │   ├── capabilities-rs           # Linux capability dropping
 │   ├── cgroups-rs                # Native cgroup v2 resource limits & freezer
@@ -127,7 +122,6 @@ src/
 │   ├── image-store-rs            # Image storage & LRU cache
 │   ├── oci-registry-rs           # OCI registry client
 │   ├── image-puller              # Pull, stamp-validated extract, user resolution
-│   ├── storage-rs                # CAS storage abstraction
 │   └── security-scanner          # Optional vulnerability scanner (`--features scanner`)
 ├── monitoring/
 │   ├── metrics/metrics-rs        # Prometheus metrics
@@ -167,9 +161,9 @@ maps, fresh `/dev`/`/tmp`/`/proc`, chroot with rootfs `PATH` resolution, `pdeath
 Rules:
 - Resume is **not** a start tier.
 - A live/frozen session is **not** a snapshot; only a checkpoint bundle survives reboot.
-- `--zygote` was retired from `phantom-cli` (`src/core/zygote-rs` remains only for
-  `execution-rs`); it is a pre-fork spawn accelerator with **no** security stack — never
-  describe it as frozen-state activation or resume.
+- `--zygote` and `src/core/zygote-rs` have been retired; zygote was a pre-fork spawn
+  accelerator with **no** security stack — never describe it as frozen-state activation
+  or resume.
 - See `docs/architecture/components/warm-exec-v2.md`,
   `docs/architecture/components/checkpoint-restore-v1.md`, and
   `docs/CONFIGURATION_GUIDE.md` for canonical details.

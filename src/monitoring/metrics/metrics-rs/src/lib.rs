@@ -5,9 +5,6 @@
 use std::sync::atomic::{AtomicU64, Ordering};
 use types_rs::PhantomError;
 
-#[cfg(feature = "server")]
-pub mod server;
-
 static CONTAINER_COUNT_BITS: AtomicU64 = AtomicU64::new(0);
 static MEMORY_USAGE_BITS: AtomicU64 = AtomicU64::new(0);
 static IO_OPS_TOTAL: AtomicU64 = AtomicU64::new(0);

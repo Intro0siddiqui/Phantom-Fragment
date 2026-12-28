@@ -105,12 +105,6 @@ impl PtySession {
         })
     }
 
-    /// Master descriptor.
-    #[allow(dead_code)]
-    pub fn master_fd(&self) -> RawFd {
-        self.master.as_ref().map_or(-1, AsRawFd::as_raw_fd)
-    }
-
     /// Disarm the RAII close and return the (master, slave) descriptors.
     pub fn into_raw_parts(mut self) -> (RawFd, RawFd) {
         let master = self.master.take().map_or(-1, IntoRawFd::into_raw_fd);
@@ -304,7 +298,6 @@ fn write_all(fd: impl AsFd, mut data: &[u8]) {
 }
 
 /// RAII guard that puts the caller terminal into raw mode and restores it on drop.
-#[allow(dead_code)]
 pub struct RawTerminalGuard {
     saved: Termios,
     active: bool,

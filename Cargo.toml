@@ -12,15 +12,12 @@ members = [
 
     "src/core/kernel-rs",
     "src/core/checkpoint-rs",
-    "src/core/zygote-rs",
     "src/core/task-analyzer-rs",
     "src/core/network-rs",
     "src/core/compression-rs",
     
     # Security
-    "src/security/bpf-lsm/bpf-lsm-rs",
     "src/security/orchestration/security-rs",
-    "src/security/policy-dsl-rs",
     "src/security/seccomp-rs",
     "src/security/capabilities-rs",
     "src/security/cgroups-rs",
@@ -33,7 +30,6 @@ members = [
     "src/storage/image-store-rs",
     "src/storage/oci-registry-rs",
     "src/storage/image-puller",
-    "src/storage/storage-rs",
     "src/storage/security-scanner",
     
     # Monitoring

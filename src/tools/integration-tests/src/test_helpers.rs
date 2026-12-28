@@ -133,31 +133,6 @@ pub fn has_kernel_feature(feature: &str) -> bool {
     }
 }
 
-/// Find a large file on the system (for testing)
-pub fn find_large_system_file(min_size_mb: usize) -> Option<PathBuf> {
-    // Common locations for large files
-    let candidates = vec![
-        "/usr/lib/x86_64-linux-gnu/libLLVM-*.so*",
-        "/usr/lib/libLLVM*.so*",
-        "/usr/share/icons/*/icon-theme.cache",
-        "/var/cache/apt/archives/*.deb",
-    ];
-
-    for pattern in candidates {
-        if let Ok(entries) = glob::glob(pattern) {
-            for entry in entries.flatten() {
-                if let Ok(metadata) = fs::metadata(&entry)
-                    && metadata.len() >= (min_size_mb * 1024 * 1024) as u64
-                {
-                    return Some(entry);
-                }
-            }
-        }
-    }
-
-    None
-}
-
 /// Download a file from URL (for future tests)
 #[allow(dead_code)]
 pub fn download_file(url: &str, dest: &Path) -> Result<(), Box<dyn std::error::Error>> {

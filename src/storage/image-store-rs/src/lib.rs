@@ -10,7 +10,7 @@
 
 mod blob_store;
 
-pub use blob_store::{BlobStore, BlobStoreStats, LayerRef, LayerRefStats};
+pub use blob_store::{BlobStore, LayerRef, LayerRefStats};
 
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -256,54 +256,6 @@ impl ImageStore {
         Ok(removed)
     }
 
-    /// Cleanup old images based on age
-    pub fn cleanup_by_age(&mut self) -> Result<Vec<String>> {
-        let max_age = match self.config.max_age_seconds {
-            Some(age) => age,
-            None => return Ok(Vec::new()),
-        };
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_secs();
-
-        let mut removed = Vec::new();
-        let mut to_remove = Vec::new();
-
-        for (reference, meta) in &self.metadata {
-            let age = now.saturating_sub(meta.created_at);
-            if age > max_age {
-                to_remove.push(reference.clone());
-            }
-        }
-
-        for reference in to_remove {
-            log::info!("Age-based eviction: {}", reference);
-            self.remove_image(&reference)?;
-            removed.push(reference);
-        }
-
-        if !removed.is_empty() {
-            log::info!("Age-based cleanup: removed {} images", removed.len());
-        }
-
-        Ok(removed)
-    }
-
-    /// Record image access (for LRU tracking)
-    pub fn record_access(&mut self, reference: &str) -> Result<()> {
-        if let Some(meta) = self.metadata.get_mut(reference) {
-            meta.last_accessed = SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_secs();
-            meta.access_count += 1;
-            self.dirty = true;
-        }
-        Ok(())
-    }
-
     /// Store a layer with deduplication (content-addressable)
     /// Returns the layer digest
     pub fn store_layer(&mut self, layer_data: &[u8], image_ref: &str) -> Result<String> {
@@ -354,17 +306,6 @@ impl ImageStore {
         self.add_image(meta)?;
 
         Ok(image_dir)
-    }
-
-    /// Get image path by reference
-    pub fn get_image_path(&self, image_ref: &str) -> Option<PathBuf> {
-        let simple_name = image_ref.replace(':', "-").replace('/', "_");
-        let image_dir = self.config.base_path.join("images").join(&simple_name);
-        if image_dir.exists() {
-            Some(image_dir)
-        } else {
-            None
-        }
     }
 
     /// Get layer data by digest
@@ -432,16 +373,6 @@ impl ImageStore {
         Ok(())
     }
 
-    /// Get image metadata
-    pub fn get_image(&self, reference: &str) -> Option<&ImageMetadata> {
-        self.metadata.get(reference)
-    }
-
-    /// List all images
-    pub fn list_images(&self) -> Vec<ImageMetadata> {
-        self.metadata.values().cloned().collect()
-    }
-
     /// Save metadata to disk atomically (only if dirty)
     fn save_metadata(&mut self) -> Result<()> {
         if !self.dirty {
@@ -462,30 +393,6 @@ impl ImageStore {
         self.dirty = false;
         Ok(())
     }
-
-    /// Explicitly flush pending metadata changes to disk
-    pub fn flush(&mut self) -> Result<()> {
-        self.save_metadata()
-    }
-
-    /// Get storage statistics
-    pub fn stats(&self) -> StorageStats {
-        StorageStats {
-            total_images: self.metadata.len(),
-            total_size: self.current_size(),
-            max_size: self.config.max_size,
-            oldest_image: self
-                .metadata
-                .values()
-                .min_by_key(|m| m.created_at)
-                .map(|m| m.reference.clone()),
-            newest_image: self
-                .metadata
-                .values()
-                .max_by_key(|m| m.created_at)
-                .map(|m| m.reference.clone()),
-        }
-    }
 }
 
 impl Drop for ImageStore {
@@ -496,16 +403,6 @@ impl Drop for ImageStore {
             log::warn!("Failed to flush metadata on drop: {}", e);
         }
     }
-}
-
-/// Storage statistics
-#[derive(Debug, Clone, Serialize)]
-pub struct StorageStats {
-    pub total_images: usize,
-    pub total_size: u64,
-    pub max_size: Option<u64>,
-    pub oldest_image: Option<String>,
-    pub newest_image: Option<String>,
 }
 
 #[cfg(test)]

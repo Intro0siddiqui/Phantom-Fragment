@@ -7,10 +7,8 @@ publish = false
 
 [dependencies]
 types-rs = { path = "../../core/types/types-rs" }
-policy-dsl-rs = { path = "../../security/policy-dsl-rs" }
 task-analyzer-rs = { path = "../../core/task-analyzer-rs" }
 execution-rs = { path = "../../core/execution/execution-rs" }
-storage-rs = { path = "../../storage/storage-rs" }
 health-rs = { path = "../../monitoring/health/health-rs" }
 metrics-rs = { path = "../../monitoring/metrics/metrics-rs" }
 memory-rs = { path = "../../memory/discipline/memory-rs" }
@@ -18,7 +16,6 @@ landlock-rs = { path = "../../security/landlock-rs" }
 network-rs = { path = "../../core/network-rs" }
 seccomp-rs = { path = "../../security/seccomp-rs" }
 capabilities-rs = { path = "../../security/capabilities-rs" }
-bpf-lsm-rs = { path = "../../security/bpf-lsm/bpf-lsm-rs" }
 phantom-migrate = { path = "../phantom-migrate" }
 tokio = { workspace = true }
 tempfile = "3.8"

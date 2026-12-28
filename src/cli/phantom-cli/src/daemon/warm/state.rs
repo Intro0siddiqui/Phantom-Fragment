@@ -451,7 +451,6 @@ pub struct DaemonState {
 }
 
 impl DaemonState {
-    #[allow(dead_code)]
     pub fn get_health_status(&self) -> HealthStatus {
         let uptime = self.start_time.elapsed().as_secs();
         let total = self.total_requests.load(Ordering::Relaxed);
@@ -484,7 +483,6 @@ impl DaemonState {
         }
     }
 
-    #[allow(dead_code)]
     pub fn prune_dead_children(&self) -> usize {
         let mut locked_children = self.children.lock().unwrap();
         let pids: Vec<u32> = locked_children.keys().copied().collect();
@@ -520,7 +518,6 @@ impl DaemonState {
         pruned
     }
 
-    #[allow(dead_code)]
     pub fn export_prometheus_metrics(&self) -> String {
         let health = self.get_health_status();
         let successful = health.total_requests.saturating_sub(health.failed_requests);

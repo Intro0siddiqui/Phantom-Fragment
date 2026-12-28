@@ -253,12 +253,6 @@ impl BlobStore {
         }
     }
 
-    /// Store a blob from a file
-    pub fn store_file<P: AsRef<Path>>(&self, path: P) -> Result<String> {
-        let data = fs::read(path)?;
-        self.store_blob(&data)
-    }
-
     /// Compress and store a blob (using Zstd)
     pub fn compress_and_store(&self, data: &[u8]) -> Result<String> {
         let mut compressed = Vec::new();
@@ -279,15 +273,6 @@ impl BlobStore {
     /// Check if blob exists
     pub fn has_blob(&self, digest: &str) -> bool {
         self.blob_path(digest).exists()
-    }
-
-    /// Delete a blob
-    pub fn delete_blob(&self, digest: &str) -> Result<()> {
-        let blob_path = self.blob_path(digest);
-        if blob_path.exists() {
-            fs::remove_file(blob_path)?;
-        }
-        Ok(())
     }
 
     /// Get path for a blob
@@ -329,39 +314,6 @@ impl BlobStore {
 
         Ok(blobs)
     }
-
-    /// Calculate storage statistics
-    pub fn stats(&self) -> Result<BlobStoreStats> {
-        let mut total_size = 0u64;
-        let mut blob_count = 0usize;
-
-        if self.base_path.exists() {
-            for entry in fs::read_dir(&self.base_path)? {
-                let entry = entry?;
-                if entry.file_type()?.is_dir() {
-                    for sub_entry in fs::read_dir(entry.path())? {
-                        let sub_entry = sub_entry?;
-                        if sub_entry.file_type()?.is_file() {
-                            blob_count += 1;
-                            total_size += sub_entry.metadata()?.len();
-                        }
-                    }
-                }
-            }
-        }
-
-        Ok(BlobStoreStats {
-            blob_count,
-            total_size,
-        })
-    }
-}
-
-/// Blob store statistics
-#[derive(Debug, Clone)]
-pub struct BlobStoreStats {
-    pub blob_count: usize,
-    pub total_size: u64,
 }
 
 /// Layer reference statistics

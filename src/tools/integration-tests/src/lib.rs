@@ -8,9 +8,6 @@ mod test_helpers;
 mod security_integration_tests;
 
 #[cfg(test)]
-mod storage_integration_tests;
-
-#[cfg(test)]
 mod execution_integration_tests;
 
 #[cfg(test)]
@@ -18,7 +15,6 @@ mod tests {
     use execution_rs::{AdaptiveEngine, ExecutionMode, PerformanceProfile, RiskProfile};
     use health_rs::{HealthMonitor, HealthStatus};
     use metrics_rs::MetricsCollector;
-    use policy_dsl_rs::PolicyCompiler;
     use task_analyzer_rs::{Command, Component, TaskAnalyzer};
 
     #[test]
@@ -46,24 +42,7 @@ mod tests {
         let mode = engine.select_mode(&risk, &perf);
         assert_eq!(mode, ExecutionMode::Sandbox); // Network implies sandbox
 
-        // 3. Compile Policy
-        let policy_yaml = r#"
-name: curl-policy
-version: "1.0"
-seccomp:
-  default_action: kill
-  rules:
-    - syscall: socket
-      action: allow
-    - syscall: connect
-      action: allow
-"#;
-        let mut compiler = PolicyCompiler::new();
-        compiler.load_yaml(policy_yaml).unwrap();
-        let compiled = compiler.compile("curl-policy").unwrap();
-        assert!(compiled.seccomp_filter.is_some());
-
-        // 4. Check Health & Metrics
+        // 3. Check Health & Metrics
         let health = HealthMonitor::new();
         health.update("execution-engine", HealthStatus::Healthy, "Ready");
         assert_eq!(health.check_system(), HealthStatus::Healthy);

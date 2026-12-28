@@ -58,7 +58,6 @@ pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Resu
     }
 }
 
-#[allow(dead_code)]
 pub fn freeze_session(socket_path: &Path, session_name: &str) -> Result<()> {
     let mut stream = UnixStream::connect(socket_path)
         .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
@@ -91,7 +90,6 @@ pub fn unfreeze_session(socket_path: &Path, session_name: &str) -> Result<()> {
     Ok(())
 }
 
-#[allow(dead_code)]
 pub fn attach_session(socket_path: &Path, session_name: &str) -> Result<i32> {
     let mut stream = UnixStream::connect(socket_path)
         .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
@@ -135,7 +133,6 @@ pub fn attach_session(socket_path: &Path, session_name: &str) -> Result<i32> {
     Ok(code)
 }
 
-#[allow(dead_code)]
 fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i32, bool)> {
     let control_fd = control.as_raw_fd();
     let is_tty = std::io::IsTerminal::is_terminal(&std::io::stdin());

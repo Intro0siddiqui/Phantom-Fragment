@@ -32,8 +32,6 @@ base64 = "0.21"
 
 # Tracing and structured logging
 
-# HTTP server for metrics
-
 # Debug library
 phantom-debug = { path = "../../monitoring/debug/debug-rs", optional = true }
 

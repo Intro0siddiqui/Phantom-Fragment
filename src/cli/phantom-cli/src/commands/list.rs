@@ -9,10 +9,6 @@ pub struct ListArgs {
     #[arg(short, long)]
     pub all: bool,
 
-    /// Prune stale fragments (mark dead processes as Stopped)
-    #[arg(long)]
-    pub prune: bool,
-
     /// Validate all running fragments and update timestamps
     #[arg(long)]
     pub validate: bool,
@@ -52,23 +48,7 @@ pub fn exec(ctx: CommandContext, args: ListArgs) -> anyhow::Result<()> {
         registry.list_by_status(FragmentStatus::Running)
     };
 
-    // Check for stale fragments and show warning
     let stale_fragments = registry.get_stale_fragments();
-    if !stale_fragments.is_empty() && !args.prune {
-        println!(
-            "{} {} stale fragment(s) detected (PID no longer exists). Use --prune to clean up.",
-            "[WARNING]".yellow().bold(),
-            stale_fragments.len()
-        );
-        for stale in &stale_fragments {
-            println!(
-                "  - {} (PID: {})",
-                stale.name,
-                stale.pid.map_or("N/A".to_string(), |p| p.to_string())
-            );
-        }
-        println!();
-    }
 
     if fragments.is_empty() {
         dimmed("No fragments found");
@@ -131,14 +111,6 @@ pub fn exec(ctx: CommandContext, args: ListArgs) -> anyhow::Result<()> {
         running,
         stale_count
     );
-
-    if stale_count > 0 && !args.prune {
-        println!(
-            "{} Run with {} to automatically mark stale fragments as Stopped",
-            "Hint:".dimmed(),
-            "--prune".cyan()
-        );
-    }
 
     Ok(())
 }

@@ -1,20 +1,14 @@
 #![deny(unsafe_code)]
 
 use anyhow::Result;
-#[cfg(feature = "bpf-lsm")]
-use aya::Ebpf;
 use cgroups_rs::{CgroupManager, IoLimits, UserSliceStatus};
 #[cfg(target_arch = "x86_64")]
 use libseccomp::ScmpArch;
 use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall};
 use log::{info, warn};
 use std::os::linux::fs::MetadataExt;
-use std::os::unix::io::RawFd;
 use std::path::Path;
 use types_rs::PhantomError;
-
-#[cfg(feature = "bpf-lsm")]
-use bpf_lsm_rs::BpfError;
 
 /// Security features that may require elevated privileges
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -89,22 +83,6 @@ pub fn check_privilege_requirements() -> PrivilegeRequirements {
     let mut available = Vec::new();
 
     let has_elevation = has_cap_sys_admin();
-
-    // Check BPF-LSM requirements
-    #[cfg(feature = "bpf-lsm")]
-    {
-        if bpf_lsm_rs::BpfLsmSecurity::is_supported() {
-            if has_elevation {
-                available.push(SecurityFeature::BpfLsm);
-            } else {
-                required.push(SecurityFeature::BpfLsm);
-            }
-        }
-    }
-    #[cfg(not(feature = "bpf-lsm"))]
-    {
-        // BPF-LSM not compiled in, skip
-    }
 
     // Check cgroup requirements
     match cgroups_rs::check_user_slice_status() {
@@ -198,8 +176,6 @@ impl Default for SeccompFilter {
 /// 3. Ensure the resulting monitor.o is placed in src/bpf/
 pub struct RuntimeSecurityMonitor {
     bpf_available: bool,
-    #[cfg(feature = "bpf-lsm")]
-    active_monitors: Vec<aya::Ebpf>,
 }
 
 impl std::fmt::Debug for RuntimeSecurityMonitor {
@@ -222,11 +198,7 @@ impl RuntimeSecurityMonitor {
             );
         }
 
-        Self {
-            bpf_available,
-            #[cfg(feature = "bpf-lsm")]
-            active_monitors: Vec::new(),
-        }
+        Self { bpf_available }
     }
 
     pub fn start_monitoring(
@@ -247,52 +219,12 @@ impl RuntimeSecurityMonitor {
             return Ok(());
         }
 
-        #[cfg(feature = "bpf-lsm")]
-        {
-            info!("Initializing eBPF runtime monitor for {}", container_id);
-            match self.initialize_bpf_monitor(container_id) {
-                Ok(bpf) => {
-                    self.active_monitors.push(bpf);
-                    info!("✓ eBPF runtime monitor active for {}", container_id);
-                }
-                Err(e) => {
-                    warn!(
-                        "Failed to initialize eBPF monitor: {:?}. Falling back to seccomp.",
-                        e
-                    );
-                }
-            }
-        }
-
-        #[cfg(not(feature = "bpf-lsm"))]
-        {
-            warn!(
-                "eBPF-LSM feature not enabled. Using seccomp fallback for {}",
-                container_id
-            );
-        }
+        warn!(
+            "eBPF-LSM monitoring is disabled in security-rs; using seccomp fallback for {}",
+            container_id
+        );
 
         Ok(())
-    }
-
-    #[cfg(feature = "bpf-lsm")]
-    fn initialize_bpf_monitor(&mut self, _container_id: &str) -> Result<aya::Ebpf, PhantomError> {
-        let bpf_path = Path::new(env!("CARGO_MANIFEST_DIR")).join("bpf/monitor.o");
-
-        if !bpf_path.exists() {
-            return Err(PhantomError::Internal(
-                "BPF object file not found. Run 'cargo build-bpf' in the bpf/ directory."
-                    .to_string(),
-            ));
-        }
-
-        let bpf_bytes = std::fs::read(&bpf_path).map_err(|e| {
-            PhantomError::Internal(format!("Failed to read BPF object file: {}", e))
-        })?;
-
-        aya::Ebpf::load(&bpf_bytes[..]).map_err(|e| {
-            PhantomError::Internal(format!("Failed to load BPF runtime monitor: {}", e))
-        })
     }
 }
 
@@ -302,33 +234,23 @@ impl Default for RuntimeSecurityMonitor {
     }
 }
 
-/// Security Manager - Phase 4: eBPF-based security in Rust
+/// Security Manager - container security orchestration
 pub struct SecurityManager {
-    bpf_programs: Vec<BpfProgram>,
     seccomp_filters: SeccompFilter,
     runtime_monitor: RuntimeSecurityMonitor,
-    #[cfg(feature = "bpf-lsm")]
-    lsm_instances: Vec<bpf_lsm_rs::BpfLsmSecurity>,
-    #[cfg(feature = "bpf-lsm")]
-    loaded_ebpf: Vec<aya::Ebpf>,
 }
 
 impl SecurityManager {
     pub fn new() -> Self {
         Self {
-            bpf_programs: Vec::new(),
             seccomp_filters: SeccompFilter::new(),
             runtime_monitor: RuntimeSecurityMonitor::new(),
-            #[cfg(feature = "bpf-lsm")]
-            lsm_instances: Vec::new(),
-            #[cfg(feature = "bpf-lsm")]
-            loaded_ebpf: Vec::new(),
         }
     }
 
     /// Apply container security policy
     ///
-    /// If `graceful` is true, failures in optional features (BPF-LSM, cgroups)
+    /// If `graceful` is true, failures in optional features (cgroups)
     /// will be logged as warnings but won't cause errors. Use this after
     /// the user has already been prompted about missing privileges.
     pub fn apply_container_security(
@@ -341,25 +263,6 @@ impl SecurityManager {
             "Applying security policy '{}' to container: {}",
             policy.name, container_id
         );
-
-        // Load BPF-LSM policy (graceful fallback if unavailable)
-        match self.load_bpf_policy(policy) {
-            Ok(Some(_)) => {
-                info!("✓ BPF-LSM policy active");
-            }
-            Ok(None) => {
-                log::debug!("BPF-LSM not active, using Seccomp/Landlock fallback");
-            }
-            Err(e) if graceful => {
-                log::warn!(
-                    "⚠️ BPF-LSM failed to load: {:?}. Continuing with fallback.",
-                    e
-                );
-            }
-            Err(e) => {
-                return Err(e);
-            }
-        }
 
         // Apply seccomp filters (always applied, doesn't need privileges)
         self.apply_seccomp_filters(container_id, &policy.seccomp_rules)?;
@@ -381,121 +284,6 @@ impl SecurityManager {
             .start_monitoring(container_id, policy)?;
 
         Ok(())
-    }
-
-    /// Load BPF-LSM policy (without prompts - caller handles privilege checks)
-    #[cfg(feature = "bpf-lsm")]
-    fn load_bpf_policy(&mut self, policy: &SecurityPolicy) -> Result<Option<RawFd>, PhantomError> {
-        use bpf_lsm_rs::{BpfLsmConfig, BpfLsmSecurity};
-
-        // Try to initialize BPF-LSM
-        let config = BpfLsmConfig::default();
-        match BpfLsmSecurity::new(config) {
-            Ok(lsm) => {
-                log::info!("✅ BPF-LSM initialized");
-                self.lsm_instances.push(lsm);
-                self.load_bpf_programs(policy).map(Some)
-            }
-            Err(BpfError::PermissionDenied) => {
-                log::debug!("BPF-LSM requires elevated privileges");
-                Err(PhantomError::NeedSudo)
-            }
-            Err(e) => {
-                log::debug!("BPF-LSM unavailable: {:?}", e);
-                Ok(None)
-            }
-        }
-    }
-
-    #[cfg(not(feature = "bpf-lsm"))]
-    fn load_bpf_policy(&mut self, _policy: &SecurityPolicy) -> Result<Option<RawFd>, PhantomError> {
-        if !_policy.bpf_programs.is_empty() {
-            info!(
-                "BPF-LSM feature disabled. Using seccomp fallback for policy: {}",
-                _policy.name
-            );
-        }
-        Ok(None)
-    }
-
-    /// Load BPF programs into the kernel (low-level implementation)
-    #[cfg(feature = "bpf-lsm")]
-    fn load_bpf_programs(&mut self, policy: &SecurityPolicy) -> Result<RawFd, PhantomError> {
-        use aya::Btf;
-        use aya::maps::HashMap;
-        use aya::programs::Lsm;
-        use std::convert::TryInto;
-
-        info!("Loading BPF-LSM policy: {}", policy.name);
-
-        // Load embedded BPF object
-        info!("Loading embedded BPF-LSM policy: {}", policy.name);
-        let bpf_bytes = include_bytes!("../bpf/monitor.o");
-        let mut bpf = Ebpf::load(bpf_bytes).map_err(|e| {
-            PhantomError::Internal(format!("Failed to load BPF from memory: {}", e))
-        })?;
-
-        // Load kernel BTF (required for LSM programs)
-        let btf = Btf::from_sys_fs().map_err(|e| {
-            PhantomError::Internal(format!(
-                "Failed to load kernel BTF: {} (is /sys/kernel/btf/vmlinux available?)",
-                e
-            ))
-        })?;
-
-        // Try to load and attach the LSM program
-        if let Some(program) = bpf.program_mut("phantom_file_open") {
-            info!("Found LSM program: phantom_file_open");
-
-            // Convert to LSM type and attach
-            // Note: This requires CAP_SYS_ADMIN and kernel BPF LSM support
-            let lsm: &mut Lsm = program.try_into().map_err(|e| {
-                PhantomError::Internal(format!("Failed to convert to LSM: {:?}", e))
-            })?;
-
-            // Load with hook name and BTF
-            lsm.load("file_open", &btf).map_err(|e| {
-                PhantomError::Internal(format!("Failed to load LSM program: {}", e))
-            })?;
-
-            info!("Loaded LSM program. Attaching...");
-
-            lsm.attach().map_err(|e| {
-                PhantomError::Internal(format!(
-                    "Failed to attach LSM: {} (requires CAP_SYS_ADMIN)",
-                    e
-                ))
-            })?;
-
-            info!("✓ BPF-LSM attached successfully: file_open hook active");
-
-            // 3. Update Policy Map for current PID
-            let pid = std::process::id();
-            if let Some(map) = bpf.map_mut("policy_map") {
-                let mut hash_map: HashMap<_, u32, u32> = HashMap::try_from(map).map_err(|e| {
-                    PhantomError::Internal(format!("Failed to access policy map: {:?}", e))
-                })?;
-
-                // Set policy to 1 (Strict/Malicious Context) for this PID
-                hash_map.insert(&pid, &1, 0).map_err(|e| {
-                    PhantomError::Internal(format!("Failed to update policy map: {:?}", e))
-                })?;
-
-                info!("✓ Enforced BPF policy for PID {}", pid);
-            }
-        } else {
-            info!("LSM program 'phantom_file_open' not found in object file");
-        }
-
-        // Also check tracepoint
-        if bpf.program_mut("trace_execve").is_some() {
-            info!("Found tracepoint program: trace_execve (monitoring only)");
-        }
-
-        // Retain the loaded Ebpf instance so attached LSM hooks stay active
-        self.loaded_ebpf.push(bpf);
-
-        Ok(-1)
     }
 
     fn apply_seccomp_filters(
@@ -681,30 +469,12 @@ impl SecurityManager {
         info!("✅ Cgroup limits applied");
         Ok(())
     }
-
-    /// Get security status for a container
-    pub fn get_security_status(&self, container_id: &str) -> Result<SecurityStatus, PhantomError> {
-        Ok(SecurityStatus {
-            container_id: container_id.to_string(),
-            bpf_programs_loaded: self.bpf_programs.len(),
-            seccomp_rules_active: self.seccomp_filters.rules.len(),
-            monitoring_active: true,
-        })
-    }
 }
 
 impl Default for SecurityManager {
     fn default() -> Self {
         Self::new()
     }
-}
-
-#[derive(Debug)]
-pub struct SecurityStatus {
-    pub container_id: String,
-    pub bpf_programs_loaded: usize,
-    pub seccomp_rules_active: usize,
-    pub monitoring_active: bool,
 }
 
 #[cfg(test)]
@@ -714,7 +484,7 @@ mod tests {
     #[test]
     fn test_security_manager_creation() {
         let manager = SecurityManager::new();
-        assert_eq!(manager.bpf_programs.len(), 0);
+        assert_eq!(manager.seccomp_filters.rules.len(), 0);
     }
 
     #[test]
