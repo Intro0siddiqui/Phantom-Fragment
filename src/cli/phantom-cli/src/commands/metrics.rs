@@ -26,6 +26,9 @@ pub enum MetricsCommands {
     Show(MetricsArgs),
     /// Start metrics HTTP server for Prometheus scraping
     Serve {
+        /// Address to bind to (default: 127.0.0.1)
+        #[arg(long, default_value = "127.0.0.1")]
+        bind: String,
         /// Port to listen on (default: 9090)
         #[arg(long, default_value = "9090")]
         port: u16,
@@ -149,7 +152,7 @@ fn format_memory_size(kb: u64) -> String {
 pub fn exec(ctx: CommandContext, command: MetricsCommands) -> Result<()> {
     match command {
         MetricsCommands::Show(args) => exec_show(ctx, args),
-        MetricsCommands::Serve { port, format } => exec_serve(port, &format),
+        MetricsCommands::Serve { bind, port, format } => exec_serve(&bind, port, &format),
     }
 }
 
@@ -186,18 +189,19 @@ fn exec_show(ctx: CommandContext, args: MetricsArgs) -> Result<()> {
 }
 
 /// Execute the metrics serve command - starts HTTP server for Prometheus scraping
-fn exec_serve(port: u16, format: &str) -> Result<()> {
+fn exec_serve(bind: &str, port: u16, format: &str) -> Result<()> {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
+    let addr = format!("{}:{}", bind, port);
+
     println!("{}", "Starting metrics server".cyan().bold());
-    println!("  {} http://0.0.0.0:{}/metrics", "Endpoint:".yellow(), port);
+    println!("  {} http://{}/metrics", "Endpoint:".yellow(), addr);
     println!("  {} {}", "Format:".yellow(), format);
     println!();
     println!("{} Press Ctrl+C to stop", "Info:".yellow());
     println!();
 
-    let addr = format!("0.0.0.0:{}", port);
     let listener = TcpListener::bind(&addr)
         .map_err(|e| anyhow::anyhow!("Failed to bind to {}: {}", addr, e))?;
 

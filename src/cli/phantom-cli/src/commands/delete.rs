@@ -281,21 +281,15 @@ pub fn exec(ctx: CommandContext, args: DeleteArgs) -> anyhow::Result<()> {
     if let Some(pid) = fragment.pid
         && fragment.status == FragmentStatus::Running
     {
-        if pid > 0 && pid <= i32::MAX as u32 {
-            println!("  {} Terminating PID {}", "→".yellow(), pid);
-            match nix::sys::signal::kill(
-                nix::unistd::Pid::from_raw(pid as i32),
-                nix::sys::signal::Signal::SIGKILL,
-            ) {
-                Ok(_) => {}
-                Err(nix::errno::Errno::ESRCH) => {}
-                Err(e) => warn(&format!("Failed to kill PID {}: {}", pid, e)),
-            }
-        } else {
-            warn(&format!(
-                "Invalid PID {} for fragment '{}', skipping kill",
-                pid, name
-            ));
+        let ref_ts = fragment
+            .last_validated
+            .unwrap_or(fragment.created_at)
+            .max(fragment.created_at);
+        println!("  {} Terminating PID {}", "→".yellow(), pid);
+        if let Err(e) =
+            crate::commands::stop::send_validated_signal(pid, ref_ts, nix::sys::signal::Signal::SIGKILL)
+        {
+            warn(&format!("{}", e));
         }
     }
 

@@ -42,16 +42,15 @@ impl MetricsCollector {
         let io_ops = IO_OPS_TOTAL.load(Ordering::Relaxed);
 
         Ok(format!(
-            "# HELP phantom_container_count Number of active containers
-             # TYPE phantom_container_count gauge
-             phantom_container_count {containers}
-             # HELP phantom_io_ops_total Total I/O operations performed
-             # TYPE phantom_io_ops_total counter
-             phantom_io_ops_total {io_ops}
-             # HELP phantom_memory_usage_bytes Total memory usage in bytes
-             # TYPE phantom_memory_usage_bytes gauge
-             phantom_memory_usage_bytes {memory}
-"
+            "# HELP phantom_container_count Number of active containers\n\
+# TYPE phantom_container_count gauge\n\
+phantom_container_count {containers}\n\
+# HELP phantom_io_ops_total Total I/O operations performed\n\
+# TYPE phantom_io_ops_total counter\n\
+phantom_io_ops_total {io_ops}\n\
+# HELP phantom_memory_usage_bytes Total memory usage in bytes\n\
+# TYPE phantom_memory_usage_bytes gauge\n\
+phantom_memory_usage_bytes {memory}\n"
         ))
     }
 }
@@ -77,5 +76,9 @@ mod tests {
         assert!(output.contains("phantom_container_count 5"));
         assert!(output.contains("phantom_memory_usage_bytes 1024"));
         assert!(output.contains("phantom_io_ops_total"));
+        assert!(
+            output.lines().all(|line| !line.starts_with(char::is_whitespace)),
+            "Prometheus lines must not have leading whitespace:\n{output}"
+        );
     }
 }

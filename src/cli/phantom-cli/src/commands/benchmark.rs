@@ -58,11 +58,28 @@ pub fn exec(_ctx: CommandContext, args: BenchmarkArgs) -> Result<()> {
         let test_data = vec![0u8; 1024 * 1024];
         let start = Instant::now();
 
+        static BENCH_COUNTER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let pid = std::process::id();
+
         for _ in 0..args.iterations {
-            let temp_path = std::env::temp_dir().join("phantom_bench_tmp");
-            std::fs::write(&temp_path, &test_data).ok();
-            std::fs::read(&temp_path).ok();
-            std::fs::remove_file(&temp_path).ok();
+            let nanos = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            let seq = BENCH_COUNTER.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let temp_path =
+                std::env::temp_dir().join(format!("phantom_bench_{}_{}_{}", pid, nanos, seq));
+            if let Ok(mut file) = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&temp_path)
+            {
+                use std::io::Write;
+                let _ = file.write_all(&test_data);
+                drop(file);
+                let _ = std::fs::read(&temp_path);
+                let _ = std::fs::remove_file(&temp_path);
+            }
         }
 
         let duration = start.elapsed();

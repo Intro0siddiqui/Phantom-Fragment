@@ -34,12 +34,10 @@ pub fn apply_profile(name: &str) -> Result<(), SeccompError> {
 
     #[cfg(target_arch = "x86_64")]
     {
-        if let Err(e) = ctx.add_arch(ScmpArch::X86) {
-            log::warn!("Failed to add X86 arch to seccomp filter '{}': {}", name, e);
-        }
-        if let Err(e) = ctx.add_arch(ScmpArch::X32) {
-            log::warn!("Failed to add X32 arch to seccomp filter '{}': {}", name, e);
-        }
+        // libseccomp 0.4's add_arch() already returns Ok when the arch is
+        // already present (-EEXIST); any Err is a real failure and must fail closed.
+        ctx.add_arch(ScmpArch::X86)?;
+        ctx.add_arch(ScmpArch::X32)?;
     }
 
     match name {
@@ -52,6 +50,24 @@ pub fn apply_profile(name: &str) -> Result<(), SeccompError> {
                 "delete_module",
                 "kexec_load",
                 "kexec_file_load",
+                "io_uring_setup",
+                "io_uring_enter",
+                "io_uring_register",
+                "userfaultfd",
+                "bpf",
+                "mount",
+                "umount2",
+                "pivot_root",
+                "unshare",
+                "setns",
+                "process_vm_readv",
+                "process_vm_writev",
+                "finit_module",
+                "open_by_handle_at",
+                "chroot",
+                "keyctl",
+                "perf_event_open",
+                "syslog",
             ];
 
             for syscall_name in blocked_syscalls.iter() {

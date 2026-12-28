@@ -1,5 +1,4 @@
 use clap::{Parser, Subcommand};
-use colored::Colorize;
 
 #[deny(unsafe_code)]
 mod cdi;
@@ -245,32 +244,10 @@ fn main() -> anyhow::Result<()> {
             // Check if this is a NeedSudo error by checking the error message
             let error_msg = e.to_string();
             if error_msg.contains("Permission denied") && error_msg.contains("sudo") {
-                return reexec_with_sudo();
+                return permission_prompt::reexec_with_sudo();
             }
             Err(e)
         }
-    }
-}
-
-/// Re-execute the current process with sudo
-fn reexec_with_sudo() -> anyhow::Result<()> {
-    use std::process::Command;
-
-    let args: Vec<String> = std::env::args().collect();
-    let program = &args[0];
-
-    println!("{} Re-executing with sudo...", "ℹ️".blue());
-
-    let status = Command::new("sudo")
-        .arg("-E") // Preserve environment
-        .arg(program)
-        .args(&args[1..])
-        .status()?;
-
-    if status.success() {
-        Ok(())
-    } else {
-        anyhow::bail!("sudo execution failed with status: {}", status)
     }
 }
 

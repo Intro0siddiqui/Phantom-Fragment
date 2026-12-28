@@ -3,8 +3,7 @@ use crate::fragment_registry::FragmentStatus;
 use crate::ui::print_header;
 use colored::*;
 use execution_rs::{AdaptiveEngine, ExecutionMode};
-use nix::sys::signal::{self, Signal};
-use nix::unistd::Pid;
+use nix::sys::signal::Signal;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(clap::Args, Debug, Clone)]
@@ -44,7 +43,11 @@ pub fn exec(ctx: CommandContext<'_>, args: RestartArgs) -> anyhow::Result<()> {
             } else {
                 Signal::SIGTERM
             };
-            let _ = signal::kill(Pid::from_raw(pid as i32), signal);
+            let ref_ts = fragment
+                .last_validated
+                .unwrap_or(fragment.created_at)
+                .max(fragment.created_at);
+            let _ = crate::commands::stop::send_validated_signal(pid, ref_ts, signal);
         }
     } else {
         println!("  {} Fragment is not running, starting...", "→".yellow());

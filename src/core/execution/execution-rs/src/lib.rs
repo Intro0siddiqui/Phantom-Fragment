@@ -263,59 +263,28 @@ impl AdaptiveEngine {
         // Note: seccomp/landlock/capabilities require pre-exec application, so we use
         // fork-exec for full security. Zygote is used for cgroup/BPF-LSM only.
 
-        // Attempt Zygote pool execution. The zygote child only applies
-        // namespace-level isolation, so seccomp/landlock/capabilities cannot be
-        // installed there. Those calls must never run in the parent either:
-        // doing so would restrict the CLI itself. Only take the fast path when
-        // no per-container security policy was requested.
-        if mode == ExecutionMode::Sandbox && security_policy.is_none() && hardware.is_none() {
-            if let Ok(mut guard) = self.zygote_pool.lock()
-                && let Some(ref mut pool) = *guard
-            {
-                if pool.available() > 0 {
-                    let mut parts = command.split_whitespace();
-                    if let Some(p) = parts.next() {
-                        let exec_path = p.to_string();
-                        let args: Vec<String> = parts.map(|s| s.to_string()).collect();
+        // The warm Zygote child only applies namespace-level isolation and does
+        // NOT install Landlock, seccomp, network namespaces, or capability
+        // drops. Because `ExecutionMode` has no unsandboxed `Direct` variant,
+        // `Sandbox` and `Hardened` executions must always take the fork-exec
+        // path below so security policies are enforced before exec.
+        log::debug!("Using fork-exec for full security policy application");
 
-                        let mut zygote_cmd = ZygoteCommand::new(exec_path)
-                            .args(args)
-                            .cwd(
-                                std::env::current_dir()
-                                    .map(|p| p.to_string_lossy().to_string())
-                                    .unwrap_or_else(|_| "/".to_string()),
-                            )
-                            .flags(0);
-
-                        for (key, value) in std::env::vars() {
-                            zygote_cmd = zygote_cmd.env(&key, &value);
-                        }
-
-                        log::info!("Executing command via Zygote pool FFI...");
-                        match pool.execute(zygote_cmd) {
-                            Ok(status) => {
-                                let exit_code = zygote_rs::decode_exit_status(status);
-                                log::info!(
-                                    "Zygote execution completed with exit code {}",
-                                    exit_code
-                                );
-                                return Ok(SpawnOutcome::Completed(exit_code));
-                            }
-                            Err(e) => {
-                                log::warn!(
-                                    "Zygote pool execution failed: {:?}, falling back to cold start",
-                                    e
-                                );
-                                // Fall through to cold fork-exec below
-                            }
-                        }
-                    }
-                } else {
-                    log::debug!("Zygote pool empty/unavailable, falling back to cold start");
-                }
-            }
-        } else {
-            log::debug!("Security policy present; using fork-exec for full policy application");
+        // Pre-allocate command and argument CStrings BEFORE fork() so the child
+        // never performs heap allocation between fork() and execvp().
+        let mut parts = command.split_whitespace();
+        let program_str = parts.next().ok_or_else(|| {
+            PhantomError::Internal("Empty command provided to spawn".to_string())
+        })?;
+        let program = std::ffi::CString::new(program_str).map_err(|_| {
+            PhantomError::Internal("Invalid command: contains null byte".to_string())
+        })?;
+        let mut args: Vec<std::ffi::CString> = Vec::new();
+        args.push(program.clone());
+        for arg in parts {
+            args.push(std::ffi::CString::new(arg).map_err(|_| {
+                PhantomError::Internal("Invalid argument: contains null byte".to_string())
+            })?);
         }
 
         // Fallback to fork-exec for full security policy application
@@ -383,12 +352,10 @@ impl AdaptiveEngine {
                 }
                 Ok(ForkResult::Child) => {
                     // CRITICAL: In child process, use only async-signal-safe functions.
-                    // log! is NOT async-signal-safe, so we use eprintln/exit for errors.
+                    // log! is NOT async-signal-safe (acquires global locks).
                     // Signal mask was already restored above.
 
                     if restore_ret != 0 {
-                        // Cannot log here - signal restoration failed in child
-                        // Use minimal async-signal-safe output
                         let _ = nix::unistd::write(
                             std::io::stderr(),
                             b"fork: failed to restore signal mask\n",
@@ -396,11 +363,8 @@ impl AdaptiveEngine {
                         libc::_exit(127);
                     }
 
-                    if self.apply_security_policies(mode).is_err() {
-                        let _ = nix::unistd::write(
-                            std::io::stderr(),
-                            b"Failed to apply security policies\n",
-                        );
+                    if let Err(msg) = self.apply_security_policies(mode) {
+                        let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
                         libc::_exit(1);
                     }
 
@@ -421,19 +385,13 @@ impl AdaptiveEngine {
                     }
 
                     if let Some(hw) = hardware
-                        && self.apply_hardware_isolation(hw).is_err()
+                        && let Err(msg) = self.apply_hardware_isolation(hw)
                     {
-                        let _ = nix::unistd::write(
-                            std::io::stderr(),
-                            b"Failed to apply hardware isolation\n",
-                        );
+                        let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
                         libc::_exit(1);
                     }
 
-                    self.exec_command(command);
-                    // SAFETY: _exit(127) is async-signal-safe and prevents flush of stdio buffers
-                    // which could cause duplicate output in parent/child.
-                    libc::_exit(127);
+                    self.exec_command(&program, &args);
                 }
                 Err(e) => Err(PhantomError::Internal(format!("Fork failed: {}", e))),
             }
@@ -505,51 +463,96 @@ impl AdaptiveEngine {
         ))
     }
 
-    fn exec_command(&self, command: &str) {
-        use nix::unistd::execvp;
-        use std::ffi::CString;
+    /// Resolve a bare command name against `PATH` so raw `execve` inside the
+    /// Zygote child does not fail with exit code 126.
+    #[allow(dead_code)]
+    fn resolve_in_path(cmd: &str) -> Option<String> {
+        if cmd.contains('/') {
+            return Some(cmd.to_string());
+        }
+        let path_var = std::env::var_os("PATH")?;
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join(cmd);
+            if candidate.is_file() {
+                use std::os::unix::fs::PermissionsExt;
+                if let Ok(meta) = std::fs::metadata(&candidate)
+                    && meta.permissions().mode() & 0o111 != 0
+                {
+                    return Some(candidate.to_string_lossy().into_owned());
+                }
+            }
+        }
+        None
+    }
+
+    /// Execute an unsandboxed command via the warm Zygote pool.
+    ///
+    /// Never call this for `ExecutionMode::Sandbox` or `ExecutionMode::Hardened`
+    /// because the Zygote child does not apply Landlock, seccomp, netns, or
+    /// capability drops.
+    #[allow(dead_code)]
+    fn try_zygote_fast_path(&self, command: &str) -> Option<Result<SpawnOutcome, PhantomError>> {
+        let mut guard = self.zygote_pool.lock().ok()?;
+        let pool = guard.as_mut()?;
+        if pool.available() == 0 {
+            log::debug!("Zygote pool empty/unavailable, falling back to cold start");
+            return None;
+        }
 
         let mut parts = command.split_whitespace();
-        let program = match parts.next() {
-            Some(p) => CString::new(p).unwrap_or_else(|_| {
-                let _ =
-                    nix::unistd::write(std::io::stderr(), b"Invalid command: contains null byte\n");
-                kernel_rs::exit_raw(1);
-            }),
-            None => {
-                let _ = nix::unistd::write(
-                    std::io::stderr(),
-                    b"Empty command provided to exec_command\n",
-                );
-                kernel_rs::exit_raw(1);
+        let raw_prog = parts.next()?;
+        let exec_path = Self::resolve_in_path(raw_prog)?;
+        let args: Vec<String> = parts.map(|s| s.to_string()).collect();
+
+        let mut zygote_cmd = ZygoteCommand::new(exec_path)
+            .args(args)
+            .cwd(
+                std::env::current_dir()
+                    .map(|p| p.to_string_lossy().to_string())
+                    .unwrap_or_else(|_| "/".to_string()),
+            )
+            .flags(0);
+
+        for (key, value) in std::env::vars() {
+            zygote_cmd = zygote_cmd.env(&key, &value);
+        }
+
+        log::info!("Executing command via Zygote pool FFI...");
+        match pool.execute(zygote_cmd) {
+            Ok(status) => {
+                let exit_code = zygote_rs::decode_exit_status(status);
+                log::info!("Zygote execution completed with exit code {}", exit_code);
+                Some(Ok(SpawnOutcome::Completed(exit_code)))
             }
-        };
+            Err(e) => {
+                log::warn!(
+                    "Zygote pool execution failed: {:?}, falling back to cold start",
+                    e
+                );
+                None
+            }
+        }
+    }
 
-        let args: Vec<CString> = std::iter::once(program.clone())
-            .chain(parts.map(|s| {
-                CString::new(s).unwrap_or_else(|_| {
-                    let _ = nix::unistd::write(
-                        std::io::stderr(),
-                        b"Invalid argument: contains null byte\n",
-                    );
-                    kernel_rs::exit_raw(1);
-                })
-            }))
-            .collect();
+    /// Execute a pre-allocated command and argument list in the post-fork child.
+    /// Performs no heap allocation and never acquires logger locks.
+    fn exec_command(&self, program: &std::ffi::CString, args: &[std::ffi::CString]) -> ! {
+        use nix::unistd::execvp;
 
-        match execvp(&program, &args) {
+        match execvp(program, args) {
             Err(_) => {
                 let _ = nix::unistd::write(
                     std::io::stderr(),
                     b"execvp failed (hint: use 'phantom run <image> <command>' to execute commands)\n",
                 );
-                kernel_rs::exit_raw(127);
+                // SAFETY: _exit is async-signal-safe and avoids flushing parent stdio buffers.
+                unsafe { libc::_exit(127) };
             }
             Ok(_) => unreachable!("execvp should never return on success"),
         }
     }
 
-    fn apply_security_policies(&self, mode: ExecutionMode) -> Result<(), PhantomError> {
+    fn apply_security_policies(&self, mode: ExecutionMode) -> Result<(), &'static str> {
         self.apply_landlock(mode)?;
         self.apply_seccomp(mode)?;
         self.apply_network_isolation(mode)?;
@@ -557,95 +560,82 @@ impl AdaptiveEngine {
         Ok(())
     }
 
-    fn apply_capabilities(&self, mode: ExecutionMode) -> Result<(), PhantomError> {
-        let caps_to_drop: Vec<&str> = match mode {
-            ExecutionMode::Sandbox => vec!["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE"],
-            ExecutionMode::Hardened => vec![
-                "CAP_SYS_ADMIN",
-                "CAP_NET_ADMIN",
-                "CAP_NET_RAW",
-                "CAP_SYS_PTRACE",
-                "CAP_MKNOD",
-                "CAP_SYS_MODULE",
-                "CAP_SYS_RAWIO",
-            ],
-            ExecutionMode::Wasm => vec![
-                "CAP_SYS_ADMIN",
-                "CAP_NET_ADMIN",
-                "CAP_NET_RAW",
-                "CAP_SYS_PTRACE",
-                "CAP_MKNOD",
-                "CAP_SYS_MODULE",
-                "CAP_SYS_RAWIO",
-                "CAP_FOWNER",
-                "CAP_FSETID",
-            ],
+    fn apply_capabilities(&self, mode: ExecutionMode) -> Result<(), &'static str> {
+        const SANDBOX_CAPS: &[&str] = &["CAP_SYS_ADMIN", "CAP_NET_ADMIN", "CAP_SYS_PTRACE"];
+        const HARDENED_CAPS: &[&str] = &[
+            "CAP_SYS_ADMIN",
+            "CAP_NET_ADMIN",
+            "CAP_NET_RAW",
+            "CAP_SYS_PTRACE",
+            "CAP_MKNOD",
+            "CAP_SYS_MODULE",
+            "CAP_SYS_RAWIO",
+        ];
+        const WASM_CAPS: &[&str] = &[
+            "CAP_SYS_ADMIN",
+            "CAP_NET_ADMIN",
+            "CAP_NET_RAW",
+            "CAP_SYS_PTRACE",
+            "CAP_MKNOD",
+            "CAP_SYS_MODULE",
+            "CAP_SYS_RAWIO",
+            "CAP_FOWNER",
+            "CAP_FSETID",
+        ];
+
+        let caps_to_drop: &[&str] = match mode {
+            ExecutionMode::Sandbox => SANDBOX_CAPS,
+            ExecutionMode::Hardened => HARDENED_CAPS,
+            ExecutionMode::Wasm => WASM_CAPS,
         };
 
-        if let Err(e) = drop_capabilities(&caps_to_drop) {
-            return Err(PhantomError::Internal(format!(
-                "Failed to drop capabilities for {:?} mode: {:?}",
-                mode, e
-            )));
+        if drop_capabilities(caps_to_drop).is_err() {
+            return Err("Failed to drop capabilities\n");
         }
-        log::info!("✅ Capabilities dropped for {:?} mode", mode);
         Ok(())
     }
 
-    fn apply_landlock(&self, mode: ExecutionMode) -> Result<(), PhantomError> {
+    fn apply_landlock(&self, mode: ExecutionMode) -> Result<(), &'static str> {
         let ctx = match landlock_rs::LandlockContext::new() {
             Some(c) => c,
             None => {
-                return Err(PhantomError::Internal(
-                    "Landlock not available (requires kernel 5.13+)".to_string(),
-                ));
+                return Err("Landlock not available (requires kernel 5.13+)\n");
             }
         };
 
-        let allowed_paths = match mode {
-            ExecutionMode::Sandbox => vec!["/usr", "/lib", "/tmp"],
-            ExecutionMode::Hardened => vec!["/usr/bin"],
-            ExecutionMode::Wasm => vec!["/tmp"],
+        const SANDBOX_PATHS: &[&str] = &["/usr", "/lib", "/tmp"];
+        const HARDENED_PATHS: &[&str] = &["/usr/bin"];
+        const WASM_PATHS: &[&str] = &["/tmp"];
+
+        let allowed_paths: &[&str] = match mode {
+            ExecutionMode::Sandbox => SANDBOX_PATHS,
+            ExecutionMode::Hardened => HARDENED_PATHS,
+            ExecutionMode::Wasm => WASM_PATHS,
         };
 
         for path in allowed_paths {
             let access_rights = 0x5;
-
-            if ctx.add_rule(path, access_rights).is_err() {
-                log::warn!(
-                    "Failed to add Landlock rule for {} (path may not exist)",
-                    path
-                );
-                continue;
-            }
+            let _ = ctx.add_rule(path, access_rights);
         }
 
         if ctx.apply().is_err() {
-            return Err(PhantomError::Internal(
-                "Failed to apply Landlock ruleset".to_string(),
-            ));
+            return Err("Failed to apply Landlock ruleset\n");
         }
 
-        log::info!("✅ Landlock policy applied for {:?} mode", mode);
         Ok(())
     }
 
-    fn apply_hardware_isolation(&self, profile: &HardwareProfile) -> Result<(), PhantomError> {
+    fn apply_hardware_isolation(&self, profile: &HardwareProfile) -> Result<(), &'static str> {
         if let Some(ref cpus) = profile.cpu_affinity
             && !cpus.is_empty()
+            && memory_rs::set_cpu_affinity(cpus).is_err()
         {
-            if memory_rs::set_cpu_affinity(cpus).is_err() {
-                return Err(PhantomError::Internal(
-                    "Failed to set CPU affinity".to_string(),
-                ));
-            }
-            log::info!("✅ CPU affinity applied: {:?}", cpus);
+            return Err("Failed to set CPU affinity\n");
         }
 
         #[cfg(feature = "numa")]
         if let Some(node) = profile.numa_node {
             memory_rs::NumaManager::bind_node(node as i32);
-            log::info!("✅ NUMA policy applied: node {}", node);
         }
 
         Ok(())
@@ -730,39 +720,31 @@ impl AdaptiveEngine {
         Ok(())
     }
 
-    fn apply_seccomp(&self, mode: ExecutionMode) -> Result<(), PhantomError> {
+    fn apply_seccomp(&self, mode: ExecutionMode) -> Result<(), &'static str> {
         let profile_name = match mode {
             ExecutionMode::Sandbox => "default",
             ExecutionMode::Hardened => "hardened",
             ExecutionMode::Wasm => "strict",
         };
 
-        if let Err(e) = seccomp_rs::apply_profile(profile_name) {
-            return Err(PhantomError::Internal(format!(
-                "Failed to apply seccomp profile '{}': {:?}",
-                profile_name, e
-            )));
+        if seccomp_rs::apply_profile(profile_name).is_err() {
+            return Err("Failed to apply seccomp profile\n");
         }
-        log::info!("✅ Seccomp profile applied for {:?} mode", mode);
 
         Ok(())
     }
 
-    fn apply_network_isolation(&self, mode: ExecutionMode) -> Result<(), PhantomError> {
+    fn apply_network_isolation(&self, mode: ExecutionMode) -> Result<(), &'static str> {
         if mode == ExecutionMode::Sandbox || mode == ExecutionMode::Hardened {
             match network_rs::NetworkNamespace::new() {
-                Some(_ns) => {
-                    log::info!("✅ Network namespace created for {:?} mode", mode);
-                }
+                Some(_ns) => {}
                 None => {
-                    // Creating a netns needs CAP_SYS_ADMIN in the current
-                    // user namespace. On an unprivileged host (no userns
-                    // around the host fork-exec path) that fails EPERM;
-                    // degrade gracefully like the cgroup/capability paths
-                    // instead of aborting the command before exec.
-                    log::warn!(
-                        "Failed to create network namespace for {:?} mode (requires CAP_SYS_ADMIN); continuing with host network namespace",
-                        mode
+                    if mode == ExecutionMode::Hardened {
+                        return Err("Failed to create network namespace in Hardened mode\n");
+                    }
+                    let _ = nix::unistd::write(
+                        std::io::stderr(),
+                        b"warning: failed to create network namespace for Sandbox mode; continuing with host network namespace\n",
                     );
                 }
             };

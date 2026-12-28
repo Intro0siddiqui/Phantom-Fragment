@@ -127,8 +127,38 @@ fn access_rights_to_flags(access_rights: u64, is_dir: bool) -> BitFlags<AccessFs
     access
 }
 
+fn open_path_nofollow(path: &Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    // Linux open(2) flags (avoiding a new libc dependency).
+    // O_PATH avoids opening/reading the target; O_NOFOLLOW blocks symlink
+    // swaps; O_CLOEXEC prevents FD leaks across exec.
+    const O_PATH: i32 = 0o1000_0000;
+    const O_CLOEXEC: i32 = 0o200_0000;
+    #[cfg(any(target_arch = "arm", target_arch = "aarch64"))]
+    const O_NOFOLLOW: i32 = 0o0010_0000;
+    #[cfg(not(any(target_arch = "arm", target_arch = "aarch64")))]
+    const O_NOFOLLOW: i32 = 0o0040_0000;
+
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(O_PATH | O_CLOEXEC | O_NOFOLLOW)
+        .open(path)?;
+
+    // On Linux, open(O_PATH | O_NOFOLLOW) returns an FD referring to the symlink
+    // itself rather than failing with ELOOP. Reject it via fstat on the open FD.
+    if file.metadata()?.file_type().is_symlink() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "refusing to follow symlink",
+        ));
+    }
+
+    Ok(file)
+}
+
 struct LandlockState {
-    pending_rules: Vec<(PathBuf, u64)>,
+    pending_rules: Vec<(std::fs::File, PathBuf, u64)>,
     pending_net_rules: Vec<(u16, BitFlags<AccessNet>)>,
     applied: bool,
 }
@@ -183,15 +213,14 @@ impl LandlockContext {
         }
 
         let path_obj = Path::new(path);
-        // Validate that the path can be opened now so callers relying on
-        // add_rule() errors for missing/unopenable paths keep the same behavior.
-        if let Err(e) = std::fs::File::open(path_obj) {
-            return Err(format!("Failed to open path {}: {}", path, e));
-        }
+        // Open once with O_PATH | O_CLOEXEC | O_NOFOLLOW and retain the FD so
+        // apply() binds the exact inode validated here without re-opening.
+        let file = open_path_nofollow(path_obj)
+            .map_err(|e| format!("Failed to open path {}: {}", path, e))?;
 
         state
             .pending_rules
-            .push((path_obj.to_path_buf(), access_rights));
+            .push((file, path_obj.to_path_buf(), access_rights));
         Ok(())
     }
 
@@ -264,9 +293,7 @@ impl LandlockContext {
             .create()
             .map_err(|e| format!("Failed to create Landlock ruleset: {}", e))?;
 
-        for (path_buf, access_rights) in pending_rules {
-            let file = std::fs::File::open(&path_buf)
-                .map_err(|e| format!("Failed to open path {}: {}", path_buf.display(), e))?;
+        for (file, path_buf, access_rights) in pending_rules {
             let is_dir = file.metadata().map(|m| m.is_dir()).unwrap_or(false);
             let access = access_rights_to_flags(access_rights, is_dir);
             let rule = PathBeneath::new(file, access);
@@ -368,6 +395,24 @@ mod tests {
                 ACCESS_EXECUTE,
             )
             .expect("failed to add rule");
+    }
+
+    #[test]
+    fn context_add_rule_rejects_symlink() {
+        let dir = TempDir::new("context-add-rule-symlink");
+        let target = dir.0.join("target");
+        let link = dir.0.join("link");
+        fs::write(&target, b"ok").expect("failed to create target file");
+        std::os::unix::fs::symlink(&target, &link).expect("failed to create symlink");
+
+        let context = LandlockContext::new().expect("Landlock should be available on this kernel");
+        let err = context
+            .add_rule(
+                link.to_str().expect("symlink path is not UTF-8"),
+                ACCESS_READ,
+            )
+            .expect_err("add_rule must reject symlinks via O_NOFOLLOW");
+        assert!(err.contains("Failed to open path"), "unexpected error: {err}");
     }
 
     #[test]

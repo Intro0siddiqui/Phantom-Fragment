@@ -325,15 +325,31 @@ fn setup_rootfs(rootfs: [*:0]const u8) ?[]const u8 {
     return null;
 }
 
-/// Fork a grandchild, exec the command in it, wait for it, and report the raw
-/// wait status to the parent over the socket.
-fn fork_exec(socket_fd: i32, path: [*:0]const u8, argv: [*]?[*:0]u8, envp: [*]?[*:0]u8) void {
+/// Fork a grandchild, apply per-command cwd and namespace flags inside it,
+/// exec the command, wait for it, and report the raw wait status to the parent
+/// over the socket.
+fn fork_exec(
+    socket_fd: i32,
+    path: [*:0]const u8,
+    argv: [*]?[*:0]u8,
+    envp: [*]?[*:0]u8,
+    cwd: ?[*:0]const u8,
+    unshare_flags: u32,
+) void {
     const pid = do_clone();
     if (pid == 0) {
         // Grandchildren must get default SIGPIPE behaviour: only the zygote
         // itself wants EPIPE instead of death when the pool goes away.
         set_sigpipe(linux.SIG.DFL);
         close_syscall(socket_fd);
+        if (cwd) |dir| {
+            if (chdir_syscall(dir) < 0) {
+                linux.exit(126);
+            }
+        }
+        if (unshare_flags != 0 and unshare_syscall(unshare_flags) < 0) {
+            linux.exit(126);
+        }
         _ = execve_syscall(path, argv, envp);
         linux.exit(126);
     } else if (pid > 0) {
@@ -546,18 +562,8 @@ fn child_loop(socket_fd: i32) noreturn {
                     write_error(socket_fd, "exec_path required");
                     continue :cmd_loop;
                 };
-                if (cwd) |dir| {
-                    if (chdir_syscall(dir) < 0) {
-                        write_error(socket_fd, "chdir failed");
-                        continue :cmd_loop;
-                    }
-                }
-                if (flags != 0 and unshare_syscall(flags) < 0) {
-                    write_error(socket_fd, "unshare failed");
-                    continue :cmd_loop;
-                }
                 argv[0] = path;
-                fork_exec(socket_fd, path, argv[0..].ptr, envp[0..].ptr);
+                fork_exec(socket_fd, path, argv[0..].ptr, envp[0..].ptr, cwd, flags);
             },
             // Legacy/generic spawn (cmd_type 0).
             else => {
@@ -574,18 +580,8 @@ fn child_loop(socket_fd: i32) noreturn {
                     }
                     rem_flags &= ~CLONE_NEWNS;
                 }
-                if (cwd) |dir| {
-                    if (chdir_syscall(dir) < 0) {
-                        write_error(socket_fd, "chdir failed");
-                        continue :cmd_loop;
-                    }
-                }
-                if (rem_flags != 0 and unshare_syscall(rem_flags) < 0) {
-                    write_error(socket_fd, "unshare failed");
-                    continue :cmd_loop;
-                }
                 argv[0] = path;
-                fork_exec(socket_fd, path, argv[0..].ptr, envp[0..].ptr);
+                fork_exec(socket_fd, path, argv[0..].ptr, envp[0..].ptr, cwd, rem_flags);
             },
         }
     }

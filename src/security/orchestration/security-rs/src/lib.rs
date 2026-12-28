@@ -4,6 +4,8 @@ use anyhow::Result;
 #[cfg(feature = "bpf-lsm")]
 use aya::Ebpf;
 use cgroups_rs::{CgroupManager, IoLimits, UserSliceStatus};
+#[cfg(target_arch = "x86_64")]
+use libseccomp::ScmpArch;
 use libseccomp::{ScmpAction, ScmpFilterContext, ScmpSyscall};
 use log::{info, warn};
 use std::os::linux::fs::MetadataExt;
@@ -501,7 +503,17 @@ impl SecurityManager {
         container_id: &str,
         rules: &[SeccompRule],
     ) -> Result<(), PhantomError> {
-        if rules.is_empty() {
+        // Fail closed (KillThread) for allowlists (any SCMP_ACT_ALLOW rule).
+        // Denylists (restrictive rules only) must default to Allow so unmentioned
+        // syscalls are not killed.
+        let is_allowlist = rules.iter().any(|r| r.action == "SCMP_ACT_ALLOW");
+        let default_action = if is_allowlist {
+            ScmpAction::KillThread
+        } else {
+            ScmpAction::Allow
+        };
+
+        if rules.is_empty() && default_action == ScmpAction::Allow {
             info!(
                 "No seccomp rules configured for container: {}; skipping seccomp filter",
                 container_id
@@ -515,19 +527,27 @@ impl SecurityManager {
             container_id
         );
 
-        // Fail closed (KillThread) for allowlists (any SCMP_ACT_ALLOW rule).
-        // Denylists (restrictive rules only) must default to Allow so unmentioned
-        // syscalls are not killed.
-        let is_allowlist = rules.iter().any(|r| r.action == "SCMP_ACT_ALLOW");
-        let default_action = if is_allowlist {
-            ScmpAction::KillThread
-        } else {
-            ScmpAction::Allow
-        };
-
         let mut filter = ScmpFilterContext::new(default_action).map_err(|e| {
             PhantomError::Internal(format!("Failed to create seccomp filter: {}", e))
         })?;
+
+        #[cfg(target_arch = "x86_64")]
+        {
+            // libseccomp 0.4's add_arch() already returns Ok when the arch is
+            // already present (-EEXIST); any Err is a real failure and must fail closed.
+            filter.add_arch(ScmpArch::X86).map_err(|e| {
+                PhantomError::Internal(format!(
+                    "Failed to add X86 compat arch to seccomp filter: {}",
+                    e
+                ))
+            })?;
+            filter.add_arch(ScmpArch::X32).map_err(|e| {
+                PhantomError::Internal(format!(
+                    "Failed to add X32 compat arch to seccomp filter: {}",
+                    e
+                ))
+            })?;
+        }
 
         for rule in rules {
             let syscall = ScmpSyscall::from_name(&rule.syscall).map_err(|_| {

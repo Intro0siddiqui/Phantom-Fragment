@@ -19,10 +19,13 @@ pub enum RegistryCommands {
         /// Username for authentication
         #[arg(long)]
         username: Option<String>,
-        /// Password for authentication
+        /// Password for authentication (prefer --password-stdin or PHANTOM_REGISTRY_PASSWORD)
         #[arg(long)]
         password: Option<String>,
-        /// Auth token
+        /// Read password from stdin instead of passing on the command line
+        #[arg(long)]
+        password_stdin: bool,
+        /// Auth token (prefer PHANTOM_REGISTRY_TOKEN)
         #[arg(long)]
         token: Option<String>,
         /// Skip TLS verification (insecure)
@@ -41,9 +44,12 @@ pub enum RegistryCommands {
         /// Username
         #[arg(long)]
         username: Option<String>,
-        /// Password (or use stdin if not provided)
+        /// Password (prefer --password-stdin or PHANTOM_REGISTRY_PASSWORD)
         #[arg(long)]
         password: Option<String>,
+        /// Read password from stdin instead of passing on the command line
+        #[arg(long)]
+        password_stdin: bool,
     },
     /// Logout from a registry
     Logout {
@@ -149,10 +155,42 @@ pub async fn exec(_ctx: CommandContext<'_>, command: RegistryCommands) -> Result
             url,
             username,
             password,
+            password_stdin,
             token,
             insecure,
         } => {
             print_header(&format!("Add Registry: {}", name));
+
+            if password.is_some() {
+                eprintln!(
+                    "  {} --password exposes secrets in process listings and shell history; prefer --password-stdin or PHANTOM_REGISTRY_PASSWORD",
+                    "Warning:".yellow()
+                );
+            }
+            if token.is_some() {
+                eprintln!(
+                    "  {} --token exposes secrets in process listings and shell history; prefer PHANTOM_REGISTRY_TOKEN",
+                    "Warning:".yellow()
+                );
+            }
+
+            let mut resolved_password = if let Some(pass) = password {
+                Some(pass)
+            } else if password_stdin {
+                Some(read_secret_from_stdin()?)
+            } else {
+                std::env::var("PHANTOM_REGISTRY_PASSWORD")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            };
+
+            let mut resolved_token = if token.is_some() {
+                token
+            } else {
+                std::env::var("PHANTOM_REGISTRY_TOKEN")
+                    .ok()
+                    .filter(|s| !s.is_empty())
+            };
 
             let registry_url = url.unwrap_or_else(|| format!("https://{}", name));
 
@@ -161,7 +199,7 @@ pub async fn exec(_ctx: CommandContext<'_>, command: RegistryCommands) -> Result
             println!(
                 "  {:<20} {}",
                 "Auth:".yellow(),
-                if username.is_some() || token.is_some() {
+                if username.is_some() || resolved_password.is_some() || resolved_token.is_some() {
                     "Yes"
                 } else {
                     "No"
@@ -174,8 +212,24 @@ pub async fn exec(_ctx: CommandContext<'_>, command: RegistryCommands) -> Result
             );
             println!();
 
-            // Save to config
-            save_registry_config(&name, &registry_url, username, password, token, insecure)?;
+            // Save to config (and persist credentials if provided)
+            let save_res = save_registry_config(
+                &name,
+                &registry_url,
+                username,
+                resolved_password.clone(),
+                resolved_token.clone(),
+                insecure,
+            )
+            .await;
+
+            if let Some(ref mut pass) = resolved_password {
+                pass.zeroize();
+            }
+            if let Some(ref mut tok) = resolved_token {
+                tok.zeroize();
+            }
+            save_res?;
 
             println!("  {} Registry '{}' added successfully", "✓".green(), name);
             println!();
@@ -197,8 +251,16 @@ pub async fn exec(_ctx: CommandContext<'_>, command: RegistryCommands) -> Result
             name,
             username,
             password,
+            password_stdin,
         } => {
             print_header(&format!("Login to Registry: {}", name));
+
+            if password.is_some() {
+                eprintln!(
+                    "  {} --password exposes secrets in process listings and shell history; prefer --password-stdin or PHANTOM_REGISTRY_PASSWORD",
+                    "Warning:".yellow()
+                );
+            }
 
             let username = if let Some(user) = username {
                 user
@@ -215,6 +277,12 @@ pub async fn exec(_ctx: CommandContext<'_>, command: RegistryCommands) -> Result
 
             let mut password = if let Some(pass) = password {
                 pass
+            } else if password_stdin {
+                read_secret_from_stdin()?
+            } else if let Ok(env_pass) = std::env::var("PHANTOM_REGISTRY_PASSWORD")
+                && !env_pass.is_empty()
+            {
+                env_pass
             } else {
                 // Use rpassword for hidden password input
                 match rpassword::prompt_password("  Password: ") {
@@ -498,6 +566,66 @@ impl RegistryConfig {
     }
 }
 
+fn read_secret_from_stdin() -> Result<String> {
+    use std::io::Read;
+    let mut input = String::new();
+    std::io::stdin()
+        .read_to_string(&mut input)
+        .context("Failed to read secret from stdin")?;
+    Ok(input.trim_end_matches(&['\r', '\n'][..]).to_string())
+}
+
+fn write_secure_file_atomic(path: &std::path::Path, content: &str) -> Result<()> {
+    use std::io::Write;
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("Path has no parent directory: {}", path.display()))?;
+    std::fs::create_dir_all(parent)?;
+
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let pid = std::process::id();
+    let tmp_name = format!(
+        ".{}.tmp.{}.{}",
+        path.file_name().and_then(|n| n.to_str()).unwrap_or("tmp"),
+        pid,
+        nanos
+    );
+    let tmp_path = parent.join(tmp_name);
+
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+
+    let mut file = opts
+        .open(&tmp_path)
+        .with_context(|| format!("Failed to create temp file {}", tmp_path.display()))?;
+
+    if let Err(e) = file
+        .write_all(content.as_bytes())
+        .and_then(|_| file.sync_all())
+    {
+        drop(file);
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+    drop(file);
+
+    if let Err(e) = std::fs::rename(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e.into());
+    }
+
+    Ok(())
+}
+
 /// Get configured registries from config file
 fn get_configured_registries() -> std::collections::HashMap<String, RegistryConfig> {
     let mut registries = std::collections::HashMap::new();
@@ -519,6 +647,10 @@ fn get_configured_registries() -> std::collections::HashMap<String, RegistryConf
                 .and_then(|v| v.as_str())
                 .unwrap_or(&format!("https://{}", name))
                 .to_string();
+            let insecure = auth
+                .get("insecure")
+                .and_then(|v| v.as_bool())
+                .unwrap_or(false);
 
             registries.insert(
                 name.clone(),
@@ -526,7 +658,7 @@ fn get_configured_registries() -> std::collections::HashMap<String, RegistryConf
                     url,
                     username: None,
                     token: None,
-                    insecure: false,
+                    insecure,
                 },
             );
         }
@@ -535,13 +667,13 @@ fn get_configured_registries() -> std::collections::HashMap<String, RegistryConf
     registries
 }
 
-/// Save registry configuration
-fn save_registry_config(
+/// Save registry configuration (and credentials if provided)
+async fn save_registry_config(
     name: &str,
     url: &str,
-    _username: Option<String>,
-    _password: Option<String>,
-    _token: Option<String>,
+    username: Option<String>,
+    password: Option<String>,
+    token: Option<String>,
     insecure: bool,
 ) -> Result<()> {
     let home = std::env::var("HOME")
@@ -567,7 +699,7 @@ fn save_registry_config(
     };
 
     // Ensure auths object exists
-    if !config.get("auths").is_some() {
+    if config.get("auths").is_none() {
         config["auths"] = serde_json::json!({});
     }
 
@@ -579,6 +711,16 @@ fn save_registry_config(
 
     // Write config
     std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
+
+    // Persist credentials securely when any auth field is non-empty
+    let user = username.as_deref().unwrap_or("");
+    if let Some(tok) = token.as_deref().filter(|s| !s.is_empty()) {
+        save_registry_credentials(name, user, tok).await?;
+    } else if let Some(pass) = password.as_deref().filter(|s| !s.is_empty()) {
+        save_registry_credentials(name, user, pass).await?;
+    } else if !user.is_empty() {
+        save_registry_credentials(name, user, "").await?;
+    }
 
     Ok(())
 }
@@ -646,7 +788,7 @@ async fn save_registry_credentials(name: &str, username: &str, password: &str) -
     };
 
     // Ensure credentials object exists
-    if !config.get("credentials").is_some() {
+    if config.get("credentials").is_none() {
         config["credentials"] = serde_json::json!({});
     }
 
@@ -658,13 +800,8 @@ async fn save_registry_credentials(name: &str, username: &str, password: &str) -
         "version": 1,
     });
 
-    // Write config with secure permissions
-    std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&config_path, std::fs::Permissions::from_mode(0o600))?;
-    }
+    // Write config atomically with 0o600 permissions
+    write_secure_file_atomic(&config_path, &serde_json::to_string_pretty(&config)?)?;
 
     Ok(())
 }
@@ -693,6 +830,23 @@ fn remove_registry_config(name: &str) -> Result<bool> {
     Ok(false)
 }
 
+fn remove_credentials_entry_at(creds_path: &std::path::Path, name: &str) -> Result<bool> {
+    if !creds_path.exists() {
+        return Ok(false);
+    }
+
+    let content = std::fs::read_to_string(creds_path)?;
+    let mut creds: serde_json::Value = serde_json::from_str(&content)?;
+    if let Some(credentials) = creds.get_mut("credentials").and_then(|v| v.as_object_mut())
+        && credentials.remove(name).is_some()
+    {
+        write_secure_file_atomic(creds_path, &serde_json::to_string_pretty(&creds)?)?;
+        return Ok(true);
+    }
+
+    Ok(false)
+}
+
 /// Remove registry credentials
 fn remove_registry_credentials(name: &str) -> Result<bool> {
     let mut removed = remove_registry_config(name)?;
@@ -704,15 +858,8 @@ fn remove_registry_credentials(name: &str) -> Result<bool> {
         .join(".phantom")
         .join("credentials")
         .join("credentials.json");
-    if creds_path.exists() {
-        let content = std::fs::read_to_string(&creds_path)?;
-        let mut creds: serde_json::Value = serde_json::from_str(&content)?;
-        if let Some(obj) = creds.as_object_mut()
-            && obj.remove(name).is_some()
-        {
-            std::fs::write(&creds_path, serde_json::to_string_pretty(&creds)?)?;
-            removed = true;
-        }
+    if remove_credentials_entry_at(&creds_path, name)? {
+        removed = true;
     }
 
     Ok(removed)
@@ -918,4 +1065,70 @@ fn get_or_create_master_key(name: &str, config_dir: &std::path::Path) -> Result<
         .with_context(|| format!("Failed to create master keyfile {}", keyfile_path.display()))?;
     file.write_all(new_key.as_bytes())?;
     Ok(new_key)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_credentials_atomic_write_and_remove() {
+        let dir = std::env::temp_dir().join(format!(
+            "phantom_reg_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let creds_path = dir.join("credentials.json");
+
+        let initial = serde_json::json!({
+            "credentials": {
+                "reg-a.example.com": {
+                    "username": "alice",
+                    "encrypted_password": "abc",
+                    "algorithm": "aes-256-gcm",
+                    "version": 1
+                },
+                "reg-b.example.com": {
+                    "username": "bob",
+                    "encrypted_password": "def",
+                    "algorithm": "aes-256-gcm",
+                    "version": 1
+                }
+            }
+        });
+        write_secure_file_atomic(&creds_path, &serde_json::to_string_pretty(&initial).unwrap())
+            .unwrap();
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&creds_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let removed = remove_credentials_entry_at(&creds_path, "reg-a.example.com").unwrap();
+        assert!(removed);
+        assert!(
+            !remove_credentials_entry_at(&creds_path, "reg-a.example.com").unwrap(),
+            "second removal should return false"
+        );
+
+        let updated: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&creds_path).unwrap()).unwrap();
+        assert!(updated["credentials"].get("reg-a.example.com").is_none());
+        assert!(updated["credentials"].get("reg-b.example.com").is_some());
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&creds_path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
