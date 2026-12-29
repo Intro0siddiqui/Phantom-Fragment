@@ -12,12 +12,13 @@ use hyper::server::conn::http1;
 use hyper::service::service_fn;
 use hyper_util::rt::TokioIo;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, VecDeque};
 use std::convert::Infallible;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::sync::Mutex;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -28,6 +29,7 @@ use tokio::sync::Notify;
 use crate::commands::CommandContext;
 use crate::commands::images::{remove_cached_image, validate_image_name};
 use crate::commands::session::{self, SessionCreateOptions};
+use crate::io_utils::{get_log_path, strip_timestamp, tail_file};
 use crate::session::{SessionLaunchSpec, SessionMeta, SessionState, SessionStore, session_is_alive};
 
 const DOCKER_API_VERSION: &str = "1.45";
@@ -52,10 +54,28 @@ pub enum SystemCommands {
     DialStdio,
 }
 
+const MAX_BUFFERED_EVENTS: usize = 128;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockerEvent {
+    #[serde(rename = "Type")]
+    pub event_type: String,
+    #[serde(rename = "Action")]
+    pub action: String,
+    #[serde(rename = "Actor")]
+    pub actor: serde_json::Value,
+    pub time: u64,
+    #[serde(rename = "timeNano")]
+    pub time_nano: u64,
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     pub store: SessionStore,
     pub rootfs_dir: PathBuf,
+    /// Optional override for container log directory (defaults to `io_utils::get_log_path`).
+    pub logs_dir: Option<PathBuf>,
+    pub events: Arc<Mutex<VecDeque<DockerEvent>>>,
 }
 
 impl ApiState {
@@ -63,6 +83,35 @@ impl ApiState {
         Self {
             store: SessionStore::new(),
             rootfs_dir: ctx.paths.rootfs(),
+            logs_dir: None,
+            events: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_EVENTS))),
+        }
+    }
+
+    pub fn record_event(&self, event_type: &str, action: &str, id: &str) {
+        let now_ns = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let ev = DockerEvent {
+            event_type: event_type.to_string(),
+            action: action.to_string(),
+            actor: serde_json::json!({ "ID": id, "Attributes": {} }),
+            time: (now_ns / 1_000_000_000) as u64,
+            time_nano: now_ns as u64,
+        };
+        if let Ok(mut buf) = self.events.lock() {
+            if buf.len() >= MAX_BUFFERED_EVENTS {
+                buf.pop_front();
+            }
+            buf.push_back(ev);
+        }
+    }
+
+    fn log_path_for(&self, id: &str) -> PathBuf {
+        match &self.logs_dir {
+            Some(dir) => dir.join(format!("{id}.log")),
+            None => get_log_path(id),
         }
     }
 }
@@ -247,7 +296,82 @@ async fn handle_hyper_request(
             ));
         }
     };
+    let path = strip_api_version(uri.path());
+    if method == Method::POST && path == "/images/create" {
+        return Ok(handle_image_pull(&state, uri.query()).await);
+    }
     Ok(route_request(&state, &method, uri.path(), uri.query(), &body))
+}
+
+async fn handle_image_pull(state: &ApiState, raw_query: Option<&str>) -> Response<Full<Bytes>> {
+    let query = parse_query(raw_query);
+    let Some(from_image) = query.get("fromImage").map(String::as_str) else {
+        return json_error(StatusCode::BAD_REQUEST, "missing fromImage query parameter");
+    };
+    let full = match query.get("tag").filter(|t| !t.is_empty()) {
+        Some(tag) if !from_image.contains(':') => format!("{from_image}:{tag}"),
+        _ => from_image.to_string(),
+    };
+    if let Err(e) = validate_image_name(&full) {
+        return json_error(StatusCode::BAD_REQUEST, &format!("invalid image name: {e}"));
+    }
+    if state.rootfs_dir.join(&full).is_dir() {
+        state.record_event("image", "pull", &full);
+        let line = serde_json::json!({ "status": "Image is up to date", "id": full });
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from(format!("{line}\n"))))
+            .expect("build image create response");
+        return with_docker_headers(resp);
+    }
+
+    let puller = match image_puller::ImagePuller::with_config(image_puller::PullConfig {
+        verify: false,
+    }) {
+        Ok(p) => p,
+        Err(e) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("failed to create ImagePuller: {e}"),
+            );
+        }
+    };
+    match puller.pull(&full).await {
+        Ok(_) => {
+            state.record_event("image", "pull", &full);
+            let mut out = String::new();
+            out.push_str(&format!(
+                "{}\n",
+                serde_json::json!({ "status": format!("Pulling from {full}"), "id": full })
+            ));
+            out.push_str(&format!(
+                "{}\n",
+                serde_json::json!({ "status": "Pull complete", "id": full })
+            ));
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", "application/json")
+                .body(Full::new(Bytes::from(out)))
+                .expect("build image pull response");
+            with_docker_headers(resp)
+        }
+        Err(e) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            &format!("failed to pull image '{full}': {e}"),
+        ),
+    }
+}
+
+/// Encode a payload chunk with Docker's 8-byte multiplexed stream header.
+/// `stream_type`: `1` = stdout, `2` = stderr.
+pub(crate) fn encode_docker_frame(stream_type: u8, payload: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(8 + payload.len());
+    out.push(stream_type);
+    out.extend_from_slice(&[0u8; 3]);
+    out.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+    out.extend_from_slice(payload);
+    out
 }
 
 /// Strip an optional `/vX.YY` Docker API version prefix from a request path.
@@ -606,6 +730,36 @@ pub(crate) fn route_request(
         );
     }
 
+    if method == Method::GET && path == "/events" {
+        let since = query.get("since").and_then(|v| v.parse::<u64>().ok());
+        let until = query.get("until").and_then(|v| v.parse::<u64>().ok());
+        let mut out = String::new();
+        if let Ok(buf) = state.events.lock() {
+            for ev in buf.iter() {
+                if let Some(s) = since
+                    && ev.time < s
+                {
+                    continue;
+                }
+                if let Some(u) = until
+                    && ev.time > u
+                {
+                    continue;
+                }
+                if let Ok(line) = serde_json::to_string(ev) {
+                    out.push_str(&line);
+                    out.push('\n');
+                }
+            }
+        }
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from(out)))
+            .expect("build events response");
+        return with_docker_headers(resp);
+    }
+
     // ── Images ──
     if method == Method::GET && path == "/images/json" {
         let items: Vec<_> = list_cached_images(&state.rootfs_dir)
@@ -626,6 +780,7 @@ pub(crate) fn route_request(
             return json_error(StatusCode::BAD_REQUEST, &format!("invalid image name: {e}"));
         }
         let status = if state.rootfs_dir.join(&full).is_dir() {
+            state.record_event("image", "pull", &full);
             "Image is up to date"
         } else {
             "Image pull requested via phantom pull"
@@ -657,10 +812,13 @@ pub(crate) fn route_request(
                 return json_error(StatusCode::BAD_REQUEST, "invalid image name");
             }
             return match remove_cached_image(&state.rootfs_dir, &decoded) {
-                Ok(_) => json_response(
-                    StatusCode::OK,
-                    &serde_json::json!([{ "Deleted": decoded }]),
-                ),
+                Ok(_) => {
+                    state.record_event("image", "delete", &decoded);
+                    json_response(
+                        StatusCode::OK,
+                        &serde_json::json!([{ "Deleted": decoded }]),
+                    )
+                }
                 Err(e) => {
                     let msg = format!("{e}");
                     let code = if msg.to_lowercase().contains("not found") {
@@ -767,6 +925,7 @@ pub(crate) fn route_request(
         }
         drop(lock);
 
+        state.record_event("container", "create", &name);
         return json_response(
             StatusCode::CREATED,
             &serde_json::json!({ "Id": name, "Warnings": [] }),
@@ -822,7 +981,10 @@ pub(crate) fn route_request(
                 ports: &[],
             };
             return match session::create_with_options(&opts) {
-                Ok(()) => empty_response(StatusCode::NO_CONTENT),
+                Ok(()) => {
+                    state.record_event("container", "start", &id);
+                    empty_response(StatusCode::NO_CONTENT)
+                }
                 Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
             };
         }
@@ -842,7 +1004,10 @@ pub(crate) fn route_request(
             }
             let _ = SessionStore::mark_stop_requested(&id);
             return match session::kill(&id) {
-                Ok(()) => empty_response(StatusCode::NO_CONTENT),
+                Ok(()) => {
+                    state.record_event("container", "stop", &id);
+                    empty_response(StatusCode::NO_CONTENT)
+                }
                 Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
             };
         }
@@ -859,9 +1024,66 @@ pub(crate) fn route_request(
             };
             let _ = SessionStore::mark_stop_requested(&id);
             return match session::kill(&id) {
-                Ok(()) => empty_response(StatusCode::NO_CONTENT),
+                Ok(()) => {
+                    state.record_event("container", "kill", &id);
+                    empty_response(StatusCode::NO_CONTENT)
+                }
                 Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
             };
+        }
+        if method == Method::GET
+            && let Some(id) = rest.strip_suffix("/logs")
+        {
+            let id = percent_decode(id);
+            let meta = match state.store.load(&id) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    return json_error(StatusCode::NOT_FOUND, &format!("No such container: {id}"));
+                }
+                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+            };
+            let include_stdout = query.get("stdout").is_none_or(|v| is_truthy(Some(v)));
+            let include_stderr = query.get("stderr").is_none_or(|v| is_truthy(Some(v)));
+            let show_timestamps = is_truthy(query.get("timestamps"));
+            let tail_n = query
+                .get("tail")
+                .filter(|t| t.as_str() != "all")
+                .and_then(|t| t.parse::<usize>().ok());
+
+            let mut body_bytes = Vec::new();
+            let log_path = state.log_path_for(&id);
+            if (include_stdout || include_stderr) && log_path.exists() {
+                let raw_lines = match tail_n {
+                    Some(n) => tail_file(log_path, n).unwrap_or_default(),
+                    None => std::fs::read_to_string(log_path)
+                        .map(|s| s.lines().map(String::from).collect())
+                        .unwrap_or_default(),
+                };
+                for line in raw_lines {
+                    let formatted = if show_timestamps {
+                        format!("{line}\n")
+                    } else {
+                        format!("{}\n", strip_timestamp(&line))
+                    };
+                    if meta.pty {
+                        body_bytes.extend_from_slice(formatted.as_bytes());
+                    } else {
+                        body_bytes.extend_from_slice(&encode_docker_frame(1, formatted.as_bytes()));
+                    }
+                }
+            }
+
+            let content_type = if meta.pty {
+                "application/vnd.docker.raw-stream"
+            } else {
+                "application/vnd.docker.multiplexed-stream"
+            };
+            let resp = Response::builder()
+                .status(StatusCode::OK)
+                .header("Content-Type", content_type)
+                .body(Full::new(Bytes::from(body_bytes)))
+                .expect("build logs response");
+            return with_docker_headers(resp);
         }
         if method == Method::POST
             && let Some(id) = rest.strip_suffix("/wait")
@@ -903,7 +1125,10 @@ pub(crate) fn route_request(
                 let _ = session::kill(&id);
             }
             return match state.store.remove(&id) {
-                Ok(()) => empty_response(StatusCode::NO_CONTENT),
+                Ok(()) => {
+                    state.record_event("container", "destroy", &id);
+                    empty_response(StatusCode::NO_CONTENT)
+                }
                 Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
             };
         }
@@ -925,9 +1150,13 @@ mod tests {
         let rootfs = dir.path().join("rootfs");
         std::fs::create_dir_all(&sessions).unwrap();
         std::fs::create_dir_all(&rootfs).unwrap();
+        let logs = dir.path().join("logs");
+        std::fs::create_dir_all(&logs).unwrap();
         let state = ApiState {
             store: SessionStore::with_dir(sessions),
             rootfs_dir: rootfs,
+            logs_dir: Some(logs),
+            events: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_EVENTS))),
         };
         (dir, state)
     }
@@ -1115,5 +1344,124 @@ mod tests {
             } => {}
             _ => panic!("expected Commands::System::DialStdio"),
         }
+    }
+
+    #[test]
+    fn docker_multiplex_frame_encoding() {
+        let frame = encode_docker_frame(1, b"hello\n");
+        assert_eq!(frame.len(), 8 + 6);
+        assert_eq!(&frame[0..4], &[1, 0, 0, 0]);
+        assert_eq!(&frame[4..8], &6u32.to_be_bytes());
+        assert_eq!(&frame[8..], b"hello\n");
+    }
+
+    #[tokio::test]
+    async fn container_logs_tail_timestamps_and_tty_framing() {
+        let (_tmp, state) = test_state();
+        let logs_dir = state.logs_dir.clone().unwrap();
+
+        for (name, tty) in [("mux", false), ("raw", true)] {
+            let payload = serde_json::json!({
+                "Image": "alpine",
+                "Cmd": ["sh"],
+                "Tty": tty,
+            });
+            let c = route_request(
+                &state,
+                &Method::POST,
+                "/containers/create",
+                Some(&format!("name={name}")),
+                &serde_json::to_vec(&payload).unwrap(),
+            );
+            assert_eq!(c.status(), StatusCode::CREATED);
+            std::fs::write(
+                logs_dir.join(format!("{name}.log")),
+                "2026-12-29 10:00:00 │ first\n2026-12-29 10:00:01 │ second\n2026-12-29 10:00:02 │ third\n",
+            )
+            .unwrap();
+        }
+
+        // Non-TTY multiplexed stream with tail=2 and timestamps=0
+        let mux_resp = route_request(
+            &state,
+            &Method::GET,
+            "/containers/mux/logs",
+            Some("stdout=1&tail=2&timestamps=0"),
+            &[],
+        );
+        assert_eq!(mux_resp.status(), StatusCode::OK);
+        assert_eq!(
+            mux_resp.headers().get("Content-Type").unwrap(),
+            "application/vnd.docker.multiplexed-stream"
+        );
+        let bytes = body_bytes(mux_resp).await;
+        let expected_line1 = encode_docker_frame(1, b"second\n");
+        let expected_line2 = encode_docker_frame(1, b"third\n");
+        let mut expected = Vec::new();
+        expected.extend_from_slice(&expected_line1);
+        expected.extend_from_slice(&expected_line2);
+        assert_eq!(&bytes[..], &expected[..]);
+
+        // TTY raw stream with timestamps=1
+        let raw_resp = route_request(
+            &state,
+            &Method::GET,
+            "/containers/raw/logs",
+            Some("stdout=1&tail=1&timestamps=1"),
+            &[],
+        );
+        assert_eq!(raw_resp.status(), StatusCode::OK);
+        assert_eq!(
+            raw_resp.headers().get("Content-Type").unwrap(),
+            "application/vnd.docker.raw-stream"
+        );
+        assert_eq!(
+            &body_bytes(raw_resp).await[..],
+            "2026-12-29 10:00:02 │ third\n".as_bytes()
+        );
+
+        let missing = route_request(&state, &Method::GET, "/containers/nope/logs", None, &[]);
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn events_and_cached_image_pull_record_lifecycle() {
+        let (_tmp, state) = test_state();
+        std::fs::create_dir_all(state.rootfs_dir.join("alpine")).unwrap();
+
+        let pull_resp = handle_image_pull(&state, Some("fromImage=alpine")).await;
+        assert_eq!(pull_resp.status(), StatusCode::OK);
+        let pull_text = String::from_utf8(body_bytes(pull_resp).await.to_vec()).unwrap();
+        assert!(pull_text.contains("Image is up to date"));
+
+        let payload = serde_json::json!({ "Image": "alpine", "Cmd": ["true"] });
+        let create = route_request(
+            &state,
+            &Method::POST,
+            "/containers/create",
+            Some("name=ev-demo"),
+            &serde_json::to_vec(&payload).unwrap(),
+        );
+        assert_eq!(create.status(), StatusCode::CREATED);
+        let del = route_request(&state, &Method::DELETE, "/containers/ev-demo", None, &[]);
+        assert_eq!(del.status(), StatusCode::NO_CONTENT);
+
+        let ev_resp = route_request(&state, &Method::GET, "/events", None, &[]);
+        assert_eq!(ev_resp.status(), StatusCode::OK);
+        let ev_text = String::from_utf8(body_bytes(ev_resp).await.to_vec()).unwrap();
+        let events: Vec<serde_json::Value> = ev_text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events.len(), 3);
+        assert_eq!(events[0]["Type"], "image");
+        assert_eq!(events[0]["Action"], "pull");
+        assert_eq!(events[0]["Actor"]["ID"], "alpine");
+        assert_eq!(events[1]["Type"], "container");
+        assert_eq!(events[1]["Action"], "create");
+        assert_eq!(events[1]["Actor"]["ID"], "ev-demo");
+        assert_eq!(events[2]["Type"], "container");
+        assert_eq!(events[2]["Action"], "destroy");
+        assert_eq!(events[2]["Actor"]["ID"], "ev-demo");
     }
 }
