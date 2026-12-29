@@ -14,7 +14,7 @@ use nix::sys::stat::Mode;
 use nix::unistd::{chdir, chroot, getgid, getpid, getppid, getuid, mkdir, symlinkat, unlink};
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::os::fd::{AsRawFd, RawFd};
+use std::os::fd::{AsFd, AsRawFd, BorrowedFd, RawFd};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
@@ -83,7 +83,6 @@ pub(crate) fn run(
 
     let (mut read_end, write_end) = std::io::pipe().context("create sandbox report pipe")?;
     let read_fd = read_end.as_raw_fd();
-    let write_fd = write_end.as_raw_fd();
     let parent_pid = getpid().as_raw();
 
     // SAFETY: the child only calls async-signal-safe syscalls and uses data
@@ -96,7 +95,7 @@ pub(crate) fn run(
                 std::io::Error::last_os_error()
             );
         }
-        0 => child_main(parent_pid, read_fd, write_fd, &setup, &exec),
+        0 => child_main(parent_pid, read_fd, write_end.as_fd(), &setup, &exec),
         pid => {
             drop(write_end);
 
@@ -269,35 +268,27 @@ fn resolve_executable(rootfs: &Path, program: &str, env: &[(String, String)]) ->
     program.to_string()
 }
 
-fn raw_write(fd: RawFd, bytes: &[u8]) {
+fn raw_write(fd: BorrowedFd<'_>, bytes: &[u8]) {
     let mut offset = 0;
     while offset < bytes.len() {
-        // SAFETY: writing to the pipe fd inherited from the parent.
-        let rc =
-            unsafe { nix::libc::write(fd, bytes[offset..].as_ptr().cast(), bytes.len() - offset) };
-        if rc < 0 {
-            if nix::errno::Errno::last() == nix::errno::Errno::EINTR {
-                continue;
-            }
-            break;
+        match nix::unistd::write(fd, &bytes[offset..]) {
+            Ok(0) => break,
+            Ok(n) => offset += n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
         }
-        if rc == 0 {
-            break;
-        }
-        offset += rc as usize;
     }
 }
 
-fn fail(fd: RawFd, step: &str) -> ! {
+fn fail(fd: BorrowedFd<'_>, step: &str) -> ! {
     raw_write(fd, step.as_bytes());
-    // SAFETY: `_exit(2)` is async-signal-safe and never unwinds.
-    unsafe { nix::libc::_exit(SETUP_FAILED) }
+    kernel_rs::exit_raw(SETUP_FAILED)
 }
 
 fn write_proc_file(
     path: &CStr,
     data: &[u8],
-    report_fd: RawFd,
+    report_fd: BorrowedFd<'_>,
     step: &'static str,
     missing_ok: bool,
 ) {
@@ -320,7 +311,7 @@ fn write_proc_file(
 fn child_main(
     parent_pid: i32,
     read_fd: RawFd,
-    write_fd: RawFd,
+    write_fd: BorrowedFd<'_>,
     setup: &Setup,
     exec: &ExecData,
 ) -> ! {
@@ -328,8 +319,7 @@ fn child_main(
     if getppid().as_raw() != parent_pid {
         fail(write_fd, "parent exited");
     }
-    // SAFETY: closing the pipe end we do not use is async-signal-safe.
-    unsafe { nix::libc::close(read_fd) };
+    let _ = nix::unistd::close(read_fd);
 
     let flags = CloneFlags::CLONE_NEWUSER
         | CloneFlags::CLONE_NEWNS
@@ -382,18 +372,14 @@ fn child_main(
         pid => {
             // The intermediate child stays in the host PID namespace and
             // mirrors the exit status of the PID-1 reaper.
-            // SAFETY: async-signal-safe close and _exit.
-            unsafe {
-                nix::libc::close(write_fd);
-            }
+            let _ = nix::unistd::close(write_fd.as_raw_fd());
             let code = wait_for(pid);
-            // SAFETY: async-signal-safe _exit.
-            unsafe { nix::libc::_exit(code) };
+            kernel_rs::exit_raw(code);
         }
     }
 }
 
-fn reaper_main(report_fd: RawFd, setup: &Setup, exec: &ExecData) -> ! {
+fn reaper_main(report_fd: BorrowedFd<'_>, setup: &Setup, exec: &ExecData) -> ! {
     let _ = nix::sys::prctl::set_pdeathsig(nix::sys::signal::Signal::SIGKILL);
 
     // /dev: fresh tmpfs with the standard device nodes.
@@ -537,21 +523,15 @@ fn reaper_main(report_fd: RawFd, setup: &Setup, exec: &ExecData) -> ! {
 
 /// Wait for `pid` and translate its wait status into an exit code.
 fn wait_for(pid: i32) -> i32 {
+    use nix::sys::wait::{WaitStatus, waitpid};
+    use nix::unistd::Pid;
     loop {
-        let mut status = 0;
-        // SAFETY: waitpid writes into the local `status`.
-        let rc = unsafe { nix::libc::waitpid(pid, &mut status, 0) };
-        if rc < 0 {
-            if nix::errno::Errno::last() == nix::errno::Errno::EINTR {
-                continue;
-            }
-            return SETUP_FAILED;
-        }
-        if nix::libc::WIFEXITED(status) {
-            return nix::libc::WEXITSTATUS(status);
-        }
-        if nix::libc::WIFSIGNALED(status) {
-            return 128 + nix::libc::WTERMSIG(status);
+        match waitpid(Pid::from_raw(pid), None) {
+            Ok(WaitStatus::Exited(_, code)) => return code,
+            Ok(WaitStatus::Signaled(_, sig, _)) => return 128 + sig as i32,
+            Ok(_) => continue,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => return SETUP_FAILED,
         }
     }
 }

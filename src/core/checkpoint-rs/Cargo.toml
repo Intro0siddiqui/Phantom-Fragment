@@ -8,6 +8,7 @@ description = "Rootless, zero-CRIU process checkpoint/restore with freestanding 
 
 [dependencies]
 anyhow.workspace = true
+kernel-rs = { path = "../kernel-rs" }
 libc.workspace = true
 nix = { workspace = true, features = ["fs", "process", "signal", "uio", "event", "poll", "mman", "user", "sched", "socket", "net", "term", "time"] }
 serde.workspace = true

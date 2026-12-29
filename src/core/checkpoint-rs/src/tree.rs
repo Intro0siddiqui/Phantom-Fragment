@@ -271,15 +271,17 @@ fn apply_node_pgid(
     } else {
         return;
     };
-    let rc = unsafe { libc::setpgid(new_pid, target_pgid) };
-    if rc == 0 {
-        pgid_map.insert(node.pgid, target_pgid);
-    } else {
-        let err = std::io::Error::last_os_error();
-        warnings.push(format!(
-            "setpgid({new_pid}, {target_pgid}) for saved pid {} failed: {err}",
-            node.pid
-        ));
+    use nix::unistd::Pid;
+    match nix::unistd::setpgid(Pid::from_raw(new_pid), Pid::from_raw(target_pgid)) {
+        Ok(()) => {
+            pgid_map.insert(node.pgid, target_pgid);
+        }
+        Err(err) => {
+            warnings.push(format!(
+                "setpgid({new_pid}, {target_pgid}) for saved pid {} failed: {err}",
+                node.pid
+            ));
+        }
     }
 }
 
@@ -307,7 +309,6 @@ fn restore_node_recursive(
     Ok(new_pid)
 }
 
-#[repr(C)]
 #[derive(Clone, Copy)]
 struct TreeNodeReport {
     saved_pid: i32,
@@ -317,6 +318,32 @@ struct TreeNodeReport {
     sid: i32,
     /// 0 = ok, otherwise errno from `setsid()` / `setpgid()` (non-fatal) or negative for fatal.
     status: i32,
+}
+
+impl TreeNodeReport {
+    const BYTE_LEN: usize = 24;
+
+    fn to_bytes(self) -> [u8; Self::BYTE_LEN] {
+        let mut out = [0u8; Self::BYTE_LEN];
+        out[0..4].copy_from_slice(&self.saved_pid.to_ne_bytes());
+        out[4..8].copy_from_slice(&self.ns_pid.to_ne_bytes());
+        out[8..12].copy_from_slice(&self.ppid.to_ne_bytes());
+        out[12..16].copy_from_slice(&self.pgid.to_ne_bytes());
+        out[16..20].copy_from_slice(&self.sid.to_ne_bytes());
+        out[20..24].copy_from_slice(&self.status.to_ne_bytes());
+        out
+    }
+
+    fn from_bytes(buf: &[u8; Self::BYTE_LEN]) -> Self {
+        Self {
+            saved_pid: i32::from_ne_bytes([buf[0], buf[1], buf[2], buf[3]]),
+            ns_pid: i32::from_ne_bytes([buf[4], buf[5], buf[6], buf[7]]),
+            ppid: i32::from_ne_bytes([buf[8], buf[9], buf[10], buf[11]]),
+            pgid: i32::from_ne_bytes([buf[12], buf[13], buf[14], buf[15]]),
+            sid: i32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]),
+            status: i32::from_ne_bytes([buf[20], buf[21], buf[22], buf[23]]),
+        }
+    }
 }
 
 fn preload_tree_bundles(
@@ -340,35 +367,27 @@ fn preload_tree_bundles(
     Ok(())
 }
 
-fn write_all_raw(fd: i32, bytes: &[u8]) {
+fn write_all_fd(fd: std::os::fd::BorrowedFd<'_>, bytes: &[u8]) {
     let mut off = 0usize;
     while off < bytes.len() {
-        let n = unsafe { libc::write(fd, bytes[off..].as_ptr().cast(), bytes.len() - off) };
-        if n <= 0 {
-            if n < 0 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            break;
+        match nix::unistd::write(fd, &bytes[off..]) {
+            Ok(0) => break,
+            Ok(n) => off += n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
         }
-        off += n as usize;
     }
 }
 
-fn read_exact_raw(fd: i32, buf: &mut [u8]) -> std::io::Result<usize> {
+fn read_exact_fd(fd: std::os::fd::BorrowedFd<'_>, buf: &mut [u8]) -> std::io::Result<usize> {
     let mut off = 0usize;
     while off < buf.len() {
-        let n = unsafe { libc::read(fd, buf[off..].as_mut_ptr().cast(), buf.len() - off) };
-        if n == 0 {
-            return Ok(off);
+        match nix::unistd::read(fd, &mut buf[off..]) {
+            Ok(0) => return Ok(off),
+            Ok(n) => off += n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(err) => return Err(std::io::Error::from_raw_os_error(err as i32)),
         }
-        if n < 0 {
-            let err = std::io::Error::last_os_error();
-            if err.raw_os_error() == Some(libc::EINTR) {
-                continue;
-            }
-            return Err(err);
-        }
-        off += n as usize;
     }
     Ok(off)
 }
@@ -377,75 +396,62 @@ fn spawn_tree_node_in_ns(
     node: &ProcessTreeNode,
     preps: &BTreeMap<i32, PreparedBundle>,
     pgid_map: &mut BTreeMap<i32, i32>,
-    report_wfd: i32,
+    report_wfd: std::os::fd::OwnedFd,
     preserve_pids: bool,
     child_opts: &RestoreOptions,
 ) -> ! {
-    let my_ns_pid = unsafe { libc::getpid() };
-    let my_ppid = unsafe { libc::getppid() };
+    use nix::fcntl::OFlag;
+    use nix::unistd::{Pid, getpgrp, getpid, getppid, getsid, pipe2, setpgid, setsid};
+    use std::os::fd::AsFd;
+
+    let my_ns_pid = getpid().as_raw();
+    let my_ppid = getppid().as_raw();
     let mut status = 0i32;
 
     // Apply session / process-group ownership BEFORE forking children so they
     // inherit the reconstructed sid/pgid, and never call setpgid(0, 0) before setsid().
     if node.sid == node.pid {
-        let rc = unsafe { libc::setsid() };
-        if rc >= 0 {
-            pgid_map.insert(node.pgid, my_ns_pid);
-        } else {
-            status = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EPERM);
+        match setsid() {
+            Ok(_) => {
+                pgid_map.insert(node.pgid, my_ns_pid);
+            }
+            Err(err) => status = err as i32,
         }
     } else if node.pgid == node.pid {
-        let rc = unsafe { libc::setpgid(0, 0) };
-        if rc == 0 {
-            pgid_map.insert(node.pgid, my_ns_pid);
-        } else {
-            status = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EPERM);
+        match setpgid(Pid::from_raw(0), Pid::from_raw(0)) {
+            Ok(()) => {
+                pgid_map.insert(node.pgid, my_ns_pid);
+            }
+            Err(err) => status = err as i32,
         }
-    } else if let Some(&mapped_pgid) = pgid_map.get(&node.pgid) {
-        let rc = unsafe { libc::setpgid(0, mapped_pgid) };
-        if rc != 0 {
-            status = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EPERM);
-        }
+    } else if let Some(&mapped_pgid) = pgid_map.get(&node.pgid)
+        && let Err(err) = setpgid(Pid::from_raw(0), Pid::from_raw(mapped_pgid))
+    {
+        status = err as i32;
     }
 
-    let my_pgid = unsafe { libc::getpgrp() };
-    let my_sid = unsafe { libc::getsid(0) };
+    let my_pgid = getpgrp().as_raw();
+    let my_sid = getsid(None).map(|p| p.as_raw()).unwrap_or(-1);
 
     // Fork children top-down while serializing ns_last_pid via a 1-byte ack pipe
     // so sibling forks never race on the namespace-global ns_last_pid knob.
     for child in &node.children {
-        let mut ack_fds = [0i32; 2];
-        if unsafe { libc::pipe2(ack_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-            let err = std::io::Error::last_os_error()
-                .raw_os_error()
-                .unwrap_or(libc::EIO);
-            let rep = TreeNodeReport {
-                saved_pid: node.pid,
-                ns_pid: my_ns_pid,
-                ppid: my_ppid,
-                pgid: my_pgid,
-                sid: my_sid,
-                status: -err,
-            };
-            let bytes = unsafe {
-                std::slice::from_raw_parts(
-                    (&rep as *const TreeNodeReport).cast::<u8>(),
-                    std::mem::size_of::<TreeNodeReport>(),
-                )
-            };
-            write_all_raw(report_wfd, bytes);
-            unsafe {
-                libc::close(report_wfd);
-                libc::_exit(96);
+        let (ack_rfd, ack_wfd) = match pipe2(OFlag::O_CLOEXEC) {
+            Ok(fds) => fds,
+            Err(err) => {
+                let rep = TreeNodeReport {
+                    saved_pid: node.pid,
+                    ns_pid: my_ns_pid,
+                    ppid: my_ppid,
+                    pgid: my_pgid,
+                    sid: my_sid,
+                    status: -(err as i32),
+                };
+                write_all_fd(report_wfd.as_fd(), &rep.to_bytes());
+                drop(report_wfd);
+                kernel_rs::exit_raw(96);
             }
-        }
-        let (ack_rfd, ack_wfd) = (ack_fds[0], ack_fds[1]);
+        };
 
         if preserve_pids
             && child.pid > 1
@@ -455,28 +461,24 @@ fn spawn_tree_node_in_ns(
                 "checkpoint-rs set_ns_last_pid({}) failed: {e:#}\n",
                 child.pid
             );
-            unsafe {
-                libc::write(2, msg.as_ptr().cast(), msg.len());
-                libc::close(ack_rfd);
-                libc::close(ack_wfd);
-                libc::close(report_wfd);
-                libc::_exit(97);
-            }
+            let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
+            drop(ack_rfd);
+            drop(ack_wfd);
+            drop(report_wfd);
+            kernel_rs::exit_raw(97);
         }
 
         let cpid = unsafe { libc::syscall(libc::SYS_fork) as i32 };
         if cpid < 0 {
-            unsafe {
-                libc::close(ack_rfd);
-                libc::close(ack_wfd);
-                libc::close(report_wfd);
-                libc::_exit(96);
-            }
+            drop(ack_rfd);
+            drop(ack_wfd);
+            drop(report_wfd);
+            kernel_rs::exit_raw(96);
         }
         if cpid == 0 {
-            unsafe { libc::close(ack_rfd) };
-            write_all_raw(ack_wfd, &[1u8]);
-            unsafe { libc::close(ack_wfd) };
+            drop(ack_rfd);
+            write_all_fd(ack_wfd.as_fd(), &[1u8]);
+            drop(ack_wfd);
             spawn_tree_node_in_ns(
                 child,
                 preps,
@@ -486,10 +488,10 @@ fn spawn_tree_node_in_ns(
                 child_opts,
             );
         }
-        unsafe { libc::close(ack_wfd) };
+        drop(ack_wfd);
         let mut ack = [0u8; 1];
-        let _ = read_exact_raw(ack_rfd, &mut ack);
-        unsafe { libc::close(ack_rfd) };
+        let _ = read_exact_fd(ack_rfd.as_fd(), &mut ack);
+        drop(ack_rfd);
     }
 
     // Report node IDs and explicitly close report_wfd BEFORE exec_prepared_restore
@@ -502,17 +504,11 @@ fn spawn_tree_node_in_ns(
         sid: my_sid,
         status,
     };
-    let bytes = unsafe {
-        std::slice::from_raw_parts(
-            (&rep as *const TreeNodeReport).cast::<u8>(),
-            std::mem::size_of::<TreeNodeReport>(),
-        )
-    };
-    write_all_raw(report_wfd, bytes);
-    unsafe { libc::close(report_wfd) };
+    write_all_fd(report_wfd.as_fd(), &rep.to_bytes());
+    drop(report_wfd);
 
     let Some(prep) = preps.get(&node.pid) else {
-        unsafe { libc::_exit(95) };
+        kernel_rs::exit_raw(95);
     };
     exec_prepared_restore(prep, child_opts);
 }
@@ -522,17 +518,17 @@ fn restore_process_tree_in_user_pid_ns(
     manifest: &ProcessTreeManifest,
     opts: &RestoreOptions,
 ) -> Result<RestoredTree> {
+    use nix::fcntl::OFlag;
+    use nix::sys::signal::Signal;
+    use nix::sys::wait::{WaitStatus, waitpid};
+    use nix::unistd::{Pid, pipe2};
+    use std::os::fd::AsFd;
+
     let mut preps = BTreeMap::new();
     preload_tree_bundles(&manifest.root, tree_dir, opts, &mut preps)?;
 
-    let mut report_fds = [0i32; 2];
-    if unsafe { libc::pipe2(report_fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
-        bail!(
-            "pipe2 for tree restore report failed: {}",
-            std::io::Error::last_os_error()
-        );
-    }
-    let (report_rfd, report_wfd) = (report_fds[0], report_fds[1]);
+    let (report_rfd, report_wfd) =
+        pipe2(OFlag::O_CLOEXEC).context("pipe2 for tree restore report failed")?;
 
     let preserve_pids = opts.preserve_pid.is_some();
     let mut child_opts = opts.clone();
@@ -542,10 +538,6 @@ fn restore_process_tree_in_user_pid_ns(
 
     let outer_pid = unsafe { libc::syscall(libc::SYS_fork) as i32 };
     if outer_pid < 0 {
-        unsafe {
-            libc::close(report_rfd);
-            libc::close(report_wfd);
-        }
         bail!(
             "fork outer wrapper for tree restore failed: {}",
             std::io::Error::last_os_error()
@@ -553,39 +545,31 @@ fn restore_process_tree_in_user_pid_ns(
     }
 
     if outer_pid == 0 {
-        unsafe { libc::close(report_rfd) };
+        drop(report_rfd);
         if let Err(e) = crate::ns::enter_rootless_user_pid_ns(true) {
             let msg = format!("checkpoint-rs enter_rootless_user_pid_ns failed: {e:#}\n");
-            unsafe {
-                libc::write(2, msg.as_ptr().cast(), msg.len());
-                libc::close(report_wfd);
-                libc::_exit(98);
-            }
+            let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
+            drop(report_wfd);
+            kernel_rs::exit_raw(98);
         }
         let ns_init = unsafe { libc::syscall(libc::SYS_fork) as i32 };
         if ns_init < 0 {
-            unsafe {
-                libc::close(report_wfd);
-                libc::_exit(98);
-            }
+            drop(report_wfd);
+            kernel_rs::exit_raw(98);
         }
         if ns_init > 0 {
-            unsafe { libc::close(report_wfd) };
-            let mut st = 0i32;
-            unsafe { libc::waitpid(ns_init, &mut st, 0) };
-            let code = if libc::WIFEXITED(st) {
-                libc::WEXITSTATUS(st)
-            } else {
-                128 + libc::WTERMSIG(st)
+            drop(report_wfd);
+            let code = match waitpid(Pid::from_raw(ns_init), None) {
+                Ok(WaitStatus::Exited(_, c)) => c,
+                Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
+                _ => 128,
             };
-            unsafe { libc::_exit(code) };
+            kernel_rs::exit_raw(code);
         }
 
         // PID 1 inside the shared user+PID namespace: tie lifetime to outer wrapper
         // and reap orphaned descendants until ECHILD.
-        unsafe {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-        }
+        let _ = nix::sys::prctl::set_pdeathsig(Signal::SIGKILL);
         if preserve_pids
             && manifest.root.pid > 1
             && let Err(e) = crate::ns::set_ns_last_pid(manifest.root.pid)
@@ -594,18 +578,14 @@ fn restore_process_tree_in_user_pid_ns(
                 "checkpoint-rs set_ns_last_pid({}) failed: {e:#}\n",
                 manifest.root.pid
             );
-            unsafe {
-                libc::write(2, msg.as_ptr().cast(), msg.len());
-                libc::close(report_wfd);
-                libc::_exit(97);
-            }
+            let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
+            drop(report_wfd);
+            kernel_rs::exit_raw(97);
         }
         let root_child = unsafe { libc::syscall(libc::SYS_fork) as i32 };
         if root_child < 0 {
-            unsafe {
-                libc::close(report_wfd);
-                libc::_exit(97);
-            }
+            drop(report_wfd);
+            kernel_rs::exit_raw(97);
         }
         if root_child == 0 {
             let mut pgid_map = BTreeMap::new();
@@ -618,43 +598,39 @@ fn restore_process_tree_in_user_pid_ns(
                 &child_opts,
             );
         }
-        unsafe { libc::close(report_wfd) };
+        drop(report_wfd);
         loop {
-            let mut st = 0i32;
-            let reaped = unsafe { libc::waitpid(-1, &mut st, 0) };
-            if reaped < 0 {
-                let err = std::io::Error::last_os_error().raw_os_error();
-                if err == Some(libc::EINTR) {
-                    continue;
-                }
-                break;
+            match waitpid(Pid::from_raw(-1), None) {
+                Ok(_) => continue,
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => break,
             }
         }
-        unsafe { libc::_exit(0) };
+        kernel_rs::exit_raw(0);
     }
 
-    unsafe { libc::close(report_wfd) };
+    drop(report_wfd);
 
     let mut pid_map = BTreeMap::new();
     let mut ppid_map = BTreeMap::new();
     let mut pgid_map = BTreeMap::new();
     let mut sid_map = BTreeMap::new();
     let mut warnings = Vec::new();
-    let rec_size = std::mem::size_of::<TreeNodeReport>();
-    let mut buf = vec![0u8; rec_size];
+    let mut buf = [0u8; TreeNodeReport::BYTE_LEN];
 
     loop {
-        let n = read_exact_raw(report_rfd, &mut buf).context("read tree node report")?;
+        let n = read_exact_fd(report_rfd.as_fd(), &mut buf).context("read tree node report")?;
         if n == 0 {
             break;
         }
-        if n != rec_size {
-            unsafe { libc::close(report_rfd) };
-            bail!("truncated tree node report: got {n} bytes, expected {rec_size}");
+        if n != TreeNodeReport::BYTE_LEN {
+            bail!(
+                "truncated tree node report: got {n} bytes, expected {}",
+                TreeNodeReport::BYTE_LEN
+            );
         }
-        let rep = unsafe { std::ptr::read_unaligned(buf.as_ptr().cast::<TreeNodeReport>()) };
+        let rep = TreeNodeReport::from_bytes(&buf);
         if rep.status < 0 {
-            unsafe { libc::close(report_rfd) };
             bail!(
                 "tree restore failed in saved pid {} (errno {})",
                 rep.saved_pid,
@@ -673,7 +649,7 @@ fn restore_process_tree_in_user_pid_ns(
         pgid_map.insert(rep.saved_pid, rep.pgid);
         sid_map.insert(rep.saved_pid, rep.sid);
     }
-    unsafe { libc::close(report_rfd) };
+    drop(report_rfd);
 
     if pid_map.len() != manifest.process_count {
         bail!(

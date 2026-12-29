@@ -144,7 +144,6 @@ fn move_fd_high(fd: std::os::fd::OwnedFd, min_fd: i32) -> Result<i32> {
 }
 
 fn dup_to_exact_fd(src: std::os::fd::OwnedFd, target_fd: i32, cloexec: bool) -> Result<()> {
-    use nix::fcntl::{FcntlArg, FdFlag, fcntl};
     use std::os::fd::{AsRawFd, IntoRawFd};
     let src_raw = src.as_raw_fd();
     if src_raw == target_fd {
@@ -158,9 +157,7 @@ fn dup_to_exact_fd(src: std::os::fd::OwnedFd, target_fd: i32, cloexec: bool) -> 
         res.with_context(|| format!("dup2({src_raw}, {target_fd}) failed"))?;
     }
     if cloexec {
-        // Safety: target_fd is now open and valid.
-        let target_borrowed = unsafe { std::os::fd::BorrowedFd::borrow_raw(target_fd) };
-        let _ = fcntl(target_borrowed, FcntlArg::F_SETFD(FdFlag::FD_CLOEXEC));
+        let _ = kernel_rs::set_cloexec(target_fd);
     }
     Ok(())
 }
@@ -296,10 +293,8 @@ pub(crate) fn exec_prepared_restore(prep: &PreparedBundle, opts: &RestoreOptions
     );
     if let Err(e) = res {
         let msg = format!("checkpoint-rs restore_in_child failed: {e:#}\n");
-        unsafe {
-            libc::write(2, msg.as_ptr().cast(), msg.len());
-            libc::_exit(99);
-        }
+        let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
+        kernel_rs::exit_raw(99);
     }
     unreachable!();
 }
@@ -324,59 +319,43 @@ pub fn restore_bundle_with_options(bundle_dir: &Path, opts: &RestoreOptions) -> 
     // inside this child (never mutating the caller's own namespaces), fork a PID 1
     // init helper, optionally set ns_last_pid, and fork the restored workload.
     if opts.use_user_pid_ns || opts.preserve_pid.is_some() {
-        if let Err(e) = crate::ns::enter_rootless_user_pid_ns(true) {
-            let msg = format!(
-                "checkpoint-rs enter_rootless_user_pid_ns failed: {e:#}
-"
-            );
-            unsafe {
-                libc::write(2, msg.as_ptr().cast(), msg.len());
-                libc::_exit(98);
+        use nix::sys::signal::Signal;
+        use nix::sys::wait::{WaitStatus, waitpid};
+        use nix::unistd::Pid;
+        let wait_exit_code = |child_pid: i32| -> i32 {
+            match waitpid(Pid::from_raw(child_pid), None) {
+                Ok(WaitStatus::Exited(_, code)) => code,
+                Ok(WaitStatus::Signaled(_, sig, _)) => 128 + sig as i32,
+                _ => 128,
             }
+        };
+        if let Err(e) = crate::ns::enter_rootless_user_pid_ns(true) {
+            let msg = format!("checkpoint-rs enter_rootless_user_pid_ns failed: {e:#}\n");
+            let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
+            kernel_rs::exit_raw(98);
         }
         let ns_init = unsafe { libc::syscall(libc::SYS_fork) as i32 };
         if ns_init < 0 {
-            unsafe { libc::_exit(98) };
+            kernel_rs::exit_raw(98);
         }
         if ns_init > 0 {
             // Outer wrapper waits for PID 1 helper and mirrors its exit status.
-            let mut st = 0i32;
-            unsafe { libc::waitpid(ns_init, &mut st, 0) };
-            let code = if libc::WIFEXITED(st) {
-                libc::WEXITSTATUS(st)
-            } else {
-                128 + libc::WTERMSIG(st)
-            };
-            unsafe { libc::_exit(code) };
+            kernel_rs::exit_raw(wait_exit_code(ns_init));
         }
         // Inside PID 1 of the new PID namespace: tear down if outer wrapper dies.
-        unsafe {
-            libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
-        }
+        let _ = nix::sys::prctl::set_pdeathsig(Signal::SIGKILL);
         if let Some(target_pid) = opts.preserve_pid {
             if let Err(e) = crate::ns::set_ns_last_pid(target_pid) {
-                let msg = format!(
-                    "checkpoint-rs set_ns_last_pid({target_pid}) failed: {e:#}
-"
-                );
-                unsafe {
-                    libc::write(2, msg.as_ptr().cast(), msg.len());
-                    libc::_exit(97);
-                }
+                let msg = format!("checkpoint-rs set_ns_last_pid({target_pid}) failed: {e:#}\n");
+                let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
+                kernel_rs::exit_raw(97);
             }
             let target_child = unsafe { libc::syscall(libc::SYS_fork) as i32 };
             if target_child < 0 {
-                unsafe { libc::_exit(97) };
+                kernel_rs::exit_raw(97);
             }
             if target_child > 0 {
-                let mut st = 0i32;
-                unsafe { libc::waitpid(target_child, &mut st, 0) };
-                let code = if libc::WIFEXITED(st) {
-                    libc::WEXITSTATUS(st)
-                } else {
-                    128 + libc::WTERMSIG(st)
-                };
-                unsafe { libc::_exit(code) };
+                kernel_rs::exit_raw(wait_exit_code(target_child));
             }
         }
     }

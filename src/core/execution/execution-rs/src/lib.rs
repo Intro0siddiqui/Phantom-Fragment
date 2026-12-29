@@ -393,8 +393,7 @@ impl AdaptiveEngine {
                     std::io::stderr(),
                     b"execvp failed (hint: use 'phantom run <image> <command>' to execute commands)\n",
                 );
-                // SAFETY: _exit is async-signal-safe and avoids flushing parent stdio buffers.
-                unsafe { libc::_exit(127) };
+                kernel_rs::exit_raw(127);
             }
             Ok(_) => unreachable!("execvp should never return on success"),
         }

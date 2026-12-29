@@ -349,6 +349,7 @@ name = "checkpoint-rs"
 version = "3.1.0"
 dependencies = [
  "anyhow",
+ "kernel-rs",
  "libc",
  "nix 0.31.3",
  "serde",
@@ -2324,6 +2325,7 @@ dependencies = [
  "flate2",
  "hex",
  "image-store-rs",
+ "kernel-rs",
  "log",
  "nix 0.31.3",
  "pest",

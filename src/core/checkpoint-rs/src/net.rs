@@ -75,14 +75,7 @@ pub fn capture_tty_state(fd: i32) -> Option<TtyState> {
         return None;
     }
     let tio = termios::tcgetattr(bfd).ok()?;
-    let mut ws = libc::winsize {
-        ws_row: 0,
-        ws_col: 0,
-        ws_xpixel: 0,
-        ws_ypixel: 0,
-    };
-    // Safety: TIOCGWINSZ writes a libc::winsize struct into `ws`.
-    let _ = unsafe { libc::ioctl(fd, libc::TIOCGWINSZ, &mut ws) };
+    let (ws_row, ws_col) = kernel_rs::tty_get_winsize(fd).unwrap_or((0, 0));
     let raw_tio: libc::termios = tio.into();
     Some(TtyState {
         c_iflag: raw_tio.c_iflag,
@@ -92,10 +85,10 @@ pub fn capture_tty_state(fd: i32) -> Option<TtyState> {
         c_cc: raw_tio.c_cc.to_vec(),
         c_ispeed: raw_tio.c_ispeed,
         c_ospeed: raw_tio.c_ospeed,
-        ws_row: ws.ws_row,
-        ws_col: ws.ws_col,
-        ws_xpixel: ws.ws_xpixel,
-        ws_ypixel: ws.ws_ypixel,
+        ws_row,
+        ws_col,
+        ws_xpixel: 0,
+        ws_ypixel: 0,
     })
 }
 
@@ -117,14 +110,7 @@ pub fn apply_tty_state(fd: i32, st: &TtyState) {
         *dst = src;
     }
     let _ = termios::tcsetattr(bfd, SetArg::TCSANOW, &tio);
-    let ws = libc::winsize {
-        ws_row: st.ws_row,
-        ws_col: st.ws_col,
-        ws_xpixel: st.ws_xpixel,
-        ws_ypixel: st.ws_ypixel,
-    };
-    // Safety: TIOCSWINSZ reads a libc::winsize struct from `ws`.
-    let _ = unsafe { libc::ioctl(fd, libc::TIOCSWINSZ, &ws) };
+    let _ = kernel_rs::tty_set_winsize(fd, st.ws_row, st.ws_col);
 }
 
 fn getsockopt_i32(fd: BorrowedFd<'_>, level: i32, opt: i32) -> Option<i32> {

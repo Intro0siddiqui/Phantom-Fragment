@@ -162,20 +162,11 @@ fn close_inherited_fds(keep: RawFd) {
 fn write_stderr_raw(msg: &[u8]) {
     let mut off = 0usize;
     while off < msg.len() {
-        // SAFETY: async-signal-safe raw write(2) to stderr with a valid slice.
-        let n = unsafe {
-            libc::write(
-                libc::STDERR_FILENO,
-                msg[off..].as_ptr().cast::<libc::c_void>(),
-                msg.len() - off,
-            )
-        };
-        if n > 0 {
-            off += n as usize;
-        } else if n == -1 && std::io::Error::last_os_error().raw_os_error() == Some(libc::EINTR) {
-            continue;
-        } else {
-            break;
+        match nix::unistd::write(std::io::stderr(), &msg[off..]) {
+            Ok(0) => break,
+            Ok(n) => off += n,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
         }
     }
 }

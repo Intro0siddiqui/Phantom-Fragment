@@ -12,15 +12,12 @@ pub const SYS_PIDFD_GETFD: libc::c_long = 438;
 pub struct PidFd(OwnedFd);
 
 impl PidFd {
-    /// Opens a pidfd for `pid` via `SYS_pidfd_open` (434).
+    /// Opens a pidfd for `pid` via `kernel_rs::pidfd_open` (`SYS_pidfd_open`).
     pub fn open(pid: i32, flags: u32) -> Result<Self> {
-        let rc = unsafe { libc::syscall(SYS_PIDFD_OPEN, pid, flags) };
-        if rc < 0 {
-            let err = io::Error::last_os_error();
-            bail!("pidfd_open({pid}, {flags:#x}) failed: {err}");
-        }
-        // Safety: syscall succeeded and returned a newly created owned fd.
-        let fd = unsafe { OwnedFd::from_raw_fd(rc as i32) };
+        let fd = kernel_rs::pidfd_open(pid, flags).map_err(|errno| {
+            let err = io::Error::from_raw_os_error(errno);
+            anyhow::anyhow!("pidfd_open({pid}, {flags:#x}) failed: {err}")
+        })?;
         Ok(Self(fd))
     }
 

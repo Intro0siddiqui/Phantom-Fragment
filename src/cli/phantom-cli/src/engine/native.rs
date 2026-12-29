@@ -141,11 +141,10 @@ extern "C" fn forward_to_reaper(sig: libc::c_int) {
 
 extern "C" fn forward_to_command(sig: libc::c_int) {
     let pid = COMMAND_PID.load(Ordering::Relaxed);
-    if pid > 0 {
-        // SAFETY: kill(2) is async-signal-safe.
-        unsafe {
-            libc::kill(pid, sig);
-        }
+    if pid > 0
+        && let Ok(signal) = nix::sys::signal::Signal::try_from(sig)
+    {
+        let _ = nix::sys::signal::kill(nix::unistd::Pid::from_raw(pid), signal);
     }
 }
 
@@ -1015,8 +1014,7 @@ fn run_command(report_fd: RawFd, ctx: &SandboxCtx<'_>) -> ! {
     // groups and drop GID/UID to the resolved image USER before dropping
     // CAP_SETGID/CAP_SETUID.
     if ctx.spec.privileged_root {
-        // SAFETY: async-signal-safe setgroups(2) syscall clearing host groups.
-        if unsafe { libc::setgroups(0, std::ptr::null()) } != 0 {
+        if nix::unistd::setgroups(&[]).is_err() {
             fatal(report_fd, "setgroups");
         }
         if nix::unistd::setgid(nix::unistd::Gid::from_raw(ctx.spec.inside_gid)).is_err() {
