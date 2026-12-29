@@ -13,7 +13,7 @@ rustc-link-lib = ["static=phantom-security"]
 
 [dependencies]
 clap = { version = "4.4", features = ["derive"] }
-tokio = { version = "1.32", features = ["rt", "rt-multi-thread", "macros", "net", "time", "fs", "io-util"] }
+tokio = { version = "1.32", features = ["rt", "rt-multi-thread", "macros", "net", "time", "fs", "io-util", "io-std"] }
 tokio-stream = { version = "0.1", features = ["io-util"] }
 anyhow = "1.0"
 log = "0.4"
@@ -64,11 +64,18 @@ security-scanner = { path = "../../storage/security-scanner", optional = true }
 phantom-build = { path = "../../tools/phantom-build" }
 phantom-migrate = { path = "../../tools/phantom-migrate", optional = true }
 
+# Optional Docker-compatible REST API (zero new external crates beyond Cargo.lock)
+hyper = { version = "1.13", features = ["http1", "server"], optional = true }
+hyper-util = { version = "0.1", features = ["tokio"], optional = true }
+http = { version = "1.6", optional = true }
+http-body-util = { version = "0.1", optional = true }
+
 [features]
 default = []
 debug = ["dep:phantom-debug"]
 migrate = ["dep:phantom-migrate"]
 scanner = ["dep:security-scanner"]
+docker-api = ["dep:hyper", "dep:hyper-util", "dep:http", "dep:http-body-util"]
 full = ["debug", "migrate", "scanner"]
 wasm = ["execution-rs/wasm"]
 

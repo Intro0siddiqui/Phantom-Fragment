@@ -151,6 +151,15 @@ enum Commands {
     Restart(commands::restart::RestartArgs),
     /// Monitor fragment in real-time
     Monitor(commands::monitor::MonitorArgs),
+    /// Optional Docker-compatible REST API over stdio or idle-exiting Unix socket
+    #[cfg(feature = "docker-api")]
+    Api(commands::api::ApiArgs),
+    /// System transport commands (e.g. `dial-stdio` for `ssh://` clients)
+    #[cfg(feature = "docker-api")]
+    System {
+        #[command(subcommand)]
+        command: commands::api::SystemCommands,
+    },
     /// Declarative TOML service orchestration commands
     #[command(visible_alias = "service")]
     Services {
@@ -283,6 +292,12 @@ fn run_cli() -> anyhow::Result<()> {
                 Commands::Logs(args) => block_on(commands::logs::exec(ctx, args))??,
                 Commands::Destroy(args) => commands::delete::exec(ctx, args)?,
                 Commands::Health(args) => commands::health::exec(ctx, args)?,
+                #[cfg(feature = "docker-api")]
+                Commands::Api(args) => block_on(commands::api::exec(ctx, args))??,
+                #[cfg(feature = "docker-api")]
+                Commands::System { command } => {
+                    block_on(commands::api::exec_system(ctx, command))??
+                }
                 Commands::Services { command } => {
                     block_on(commands::services::exec(ctx, command))??
                 }

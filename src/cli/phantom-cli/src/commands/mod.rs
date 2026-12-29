@@ -1,6 +1,8 @@
 use crate::config::{Config, PhantomPaths};
 use crate::fragment_registry::FragmentRegistry;
 
+#[cfg(feature = "docker-api")]
+pub mod api;
 pub mod benchmark;
 pub mod clean;
 pub mod create;
