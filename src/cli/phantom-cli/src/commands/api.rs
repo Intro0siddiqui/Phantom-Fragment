@@ -69,13 +69,30 @@ pub struct DockerEvent {
     pub time_nano: u64,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExecRecord {
+    pub id: String,
+    pub container_id: String,
+    pub cmd: Vec<String>,
+    pub env: Vec<String>,
+    pub working_dir: String,
+    pub user: String,
+    pub tty: bool,
+    pub attach_stdout: bool,
+    pub attach_stderr: bool,
+    pub running: bool,
+    pub exit_code: Option<i32>,
+}
+
 #[derive(Clone)]
 pub struct ApiState {
     pub store: SessionStore,
     pub rootfs_dir: PathBuf,
+    pub volumes_dir: PathBuf,
     /// Optional override for container log directory (defaults to `io_utils::get_log_path`).
     pub logs_dir: Option<PathBuf>,
     pub events: Arc<Mutex<VecDeque<DockerEvent>>>,
+    pub execs: Arc<Mutex<HashMap<String, ExecRecord>>>,
 }
 
 impl ApiState {
@@ -83,8 +100,10 @@ impl ApiState {
         Self {
             store: SessionStore::new(),
             rootfs_dir: ctx.paths.rootfs(),
+            volumes_dir: ctx.paths.volumes(),
             logs_dir: None,
             events: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_EVENTS))),
+            execs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -626,6 +645,15 @@ fn container_inspect_json(meta: &SessionMeta) -> serde_json::Value {
     } else {
         "exited"
     };
+    let binds: Vec<String> = meta.volumes.iter().map(format_volume_spec).collect();
+    let mut port_bindings: HashMap<String, Vec<serde_json::Value>> = HashMap::new();
+    for port in &meta.ports {
+        let key = format!("{}/{}", port.guest_port, port.protocol);
+        port_bindings.entry(key).or_default().push(serde_json::json!({
+            "HostIp": port.host_ip.to_string(),
+            "HostPort": port.host_port.to_string(),
+        }));
+    }
     serde_json::json!({
         "Id": meta.name,
         "Name": format!("/{}", meta.name),
@@ -637,6 +665,10 @@ fn container_inspect_json(meta: &SessionMeta) -> serde_json::Value {
             "Paused": meta.state == SessionState::Frozen,
             "Pid": meta.command_pid,
             "ExitCode": meta.exit_code.unwrap_or(0),
+        },
+        "HostConfig": {
+            "Binds": binds,
+            "PortBindings": port_bindings,
         },
         "Config": {
             "Image": meta.image,
@@ -669,6 +701,109 @@ struct CreateContainerRequest {
     user: Option<String>,
     #[serde(default)]
     tty: bool,
+    #[serde(default)]
+    host_config: Option<CreateHostConfig>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CreateHostConfig {
+    #[serde(default)]
+    binds: Option<Vec<String>>,
+    #[serde(default)]
+    port_bindings: Option<HashMap<String, Option<Vec<DockerPortBinding>>>>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct DockerPortBinding {
+    #[serde(default)]
+    host_ip: Option<String>,
+    #[serde(default)]
+    host_port: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CreateExecRequest {
+    #[serde(default)]
+    cmd: Vec<String>,
+    #[serde(default)]
+    env: Option<Vec<String>>,
+    #[serde(default)]
+    working_dir: Option<String>,
+    #[serde(default)]
+    user: Option<String>,
+    #[serde(default)]
+    tty: bool,
+    #[serde(default)]
+    attach_stdout: bool,
+    #[serde(default)]
+    attach_stderr: bool,
+}
+
+fn format_volume_spec(v: &crate::volume_spec::VolumeMount) -> String {
+    let src = v
+        .volume_name
+        .as_deref()
+        .map(str::to_string)
+        .unwrap_or_else(|| v.source.display().to_string());
+    let mode = if v.read_only { ":ro" } else { "" };
+    format!("{src}:{}{mode}", v.target.display())
+}
+
+fn format_port_spec(p: &network_rs::PortForwardSpec) -> String {
+    format!("{}:{}:{}/{}", p.host_ip, p.host_port, p.guest_port, p.protocol)
+}
+
+fn parse_host_config(
+    hc: Option<CreateHostConfig>,
+    volumes_dir: &Path,
+) -> std::result::Result<(Vec<crate::volume_spec::VolumeMount>, Vec<network_rs::PortForwardSpec>), String> {
+    let Some(hc) = hc else {
+        return Ok((Vec::new(), Vec::new()));
+    };
+    let mut volumes = Vec::new();
+    for bind in hc.binds.unwrap_or_default() {
+        let mount = crate::volume_spec::parse_volume_spec(&bind, volumes_dir)
+            .map_err(|e| format!("invalid bind mount '{bind}': {e}"))?;
+        volumes.push(mount);
+    }
+
+    let mut raw_ports = Vec::new();
+    if let Some(bindings) = hc.port_bindings {
+        let mut keys: Vec<_> = bindings.keys().cloned().collect();
+        keys.sort();
+        for key in keys {
+            let Some(entries) = bindings.get(&key).and_then(|v| v.as_ref()) else {
+                continue;
+            };
+            let (guest_port, proto) = match key.split_once('/') {
+                Some((p, pr)) => (p.trim(), pr.trim()),
+                None => (key.trim(), "tcp"),
+            };
+            if guest_port.is_empty() {
+                return Err(format!("invalid port binding key '{key}'"));
+            }
+            for entry in entries {
+                let host_port = entry.host_port.as_deref().unwrap_or("").trim();
+                if host_port.is_empty() {
+                    return Err(format!("missing HostPort for port binding '{key}'"));
+                }
+                let host_ip = entry.host_ip.as_deref().unwrap_or("").trim();
+                let spec = if host_ip.is_empty() {
+                    format!("{host_port}:{guest_port}/{proto}")
+                } else {
+                    format!("{host_ip}:{host_port}:{guest_port}/{proto}")
+                };
+                raw_ports.push(spec);
+            }
+        }
+    }
+    let ports = network_rs::parse_port_specs(&raw_ports)
+        .map_err(|e| format!("invalid port bindings: {e}"))?;
+
+    Ok((volumes, ports))
 }
 
 fn generate_container_name() -> String {
@@ -677,6 +812,14 @@ fn generate_container_name() -> String {
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("pf-{:x}", nanos & 0xffff_ffff_ffff)
+}
+
+fn generate_exec_id(seq: usize) -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!("exec-{:x}-{seq}", nanos & 0xffff_ffff)
 }
 
 /// Pure routing entrypoint shared by `--stdio`, `dial-stdio`, `--socket`, and unit tests.
@@ -882,6 +1025,11 @@ pub(crate) fn route_request(
             None => ("/bin/sh".to_string(), Vec::new()),
         };
 
+        let (volumes, ports) = match parse_host_config(req.host_config, &state.volumes_dir) {
+            Ok(parsed) => parsed,
+            Err(msg) => return json_error(StatusCode::BAD_REQUEST, &msg),
+        };
+
         let meta = SessionMeta {
             name: name.clone(),
             image: req.image,
@@ -897,8 +1045,8 @@ pub(crate) fn route_request(
             freeze_after: None,
             checkpoint_dir: None,
             cap_add: Vec::new(),
-            volumes: Vec::new(),
-            ports: Vec::new(),
+            volumes,
+            ports,
             healthcheck: None,
             restart_policy: crate::healthcheck::RestartPolicy::No,
             restart_count: 0,
@@ -966,6 +1114,8 @@ pub(crate) fn route_request(
             let cmd_args: Vec<String> = std::iter::once(spec.command.clone())
                 .chain(spec.args.clone())
                 .collect();
+            let volume_specs: Vec<String> = meta.volumes.iter().map(format_volume_spec).collect();
+            let port_specs: Vec<String> = meta.ports.iter().map(format_port_spec).collect();
             let opts = SessionCreateOptions {
                 image: &meta.image,
                 cmd: &cmd_args,
@@ -976,9 +1126,9 @@ pub(crate) fn route_request(
                 restart: meta.restart_policy,
                 env: &spec.env,
                 healthcheck: meta.healthcheck.as_ref(),
-                volumes: &[],
+                volumes: &volume_specs,
                 cap_add: &meta.cap_add,
-                ports: &[],
+                ports: &port_specs,
             };
             return match session::create_with_options(&opts) {
                 Ok(()) => {
@@ -1086,6 +1236,56 @@ pub(crate) fn route_request(
             return with_docker_headers(resp);
         }
         if method == Method::POST
+            && let Some(id) = rest.strip_suffix("/exec")
+        {
+            let id = percent_decode(id);
+            match state.store.load(&id) {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    return json_error(StatusCode::NOT_FOUND, &format!("No such container: {id}"));
+                }
+                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+            };
+            let req: CreateExecRequest = match serde_json::from_slice(body) {
+                Ok(r) => r,
+                Err(e) => {
+                    return json_error(StatusCode::BAD_REQUEST, &format!("invalid JSON body: {e}"));
+                }
+            };
+            if req.cmd.is_empty() {
+                return json_error(StatusCode::BAD_REQUEST, "exec Cmd must not be empty");
+            }
+            let exec_id = match state.execs.lock() {
+                Ok(mut map) => {
+                    let eid = generate_exec_id(map.len());
+                    map.insert(
+                        eid.clone(),
+                        ExecRecord {
+                            id: eid.clone(),
+                            container_id: id,
+                            cmd: req.cmd,
+                            env: req.env.unwrap_or_default(),
+                            working_dir: req.working_dir.unwrap_or_default(),
+                            user: req.user.unwrap_or_default(),
+                            tty: req.tty,
+                            attach_stdout: req.attach_stdout,
+                            attach_stderr: req.attach_stderr,
+                            running: false,
+                            exit_code: None,
+                        },
+                    );
+                    eid
+                }
+                Err(e) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("exec registry error: {e}"),
+                    );
+                }
+            };
+            return json_response(StatusCode::CREATED, &serde_json::json!({ "Id": exec_id }));
+        }
+        if method == Method::POST
             && let Some(id) = rest.strip_suffix("/wait")
         {
             let id = percent_decode(id);
@@ -1134,6 +1334,66 @@ pub(crate) fn route_request(
         }
     }
 
+    // ── Exec ──
+    if let Some(rest) = path.strip_prefix("/exec/") {
+        if method == Method::GET
+            && let Some(id) = rest.strip_suffix("/json")
+        {
+            let id = percent_decode(id);
+            let record = match state.execs.lock() {
+                Ok(map) => map.get(&id).cloned(),
+                Err(e) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("exec registry error: {e}"),
+                    );
+                }
+            };
+            let Some(rec) = record else {
+                return json_error(StatusCode::NOT_FOUND, &format!("No such exec instance: {id}"));
+            };
+            let (entrypoint, arguments) = match rec.cmd.split_first() {
+                Some((c, rest)) => (c.as_str(), rest),
+                None => ("", &[][..]),
+            };
+            return json_response(
+                StatusCode::OK,
+                &serde_json::json!({
+                    "ID": rec.id,
+                    "Running": rec.running,
+                    "ExitCode": rec.exit_code,
+                    "ContainerID": rec.container_id,
+                    "ProcessConfig": {
+                        "tty": rec.tty,
+                        "entrypoint": entrypoint,
+                        "arguments": arguments,
+                    },
+                }),
+            );
+        }
+        if method == Method::POST
+            && let Some(id) = rest.strip_suffix("/start")
+        {
+            let id = percent_decode(id);
+            let exists = match state.execs.lock() {
+                Ok(map) => map.contains_key(&id),
+                Err(e) => {
+                    return json_error(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        &format!("exec registry error: {e}"),
+                    );
+                }
+            };
+            if !exists {
+                return json_error(StatusCode::NOT_FOUND, &format!("No such exec instance: {id}"));
+            }
+            return json_error(
+                StatusCode::NOT_IMPLEMENTED,
+                "exec start streaming is not yet implemented; use `phantom exec`",
+            );
+        }
+    }
+
     json_error(
         StatusCode::NOT_FOUND,
         &format!("page not found: {method} {raw_path}"),
@@ -1150,13 +1410,17 @@ mod tests {
         let rootfs = dir.path().join("rootfs");
         std::fs::create_dir_all(&sessions).unwrap();
         std::fs::create_dir_all(&rootfs).unwrap();
+        let volumes = dir.path().join("volumes");
+        std::fs::create_dir_all(&volumes).unwrap();
         let logs = dir.path().join("logs");
         std::fs::create_dir_all(&logs).unwrap();
         let state = ApiState {
             store: SessionStore::with_dir(sessions),
             rootfs_dir: rootfs,
+            volumes_dir: volumes,
             logs_dir: Some(logs),
             events: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_EVENTS))),
+            execs: Arc::new(Mutex::new(HashMap::new())),
         };
         (dir, state)
     }
@@ -1463,5 +1727,172 @@ mod tests {
         assert_eq!(events[2]["Type"], "container");
         assert_eq!(events[2]["Action"], "destroy");
         assert_eq!(events[2]["Actor"]["ID"], "ev-demo");
+    }
+
+    #[tokio::test]
+    async fn container_create_parses_host_config_binds_and_port_bindings() {
+        let (tmp, state) = test_state();
+        let host_data = tmp.path().join("host-data");
+        std::fs::create_dir_all(&host_data).unwrap();
+        std::fs::create_dir_all(state.volumes_dir.join("cachevol")).unwrap();
+
+        let payload = serde_json::json!({
+            "Image": "alpine",
+            "Cmd": ["sh"],
+            "HostConfig": {
+                "Binds": [
+                    format!("{}:/data:ro", host_data.display()),
+                    "cachevol:/cache"
+                ],
+                "PortBindings": {
+                    "80/tcp": [{ "HostIp": "127.0.0.1", "HostPort": "8080" }],
+                    "53/udp": [{ "HostPort": "1053" }]
+                }
+            }
+        });
+        let create = route_request(
+            &state,
+            &Method::POST,
+            "/containers/create",
+            Some("name=hc-demo"),
+            &serde_json::to_vec(&payload).unwrap(),
+        );
+        assert_eq!(create.status(), StatusCode::CREATED);
+
+        let insp = route_request(&state, &Method::GET, "/containers/hc-demo/json", None, &[]);
+        assert_eq!(insp.status(), StatusCode::OK);
+        let ij: serde_json::Value = serde_json::from_slice(&body_bytes(insp).await).unwrap();
+        let binds = ij["HostConfig"]["Binds"].as_array().unwrap();
+        assert_eq!(binds.len(), 2);
+        assert_eq!(
+            binds[0].as_str().unwrap(),
+            format!("{}:/data:ro", host_data.display())
+        );
+        assert_eq!(binds[1].as_str().unwrap(), "cachevol:/cache");
+
+        assert_eq!(
+            ij["HostConfig"]["PortBindings"]["80/tcp"][0]["HostIp"],
+            "127.0.0.1"
+        );
+        assert_eq!(
+            ij["HostConfig"]["PortBindings"]["80/tcp"][0]["HostPort"],
+            "8080"
+        );
+        assert_eq!(
+            ij["HostConfig"]["PortBindings"]["53/udp"][0]["HostPort"],
+            "1053"
+        );
+
+        let meta = state.store.load("hc-demo").unwrap().unwrap();
+        assert_eq!(meta.volumes.len(), 2);
+        assert_eq!(meta.ports.len(), 2);
+        assert_eq!(
+            format_port_spec(&meta.ports[0]),
+            "127.0.0.1:1053:53/udp"
+        );
+        assert_eq!(
+            format_port_spec(&meta.ports[1]),
+            "127.0.0.1:8080:80/tcp"
+        );
+
+        // Invalid bind mount returns 400.
+        let bad_bind = serde_json::json!({
+            "Image": "alpine",
+            "HostConfig": { "Binds": ["not-a-valid-bind"] }
+        });
+        let r_bad_bind = route_request(
+            &state,
+            &Method::POST,
+            "/containers/create",
+            Some("name=bad-bind"),
+            &serde_json::to_vec(&bad_bind).unwrap(),
+        );
+        assert_eq!(r_bad_bind.status(), StatusCode::BAD_REQUEST);
+
+        // Invalid port binding returns 400.
+        let bad_port = serde_json::json!({
+            "Image": "alpine",
+            "HostConfig": {
+                "PortBindings": {
+                    "80/tcp": [{ "HostPort": "notaport" }]
+                }
+            }
+        });
+        let r_bad_port = route_request(
+            &state,
+            &Method::POST,
+            "/containers/create",
+            Some("name=bad-port"),
+            &serde_json::to_vec(&bad_port).unwrap(),
+        );
+        assert_eq!(r_bad_port.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn exec_create_inspect_and_start_lifecycle() {
+        let (_tmp, state) = test_state();
+        let missing_c = route_request(
+            &state,
+            &Method::POST,
+            "/containers/nope/exec",
+            None,
+            br#"{"Cmd":["ls"]}"#,
+        );
+        assert_eq!(missing_c.status(), StatusCode::NOT_FOUND);
+
+        let create_c = route_request(
+            &state,
+            &Method::POST,
+            "/containers/create",
+            Some("name=exec-demo"),
+            br#"{"Image":"alpine","Cmd":["sh"]}"#,
+        );
+        assert_eq!(create_c.status(), StatusCode::CREATED);
+
+        let empty_cmd = route_request(
+            &state,
+            &Method::POST,
+            "/containers/exec-demo/exec",
+            None,
+            br#"{"Cmd":[]}"#,
+        );
+        assert_eq!(empty_cmd.status(), StatusCode::BAD_REQUEST);
+
+        let create_exec = route_request(
+            &state,
+            &Method::POST,
+            "/v1.45/containers/exec-demo/exec",
+            None,
+            br#"{"Cmd":["ls","-la"],"Tty":true,"AttachStdout":true}"#,
+        );
+        assert_eq!(create_exec.status(), StatusCode::CREATED);
+        let ej: serde_json::Value = serde_json::from_slice(&body_bytes(create_exec).await).unwrap();
+        let exec_id = ej["Id"].as_str().unwrap();
+
+        let insp = route_request(
+            &state,
+            &Method::GET,
+            &format!("/exec/{exec_id}/json"),
+            None,
+            &[],
+        );
+        assert_eq!(insp.status(), StatusCode::OK);
+        let ij: serde_json::Value = serde_json::from_slice(&body_bytes(insp).await).unwrap();
+        assert_eq!(ij["ContainerID"], "exec-demo");
+        assert_eq!(ij["Running"], false);
+        assert_eq!(ij["ProcessConfig"]["entrypoint"], "ls");
+        assert_eq!(ij["ProcessConfig"]["arguments"][0], "-la");
+
+        let start = route_request(
+            &state,
+            &Method::POST,
+            &format!("/exec/{exec_id}/start"),
+            None,
+            br#"{"Detach":false}"#,
+        );
+        assert_eq!(start.status(), StatusCode::NOT_IMPLEMENTED);
+
+        let missing_exec = route_request(&state, &Method::POST, "/exec/missing/start", None, &[]);
+        assert_eq!(missing_exec.status(), StatusCode::NOT_FOUND);
     }
 }
