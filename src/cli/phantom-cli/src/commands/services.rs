@@ -16,6 +16,13 @@ use crate::session::{SessionState, SessionStore, session_is_alive};
 use crate::supervision::{SupervisionConfig, notify_ready, notify_stopping};
 use crate::ui;
 
+#[derive(clap::ValueEnum, Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitSystem {
+    Runit,
+    Openrc,
+    Systemd,
+}
+
 #[derive(clap::Subcommand, Clone, Debug)]
 pub enum ServicesCommands {
     /// Start services defined in a phantom.toml file in dependency order
@@ -89,6 +96,27 @@ pub enum ServicesCommands {
         #[arg(short = 'f', long, default_value = "phantom.toml")]
         file: PathBuf,
     },
+    /// Generate init-system service files (runit, openrc, systemd) for a stack
+    Generate {
+        /// Target init system
+        #[arg(long, value_enum)]
+        init: InitSystem,
+        /// Path to the TOML file defining [services.*]
+        #[arg(short = 'f', long, default_value = "phantom.toml")]
+        file: PathBuf,
+        /// Project name prefix for service sessions (defaults to parent directory name)
+        #[arg(short = 'p', long)]
+        project: Option<String>,
+        /// Output directory to write generated files (prints to stdout if omitted)
+        #[arg(short = 'o', long)]
+        out: Option<PathBuf>,
+        /// Path to the phantom binary to embed in generated units (defaults to "phantom")
+        #[arg(long, default_value = "phantom")]
+        phantom_bin: String,
+        /// Graceful teardown timeout in seconds passed to `services up`
+        #[arg(long, default_value_t = 10)]
+        stop_timeout: u64,
+    },
 }
 
 pub async fn exec(mut ctx: CommandContext<'_>, cmd: ServicesCommands) -> Result<()> {
@@ -135,6 +163,22 @@ pub async fn exec(mut ctx: CommandContext<'_>, cmd: ServicesCommands) -> Result<
             .await
         }
         ServicesCommands::Validate { file } => validate(&ctx, &file),
+        ServicesCommands::Generate {
+            init,
+            file,
+            project,
+            out,
+            phantom_bin,
+            stop_timeout,
+        } => generate(
+            &ctx,
+            init,
+            &file,
+            project.as_deref(),
+            out.as_deref(),
+            &phantom_bin,
+            stop_timeout,
+        ),
     }
 }
 
@@ -203,6 +247,227 @@ fn load_services_file(file: &Path) -> Result<Config> {
         anyhow::bail!("no [services.*] entries found in {}", file.display());
     }
     Ok(cfg)
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct GeneratedFile {
+    pub(crate) rel_path: PathBuf,
+    pub(crate) content: String,
+    pub(crate) executable: bool,
+}
+
+fn shell_single_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('\'');
+    for ch in s.chars() {
+        if ch == '\'' {
+            out.push_str("'\\''");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('\'');
+    out
+}
+
+fn systemd_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for ch in s.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '%' => out.push_str("%%"),
+            _ => out.push(ch),
+        }
+    }
+    out.push('"');
+    out
+}
+
+pub(crate) fn render_init_files(
+    init: InitSystem,
+    project: &str,
+    config_file: &Path,
+    phantom_bin: &str,
+    stop_timeout: u64,
+) -> Vec<GeneratedFile> {
+    let unit_name = format!("phantom-{project}");
+    let file_str = config_file.to_string_lossy();
+    let stop_timeout_str = stop_timeout.to_string();
+
+    match init {
+        InitSystem::Runit => {
+            let bin_q = shell_single_quote(phantom_bin);
+            let file_q = shell_single_quote(&file_str);
+            let proj_q = shell_single_quote(project);
+            let log_dir_q = shell_single_quote(&format!("/var/log/{unit_name}"));
+
+            let run_script = format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 exec 2>&1\n\
+                 exec {bin_q} services up -f {file_q} -p {proj_q} --foreground --supervised --stop-timeout {stop_timeout_str}\n"
+            );
+            let check_script = format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 exec {bin_q} services status -f {file_q} -p {proj_q} --check\n"
+            );
+            let log_run = format!(
+                "#!/bin/sh\n\
+                 set -eu\n\
+                 mkdir -p {log_dir_q}\n\
+                 exec svlogd -tt {log_dir_q}\n"
+            );
+            vec![
+                GeneratedFile {
+                    rel_path: PathBuf::from(&unit_name).join("run"),
+                    content: run_script,
+                    executable: true,
+                },
+                GeneratedFile {
+                    rel_path: PathBuf::from(&unit_name).join("check"),
+                    content: check_script,
+                    executable: true,
+                },
+                GeneratedFile {
+                    rel_path: PathBuf::from(&unit_name).join("log").join("run"),
+                    content: log_run,
+                    executable: true,
+                },
+            ]
+        }
+        InitSystem::Openrc => {
+            let bin_q = shell_single_quote(phantom_bin);
+            let file_q = shell_single_quote(&file_str);
+            let proj_q = shell_single_quote(project);
+            let log_out = format!("/var/log/{unit_name}.log");
+            let log_err = format!("/var/log/{unit_name}.err");
+            let pidfile = format!("/run/{unit_name}.pid");
+
+            let script = format!(
+                "#!/sbin/openrc-run\n\
+                 name={name_q}\n\
+                 description={desc_q}\n\
+                 command={bin_q}\n\
+                 command_args={args_q}\n\
+                 supervisor=supervise-daemon\n\
+                 pidfile={pid_q}\n\
+                 respawn_delay=5\n\
+                 respawn_max=0\n\
+                 output_log={out_q}\n\
+                 error_log={err_q}\n\
+                 \n\
+                 depend() {{\n\
+                 \tneed net\n\
+                 }}\n\
+                 \n\
+                 checkconfig() {{\n\
+                 \t{bin_q} services validate -f {file_q}\n\
+                 }}\n",
+                name_q = shell_single_quote(&unit_name),
+                desc_q = shell_single_quote(&format!("Phantom Fragment stack ({project})")),
+                args_q = shell_single_quote(&format!(
+                    "services up -f {file_q} -p {proj_q} --foreground --supervised --stop-timeout {stop_timeout_str}"
+                )),
+                pid_q = shell_single_quote(&pidfile),
+                out_q = shell_single_quote(&log_out),
+                err_q = shell_single_quote(&log_err),
+            );
+            vec![GeneratedFile {
+                rel_path: PathBuf::from(&unit_name),
+                content: script,
+                executable: true,
+            }]
+        }
+        InitSystem::Systemd => {
+            let bin_q = systemd_quote(phantom_bin);
+            let file_q = systemd_quote(&file_str);
+            let proj_q = systemd_quote(project);
+            let timeout_stop = stop_timeout.saturating_add(5);
+
+            let unit = format!(
+                "[Unit]\n\
+                 Description=Phantom Fragment stack ({project})\n\
+                 After=network-online.target\n\
+                 Wants=network-online.target\n\
+                 \n\
+                 [Service]\n\
+                 Type=simple\n\
+                 ExecStart={bin_q} services up -f {file_q} -p {proj_q} --foreground --supervised --stop-timeout {stop_timeout_str}\n\
+                 ExecStop={bin_q} services down -f {file_q} -p {proj_q}\n\
+                 TimeoutStopSec={timeout_stop}\n\
+                 Restart=on-failure\n\
+                 RestartSec=5\n\
+                 \n\
+                 [Install]\n\
+                 WantedBy=multi-user.target\n"
+            );
+            vec![GeneratedFile {
+                rel_path: PathBuf::from(format!("{unit_name}.service")),
+                content: unit,
+                executable: false,
+            }]
+        }
+    }
+}
+
+fn write_generated_files(out_dir: &Path, files: &[GeneratedFile]) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    for gf in files {
+        let dest = out_dir.join(&gf.rel_path);
+        if let Some(parent) = dest.parent() {
+            std::fs::create_dir_all(parent)
+                .with_context(|| format!("failed to create directory {}", parent.display()))?;
+        }
+        std::fs::write(&dest, &gf.content)
+            .with_context(|| format!("failed to write {}", dest.display()))?;
+        let mode = if gf.executable { 0o755 } else { 0o644 };
+        std::fs::set_permissions(&dest, std::fs::Permissions::from_mode(mode))
+            .with_context(|| format!("failed to set mode {:o} on {}", mode, dest.display()))?;
+    }
+    Ok(())
+}
+
+fn generate(
+    ctx: &CommandContext<'_>,
+    init: InitSystem,
+    file: &Path,
+    project: Option<&str>,
+    out: Option<&Path>,
+    phantom_bin: &str,
+    stop_timeout: u64,
+) -> Result<()> {
+    if stop_timeout == 0 {
+        anyhow::bail!("--stop-timeout must be greater than 0");
+    }
+    let cfg = load_services_file(file)?;
+    let _order = cfg.validate_services(&ctx.paths.volumes())?;
+    let project_name = derive_project_name(file, project)?;
+    let abs_file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
+    let files = render_init_files(init, &project_name, &abs_file, phantom_bin, stop_timeout);
+
+    if let Some(out_dir) = out {
+        write_generated_files(out_dir, &files)?;
+        for gf in &files {
+            ui::success(&format!(
+                "Generated {}",
+                out_dir.join(&gf.rel_path).display()
+            ));
+        }
+    } else {
+        for (idx, gf) in files.iter().enumerate() {
+            if idx > 0 {
+                println!();
+            }
+            if files.len() > 1 {
+                println!("# --- {} ---", gf.rel_path.display());
+            }
+            print!("{}", gf.content);
+        }
+    }
+    Ok(())
 }
 
 fn validate(ctx: &CommandContext<'_>, file: &Path) -> Result<()> {
@@ -1289,14 +1554,14 @@ mod tests {
                 assert_eq!(ready_fd, Some(4));
                 assert_eq!(stop_timeout, 15);
             }
-            other => panic!("unexpected command: {other:?}"),
+            _ => panic!("unexpected command variant"),
         }
 
         let status_cli = TestCli::try_parse_from(["services", "status", "--check"])
             .expect("parse services status --check");
         match status_cli.cmd {
             ServicesCommands::Status { check, .. } => assert!(check),
-            other => panic!("unexpected command: {other:?}"),
+            _ => panic!("unexpected command variant"),
         }
 
         let logs_cli =
@@ -1315,7 +1580,7 @@ mod tests {
                 assert!(follow);
                 assert!(timestamps);
             }
-            other => panic!("unexpected command: {other:?}"),
+            _ => panic!("unexpected command variant"),
         }
     }
 
@@ -1428,5 +1693,149 @@ mod tests {
             Some("10.89.0.2")
         );
         assert!(!env_no_dns.contains_key("PHANTOM_DNS_ADDR"));
+    }
+
+    #[test]
+    fn generate_runit_files_and_shell_syntax() {
+        let files = render_init_files(
+            InitSystem::Runit,
+            "my-app",
+            Path::new("/srv/my app/phantom.toml"),
+            "/usr/local/bin/phantom",
+            15,
+        );
+        assert_eq!(files.len(), 3);
+        assert_eq!(files[0].rel_path, PathBuf::from("phantom-my-app/run"));
+        assert!(files[0].executable);
+        assert!(files[0].content.contains("--foreground --supervised --stop-timeout 15"));
+        assert!(files[0].content.contains("'/srv/my app/phantom.toml'"));
+        assert_eq!(files[1].rel_path, PathBuf::from("phantom-my-app/check"));
+        assert!(files[1].content.contains("services status"));
+        assert!(files[1].content.contains("--check"));
+        assert_eq!(files[2].rel_path, PathBuf::from("phantom-my-app/log/run"));
+        assert!(files[2].content.contains("svlogd -tt '/var/log/phantom-my-app'"));
+
+        // Verify valid POSIX shell syntax with `sh -n` when available.
+        if let Ok(sh) = which::which("sh") {
+            let tmp = tempfile::tempdir().unwrap();
+            write_generated_files(tmp.path(), &files).unwrap();
+            for gf in &files {
+                let path = tmp.path().join(&gf.rel_path);
+                let status = std::process::Command::new(&sh)
+                    .arg("-n")
+                    .arg(&path)
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "sh -n failed for {}", path.display());
+            }
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(tmp.path().join(&files[0].rel_path))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o755);
+        }
+    }
+
+    #[test]
+    fn generate_openrc_file_and_shell_syntax() {
+        let files = render_init_files(
+            InitSystem::Openrc,
+            "web",
+            Path::new("/etc/phantom/web's.toml"),
+            "phantom",
+            10,
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel_path, PathBuf::from("phantom-web"));
+        assert!(files[0].executable);
+        assert!(files[0].content.starts_with("#!/sbin/openrc-run\n"));
+        assert!(files[0].content.contains("supervisor=supervise-daemon"));
+        assert!(files[0].content.contains("checkconfig()"));
+        assert!(files[0].content.contains("respawn_delay=5"));
+        assert!(files[0].content.contains("--foreground --supervised --stop-timeout 10"));
+
+        if let Ok(sh) = which::which("sh") {
+            let tmp = tempfile::tempdir().unwrap();
+            write_generated_files(tmp.path(), &files).unwrap();
+            let path = tmp.path().join(&files[0].rel_path);
+            let status = std::process::Command::new(&sh)
+                .arg("-n")
+                .arg(&path)
+                .status()
+                .unwrap();
+            assert!(status.success(), "sh -n failed for OpenRC script");
+        }
+    }
+
+    #[test]
+    fn generate_systemd_unit_and_permissions() {
+        let files = render_init_files(
+            InitSystem::Systemd,
+            "api",
+            Path::new("/srv/api 100%/phantom.toml"),
+            "/usr/bin/phantom",
+            12,
+        );
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].rel_path, PathBuf::from("phantom-api.service"));
+        assert!(!files[0].executable);
+        let c = &files[0].content;
+        assert!(c.contains("[Unit]"));
+        assert!(c.contains("ExecStart=\"/usr/bin/phantom\" services up -f \"/srv/api 100%%/phantom.toml\" -p \"api\" --foreground --supervised --stop-timeout 12"));
+        assert!(c.contains("ExecStop=\"/usr/bin/phantom\" services down -f \"/srv/api 100%%/phantom.toml\" -p \"api\""));
+        assert!(c.contains("TimeoutStopSec=17"));
+        assert!(c.contains("Restart=on-failure"));
+        assert!(c.contains("WantedBy=multi-user.target"));
+
+        let tmp = tempfile::tempdir().unwrap();
+        write_generated_files(tmp.path(), &files).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(tmp.path().join(&files[0].rel_path))
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o644);
+    }
+
+    #[test]
+    fn cli_parses_service_generate_alias_and_flags() {
+        let cli = crate::Cli::try_parse_from([
+            "phantom",
+            "service",
+            "generate",
+            "--init",
+            "runit",
+            "-f",
+            "stack.toml",
+            "-p",
+            "demo",
+            "--out",
+            "/tmp/out",
+            "--stop-timeout",
+            "20",
+        ])
+        .expect("parse service generate");
+        match cli.command {
+            crate::Commands::Services {
+                command:
+                    ServicesCommands::Generate {
+                        init,
+                        file,
+                        project,
+                        out,
+                        phantom_bin,
+                        stop_timeout,
+                    },
+            } => {
+                assert_eq!(init, InitSystem::Runit);
+                assert_eq!(file, PathBuf::from("stack.toml"));
+                assert_eq!(project.as_deref(), Some("demo"));
+                assert_eq!(out, Some(PathBuf::from("/tmp/out")));
+                assert_eq!(phantom_bin, "phantom");
+                assert_eq!(stop_timeout, 20);
+            }
+            _ => panic!("unexpected command variant"),
+        }
     }
 }

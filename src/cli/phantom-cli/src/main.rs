@@ -152,6 +152,7 @@ enum Commands {
     /// Monitor fragment in real-time
     Monitor(commands::monitor::MonitorArgs),
     /// Declarative TOML service orchestration commands
+    #[command(visible_alias = "service")]
     Services {
         #[command(subcommand)]
         command: commands::services::ServicesCommands,
