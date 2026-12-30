@@ -49,7 +49,8 @@ cargo build --release --features full
 cargo build --release --features debug    # enables `phantom debug`
 cargo build --release --features migrate  # enables `phantom migrate`
 cargo build --release --features scanner  # enables `phantom security scan|list-vulns|update-db`
-cargo build --release --features wasm     # enables Wasmtime/WASI execution
+cargo build --release --features wasm       # enables Wasmtime/WASI execution
+cargo build --release --features docker-api # enables `phantom api` & `phantom system dial-stdio`
 ```
 
 | Feature | Default | Enables |
@@ -60,6 +61,7 @@ cargo build --release --features wasm     # enables Wasmtime/WASI execution
 | `scanner` | no | `phantom security scan`, `list-vulns`, `update-db` (`security-scanner`) |
 | `full` | no | `debug`, `migrate`, `scanner` |
 | `wasm` | no | Wasmtime/WASI execution (`execution-rs/wasm`) |
+| `docker-api` | no | `phantom api` & `phantom system dial-stdio` (Docker Engine API `1.45`, min `1.41`; `hyper` + `http`) |
 
 ## Quick Start
 
@@ -125,6 +127,50 @@ memory_mb = 256
 cpu_count = 1
 pids_limit = 64
 ```
+
+### Init-System Service Generation (`phantom services` / `phantom service`)
+
+Generate supervisor unit/script files for a `phantom.toml` stack (`phantom services` has the visible alias `service`):
+
+```bash
+# Print to stdout (defaults to -f phantom.toml, --phantom-bin phantom, --stop-timeout 10)
+phantom service generate --init runit -f phantom.toml
+phantom service generate --init openrc -f phantom.toml
+phantom service generate --init systemd -f phantom.toml
+
+# Write executable scripts / unit file to a directory with custom project prefix & binary path
+phantom service generate --init systemd -f ./phantom.toml -p myapp -o ./units --phantom-bin /usr/local/bin/phantom --stop-timeout 15
+```
+
+Generated outputs (named after `phantom-<project>`):
+- `runit`: `phantom-<project>/run`, `phantom-<project>/check` (`services status --check`), `phantom-<project>/log/run` (`svlogd -tt /var/log/phantom-<project>`) — mode `0755`
+- `openrc`: `phantom-<project>` (`#!/sbin/openrc-run`, `supervisor=supervise-daemon`, `checkconfig()` calls `services validate`) — mode `0755`
+- `systemd`: `phantom-<project>.service` (`Type=simple`, `ExecStart=... --foreground --supervised`, `ExecStop=... services down`, `TimeoutStopSec=<stop_timeout + 5>`) — mode `0644`
+
+### Optional Docker-Compatible API (`--features docker-api`)
+
+Daemonless HTTP/1.1 router (`Api-Version: 1.45`, `MinAPIVersion: 1.41`, optional `/vX.YY` path prefix) over two transports:
+
+```bash
+# Build with the optional feature (not included in --features full)
+cargo build --release --features docker-api
+
+# Over stdin/stdout (zero socket, zero daemon)
+phantom api --stdio
+
+# For remote DOCKER_HOST=ssh://user@host clients
+phantom system dial-stdio
+
+# Over a mode-0600 Unix domain socket (auto-exits to 0 MB RSS after idle timeout; 0 = never exit)
+phantom api --socket /tmp/phantom.sock --idle-timeout 5
+```
+
+Wired endpoints (`src/cli/phantom-cli/src/commands/api.rs`):
+- **Metadata**: `GET /_ping`, `GET /version`, `GET /info`, `GET /events` (128-event ring buffer + live broadcast streaming, optional `since`/`until`)
+- **Images**: `GET /images/json`, `POST /images/create` (`fromImage`, optional `tag`), `GET /images/{name}/json`, `DELETE /images/{name}`
+- **Containers**: `GET /containers/json` (`all=1`), `POST /containers/create` (`name`, `HostConfig.Binds`, `HostConfig.PortBindings`), `GET /containers/{id}/json`, `POST /containers/{id}/start`, `POST /containers/{id}/stop`, `POST /containers/{id}/kill`, `POST /containers/{id}/restart`, `POST /containers/{id}/pause`, `POST /containers/{id}/unpause`, `POST /containers/{id}/rename?name=<new>`, `GET /containers/{id}/logs` (`stdout`, `stderr`, `timestamps`, `tail`, `follow=1`), `POST /containers/{id}/wait` (blocks until exit), `DELETE /containers/{id}` (`force=1`)
+- **Volumes**: `GET /volumes`, `POST /volumes/create`, `GET /volumes/{name}`, `DELETE /volumes/{name}` (`force=1`)
+- **Exec**: `POST /containers/{id}/exec`, `GET /exec/{id}/json` (`POST /exec/{id}/start` currently returns `501 Not Implemented` — use `phantom exec` for interactive sessions)
 
 ## Feature Status
 
