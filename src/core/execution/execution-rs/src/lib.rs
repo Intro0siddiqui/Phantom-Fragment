@@ -207,47 +207,37 @@ impl AdaptiveEngine {
         }
 
         // Fallback to fork-exec for full security policy application
+        use nix::sys::signal::{SigSet, SigmaskHow, pthread_sigmask};
         use nix::unistd::{ForkResult, fork};
 
-        // SAFETY: Signal masking prevents race conditions where signals are delivered
-        // to the child process before it can set up its own signal handlers.
-        // We block all signals before fork, then restore them in both parent and child.
+        // Block all signals before fork using safe nix wrappers to prevent signals
+        // from being delivered to the child before it sets up its own handlers.
+        let sigmask = SigSet::all();
+        let mut old_sigmask = SigSet::empty();
+        if let Err(err) = pthread_sigmask(
+            SigmaskHow::SIG_SETMASK,
+            Some(&sigmask),
+            Some(&mut old_sigmask),
+        ) {
+            return Err(PhantomError::Internal(format!(
+                "Failed to block signals before fork: {}",
+                err
+            )));
+        }
+
+        // SAFETY: Only async-signal-safe operations run in the child before exec.
+        let fork_result = unsafe { fork() };
+
+        // Restore signal mask in both parent and child immediately after fork.
+        let restore_res = pthread_sigmask(SigmaskHow::SIG_SETMASK, Some(&old_sigmask), None);
+        if let Err(err) = restore_res
+            && fork_result.is_ok()
+            && !matches!(fork_result, Ok(ForkResult::Child))
+        {
+            log::warn!("Failed to restore signal mask after fork: {}", err);
+        }
+
         unsafe {
-            let mut sigmask: libc::sigset_t = std::mem::zeroed();
-            let mut old_sigmask: libc::sigset_t = std::mem::zeroed();
-
-            // Initialize sigset to block all signals
-            libc::sigfillset(&mut sigmask);
-
-            // Block all signals before fork - this is critical for thread safety
-            // in multi-threaded programs to prevent signals being delivered to
-            // the child before it can establish its own signal handlers.
-            let ret = libc::pthread_sigmask(libc::SIG_SETMASK, &sigmask, &mut old_sigmask);
-            if ret != 0 {
-                return Err(PhantomError::Internal(format!(
-                    "Failed to block signals before fork: errno {}",
-                    ret
-                )));
-            }
-
-            let fork_result = fork();
-
-            // Restore signal mask in both parent and child immediately after fork
-            // The child must restore signals before exec to avoid inheriting blocked signals
-            let restore_ret =
-                libc::pthread_sigmask(libc::SIG_SETMASK, &old_sigmask, std::ptr::null_mut());
-
-            // Log signal restoration failure in parent only (async-signal-safety)
-            if restore_ret != 0
-                && fork_result.is_ok()
-                && !matches!(fork_result, Ok(ForkResult::Child))
-            {
-                log::warn!(
-                    "Failed to restore signal mask after fork: errno {}",
-                    restore_ret
-                );
-            }
-
             match fork_result {
                 Ok(ForkResult::Parent { child }) => {
                     let child_pid = child.as_raw() as u32;
@@ -274,7 +264,7 @@ impl AdaptiveEngine {
                     // log! is NOT async-signal-safe (acquires global locks).
                     // Signal mask was already restored above.
 
-                    if restore_ret != 0 {
+                    if restore_res.is_err() {
                         let _ = nix::unistd::write(
                             std::io::stderr(),
                             b"fork: failed to restore signal mask\n",
