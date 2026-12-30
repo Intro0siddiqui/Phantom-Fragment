@@ -1135,6 +1135,27 @@ fn generate_exec_id(seq: usize) -> String {
     format!("exec-{:x}-{seq}", nanos & 0xffff_ffff)
 }
 
+fn volume_record_json(v: &crate::commands::volume::VolumeRecord) -> serde_json::Value {
+    serde_json::json!({
+        "Name": v.name,
+        "Driver": v.driver,
+        "Mountpoint": v.mountpoint.display().to_string(),
+        "CreatedAt": v.created_at,
+        "Labels": {},
+        "Scope": "local",
+        "Options": serde_json::Value::Null,
+    })
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CreateVolumeRequest {
+    #[serde(default)]
+    name: Option<String>,
+    #[serde(default)]
+    driver: Option<String>,
+}
+
 /// Pure routing entrypoint shared by `--stdio`, `dial-stdio`, `--socket`, and unit tests.
 pub(crate) fn route_request(
     state: &ApiState,
@@ -1452,6 +1473,134 @@ pub(crate) fn route_request(
             };
         }
         if method == Method::POST
+            && let Some(id) = rest.strip_suffix("/restart")
+        {
+            let id = percent_decode(id);
+            let meta = match state.store.load(&id) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    return json_error(StatusCode::NOT_FOUND, &format!("No such container: {id}"));
+                }
+                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+            };
+            let Some(spec) = meta.launch_spec.as_ref() else {
+                return json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "container is missing launch specification",
+                );
+            };
+            if session_is_alive(&meta) {
+                let _ = SessionStore::mark_stop_requested(&id);
+                if let Err(e) = session::kill(&id) {
+                    return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}"));
+                }
+            }
+            let cmd_args: Vec<String> = std::iter::once(spec.command.clone())
+                .chain(spec.args.clone())
+                .collect();
+            let volume_specs: Vec<String> = meta.volumes.iter().map(format_volume_spec).collect();
+            let port_specs: Vec<String> = meta.ports.iter().map(format_port_spec).collect();
+            let opts = SessionCreateOptions {
+                image: &meta.image,
+                cmd: &cmd_args,
+                name: &meta.name,
+                profile: meta.profile.as_deref().unwrap_or("sandbox"),
+                freeze_after: meta.freeze_after,
+                detach: true,
+                restart: meta.restart_policy,
+                env: &spec.env,
+                healthcheck: meta.healthcheck.as_ref(),
+                volumes: &volume_specs,
+                cap_add: &meta.cap_add,
+                ports: &port_specs,
+            };
+            return match session::create_with_options(&opts) {
+                Ok(()) => {
+                    state.record_event("container", "restart", &id);
+                    empty_response(StatusCode::NO_CONTENT)
+                }
+                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+            };
+        }
+        if method == Method::POST
+            && let Some(id) = rest.strip_suffix("/pause")
+        {
+            let id = percent_decode(id);
+            let meta = match state.store.load(&id) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    return json_error(StatusCode::NOT_FOUND, &format!("No such container: {id}"));
+                }
+                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+            };
+            if !session_is_alive(&meta) {
+                return json_error(StatusCode::CONFLICT, &format!("Container {id} is not running"));
+            }
+            if meta.state == SessionState::Frozen {
+                return json_error(StatusCode::CONFLICT, &format!("Container {id} is already paused"));
+            }
+            return match crate::daemon::freeze_session(&meta.socket, &id) {
+                Ok(()) => {
+                    state.record_event("container", "pause", &id);
+                    empty_response(StatusCode::NO_CONTENT)
+                }
+                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+            };
+        }
+        if method == Method::POST
+            && let Some(id) = rest.strip_suffix("/unpause")
+        {
+            let id = percent_decode(id);
+            let meta = match state.store.load(&id) {
+                Ok(Some(m)) => m,
+                Ok(None) => {
+                    return json_error(StatusCode::NOT_FOUND, &format!("No such container: {id}"));
+                }
+                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+            };
+            if !session_is_alive(&meta) || meta.state != SessionState::Frozen {
+                return json_error(StatusCode::CONFLICT, &format!("Container {id} is not paused"));
+            }
+            return match crate::daemon::unfreeze_session(&meta.socket, &id) {
+                Ok(()) => {
+                    state.record_event("container", "unpause", &id);
+                    empty_response(StatusCode::NO_CONTENT)
+                }
+                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+            };
+        }
+        if method == Method::POST
+            && let Some(id) = rest.strip_suffix("/rename")
+        {
+            let id = percent_decode(id);
+            let Some(new_name) = query.get("name").filter(|n| !n.is_empty()) else {
+                return json_error(StatusCode::BAD_REQUEST, "missing name query parameter");
+            };
+            if SessionStore::validate_name(new_name).is_err() {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid container name: {new_name}"),
+                );
+            }
+            return match state.store.rename(&id, new_name) {
+                Ok(_) => {
+                    state.record_event("container", "rename", new_name);
+                    empty_response(StatusCode::NO_CONTENT)
+                }
+                Err(e) => {
+                    let msg = format!("{e}");
+                    let code = if msg.contains("not found") {
+                        StatusCode::NOT_FOUND
+                    } else if msg.contains("already in use") || msg.contains("running session") {
+                        StatusCode::CONFLICT
+                    } else {
+                        StatusCode::INTERNAL_SERVER_ERROR
+                    };
+                    json_error(code, &msg)
+                }
+            };
+        }
+        if method == Method::POST
             && let Some(id) = rest.strip_suffix("/stop")
         {
             let id = percent_decode(id);
@@ -1642,6 +1791,91 @@ pub(crate) fn route_request(
                     state.record_event("container", "destroy", &id);
                     empty_response(StatusCode::NO_CONTENT)
                 }
+                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+            };
+        }
+    }
+
+    // ── Volumes ──
+    if method == Method::GET && path == "/volumes" {
+        return match crate::commands::volume::list_volumes(&state.volumes_dir) {
+            Ok(vols) => {
+                let items: Vec<_> = vols.iter().map(volume_record_json).collect();
+                json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({ "Volumes": items, "Warnings": serde_json::Value::Null }),
+                )
+            }
+            Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+        };
+    }
+    if method == Method::POST && path == "/volumes/create" {
+        let req: CreateVolumeRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid JSON body: {e}"));
+            }
+        };
+        let name = req
+            .name
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(generate_container_name);
+        let driver = req.driver.filter(|d| !d.is_empty()).unwrap_or_else(|| "local".to_string());
+        if let Err(e) = crate::commands::volume::validate_volume_name(&name) {
+            return json_error(StatusCode::BAD_REQUEST, &format!("{e}"));
+        }
+        return match crate::commands::volume::create_volume(&state.volumes_dir, &name, &driver) {
+            Ok(rec) => {
+                state.record_event("volume", "create", &name);
+                json_response(StatusCode::CREATED, &volume_record_json(&rec))
+            }
+            Err(e) => {
+                let msg = format!("{e}");
+                let code = if msg.contains("already exists") {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::INTERNAL_SERVER_ERROR
+                };
+                json_error(code, &msg)
+            }
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/volumes/")
+        && !rest.contains('/')
+    {
+        let name = percent_decode(rest);
+        if crate::commands::volume::validate_volume_name(&name).is_err() {
+            return json_error(StatusCode::BAD_REQUEST, &format!("invalid volume name: {name}"));
+        }
+        if method == Method::GET {
+            return match crate::commands::volume::inspect_volume(&state.volumes_dir, &name) {
+                Ok(Some(rec)) => json_response(StatusCode::OK, &volume_record_json(&rec)),
+                Ok(None) => json_error(StatusCode::NOT_FOUND, &format!("No such volume: {name}")),
+                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+            };
+        }
+        if method == Method::DELETE {
+            let force = is_truthy(query.get("force"));
+            if !force {
+                let in_use = list_sessions_raw(&state.store).into_iter().any(|m| {
+                    session_is_alive(&m)
+                        && m.volumes
+                            .iter()
+                            .any(|v| v.volume_name.as_deref() == Some(name.as_str()))
+                });
+                if in_use {
+                    return json_error(
+                        StatusCode::CONFLICT,
+                        &format!("volume '{name}' is in use by a running container"),
+                    );
+                }
+            }
+            return match crate::commands::volume::remove_volume(&state.volumes_dir, &name) {
+                Ok(true) => {
+                    state.record_event("volume", "destroy", &name);
+                    empty_response(StatusCode::NO_CONTENT)
+                }
+                Ok(false) => json_error(StatusCode::NOT_FOUND, &format!("No such volume: {name}")),
                 Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
             };
         }
@@ -2319,5 +2553,95 @@ mod tests {
         let wj: serde_json::Value = serde_json::from_slice(&body_bytes(w).await).unwrap();
         assert_eq!(wj["StatusCode"], 0);
         assert!(wj["Error"].is_null());
+    }
+
+    #[tokio::test]
+    async fn container_rename_and_pause_unpause_conflicts() {
+        let (_tmp, state) = test_state();
+        let c = route_request(
+            &state,
+            &Method::POST,
+            "/containers/create",
+            Some("name=old-name"),
+            br#"{"Image":"alpine","Cmd":["true"]}"#,
+        );
+        assert_eq!(c.status(), StatusCode::CREATED);
+
+        // Stopped container cannot be paused or unpaused.
+        let p = route_request(&state, &Method::POST, "/containers/old-name/pause", None, &[]);
+        assert_eq!(p.status(), StatusCode::CONFLICT);
+        let u = route_request(&state, &Method::POST, "/containers/old-name/unpause", None, &[]);
+        assert_eq!(u.status(), StatusCode::CONFLICT);
+
+        // Rename stopped container.
+        let r = route_request(
+            &state,
+            &Method::POST,
+            "/containers/old-name/rename",
+            Some("name=new-name"),
+            &[],
+        );
+        assert_eq!(r.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            route_request(&state, &Method::GET, "/containers/old-name/json", None, &[]).status(),
+            StatusCode::NOT_FOUND
+        );
+        assert_eq!(
+            route_request(&state, &Method::GET, "/containers/new-name/json", None, &[]).status(),
+            StatusCode::OK
+        );
+
+        let missing = route_request(
+            &state,
+            &Method::POST,
+            "/containers/nope/rename",
+            Some("name=other"),
+            &[],
+        );
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn volumes_create_list_inspect_delete_roundtrip() {
+        let (_tmp, state) = test_state();
+
+        let empty = route_request(&state, &Method::GET, "/volumes", None, &[]);
+        assert_eq!(empty.status(), StatusCode::OK);
+        let ej: serde_json::Value = serde_json::from_slice(&body_bytes(empty).await).unwrap();
+        assert_eq!(ej["Volumes"].as_array().unwrap().len(), 0);
+
+        let create = route_request(
+            &state,
+            &Method::POST,
+            "/volumes/create",
+            None,
+            br#"{"Name":"appdata","Driver":"local"}"#,
+        );
+        assert_eq!(create.status(), StatusCode::CREATED);
+        let cj: serde_json::Value = serde_json::from_slice(&body_bytes(create).await).unwrap();
+        assert_eq!(cj["Name"], "appdata");
+        assert_eq!(cj["Driver"], "local");
+
+        let dup = route_request(
+            &state,
+            &Method::POST,
+            "/volumes/create",
+            None,
+            br#"{"Name":"appdata"}"#,
+        );
+        assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+        let insp = route_request(&state, &Method::GET, "/volumes/appdata", None, &[]);
+        assert_eq!(insp.status(), StatusCode::OK);
+
+        let list = route_request(&state, &Method::GET, "/volumes", None, &[]);
+        let lj: serde_json::Value = serde_json::from_slice(&body_bytes(list).await).unwrap();
+        assert_eq!(lj["Volumes"].as_array().unwrap().len(), 1);
+
+        let del = route_request(&state, &Method::DELETE, "/volumes/appdata", None, &[]);
+        assert_eq!(del.status(), StatusCode::NO_CONTENT);
+
+        let gone = route_request(&state, &Method::GET, "/volumes/appdata", None, &[]);
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
     }
 }

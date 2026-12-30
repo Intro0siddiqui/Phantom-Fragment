@@ -432,6 +432,38 @@ impl SessionStore {
         Ok(())
     }
 
+    /// Atomically rename a stopped session record under dual ordered locks.
+    pub fn rename(&self, old: &str, new: &str) -> Result<SessionMeta> {
+        Self::validate_name(old)?;
+        Self::validate_name(new)?;
+        if old == new {
+            let meta = self
+                .load(old)?
+                .ok_or_else(|| anyhow::anyhow!("Session '{}' not found", old))?;
+            return Ok(meta);
+        }
+        let (first, second) = if old < new { (old, new) } else { (new, old) };
+        let _lock1 = self.lock(first)?;
+        let _lock2 = self.lock(second)?;
+
+        let mut meta = self
+            .load(old)?
+            .ok_or_else(|| anyhow::anyhow!("Session '{}' not found", old))?;
+        if session_is_alive(&meta) {
+            anyhow::bail!("cannot rename running session '{}'; stop it first", old);
+        }
+        if self.load(new)?.is_some() {
+            anyhow::bail!("session name '{}' is already in use", new);
+        }
+        meta.name = new.to_string();
+        self.save_locked(&meta)?;
+        let old_path = session_file(&self.dir, old);
+        if old_path.exists() {
+            let _ = fs::remove_file(old_path);
+        }
+        Ok(meta)
+    }
+
     /// List all live sessions, reaping dead session records encountered.
     pub fn list(&self) -> Result<Vec<SessionMeta>> {
         if !self.dir.exists() {

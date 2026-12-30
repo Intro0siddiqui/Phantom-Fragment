@@ -120,6 +120,104 @@ pub enum VolumeCommands {
 
 use crate::commands::CommandContext;
 
+#[derive(Debug, Clone)]
+#[cfg(feature = "docker-api")]
+pub(crate) struct VolumeRecord {
+    pub name: String,
+    pub driver: String,
+    pub created_at: String,
+    pub mountpoint: std::path::PathBuf,
+}
+
+#[cfg(feature = "docker-api")]
+fn read_volume_record(volume_dir: &std::path::Path, name: &str) -> Result<Option<VolumeRecord>> {
+    let meta_path = volume_dir.join(name).join("volume.json");
+    if !meta_path.exists() {
+        return Ok(None);
+    }
+    let content = std::fs::read_to_string(&meta_path)?;
+    let fallback_unix = std::fs::metadata(&meta_path)
+        .ok()
+        .and_then(|m| m.modified().ok())
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_secs());
+    let normalized = normalize_inspect_timestamp(&content, fallback_unix);
+    let val: serde_json::Value = serde_json::from_str(&normalized).unwrap_or_default();
+    let driver = val["driver"].as_str().unwrap_or("local").to_string();
+    let created_at = val["created_at"].as_str().unwrap_or("").to_string();
+    Ok(Some(VolumeRecord {
+        name: name.to_string(),
+        driver,
+        created_at,
+        mountpoint: volume_dir.join(name),
+    }))
+}
+
+#[cfg(feature = "docker-api")]
+pub(crate) fn list_volumes(volume_dir: &std::path::Path) -> Result<Vec<VolumeRecord>> {
+    if !volume_dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(volume_dir)? {
+        let entry = entry?;
+        if !entry.path().join("volume.json").exists() {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if let Some(rec) = read_volume_record(volume_dir, &name)? {
+            out.push(rec);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+#[cfg(feature = "docker-api")]
+pub(crate) fn create_volume(
+    volume_dir: &std::path::Path,
+    name: &str,
+    driver: &str,
+) -> Result<VolumeRecord> {
+    validate_volume_name(name)?;
+    std::fs::create_dir_all(volume_dir)?;
+    let vol_path = volume_dir.join(name);
+    if vol_path.exists() {
+        anyhow::bail!("Volume '{}' already exists", name);
+    }
+    std::fs::create_dir_all(&vol_path)?;
+    let created_at = current_utc_timestamp();
+    let meta = serde_json::json!({
+        "name": name,
+        "driver": driver,
+        "created_at": created_at,
+    });
+    std::fs::write(vol_path.join("volume.json"), meta.to_string())?;
+    Ok(VolumeRecord {
+        name: name.to_string(),
+        driver: driver.to_string(),
+        created_at,
+        mountpoint: vol_path,
+    })
+}
+
+#[cfg(feature = "docker-api")]
+pub(crate) fn inspect_volume(volume_dir: &std::path::Path, name: &str) -> Result<Option<VolumeRecord>> {
+    validate_volume_name(name)?;
+    read_volume_record(volume_dir, name)
+}
+
+#[cfg(feature = "docker-api")]
+pub(crate) fn remove_volume(volume_dir: &std::path::Path, name: &str) -> Result<bool> {
+    validate_volume_name(name)?;
+    let vol_path = volume_dir.join(name);
+    if !vol_path.exists() {
+        return Ok(false);
+    }
+    std::fs::remove_dir_all(&vol_path)?;
+    Ok(true)
+}
+
 pub fn validate_volume_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.starts_with('.')
