@@ -463,7 +463,38 @@ impl AdaptiveEngine {
 
         for path in allowed_paths {
             let access_rights = 0x5;
-            let _ = ctx.add_rule(path, access_rights);
+            let path_obj = std::path::Path::new(path);
+            let meta = match std::fs::symlink_metadata(path_obj) {
+                Ok(m) => m,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(_) => return Err("Failed to inspect Landlock path\n"),
+            };
+
+            if meta.file_type().is_symlink() {
+                // Merged-/usr distros symlink paths like /lib -> usr/lib, which
+                // landlock_rs::add_rule rejects via O_NOFOLLOW. Canonicalize
+                // the target and skip if it already falls under another allowed dir.
+                let canonical = match std::fs::canonicalize(path_obj) {
+                    Ok(p) => p,
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                    Err(_) => return Err("Failed to resolve symlinked Landlock path\n"),
+                };
+                if allowed_paths
+                    .iter()
+                    .any(|p| *p != *path && canonical.starts_with(p))
+                {
+                    continue;
+                }
+                let canonical_str = match canonical.to_str() {
+                    Some(s) => s,
+                    None => return Err("Non-UTF-8 canonical Landlock path\n"),
+                };
+                if ctx.add_rule(canonical_str, access_rights).is_err() {
+                    return Err("Failed to add Landlock rule for symlink target\n");
+                }
+            } else if ctx.add_rule(path, access_rights).is_err() {
+                return Err("Failed to add Landlock rule\n");
+            }
         }
 
         if ctx.apply().is_err() {

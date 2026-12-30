@@ -455,14 +455,20 @@ impl SessionStore {
         if session_is_alive(&meta) {
             anyhow::bail!("cannot rename running session '{}'; stop it first", old);
         }
-        if self.load(new)?.is_some() {
+        let new_path = session_file(&self.dir, new);
+        if new_path.exists() {
             anyhow::bail!("session name '{}' is already in use", new);
         }
         meta.name = new.to_string();
         self.save_locked(&meta)?;
         let old_path = session_file(&self.dir, old);
         if old_path.exists() {
-            let _ = fs::remove_file(old_path);
+            fs::remove_file(&old_path).with_context(|| {
+                format!(
+                    "Failed to remove old session file {:?} after renaming '{}' to '{}'",
+                    old_path, old, new
+                )
+            })?;
         }
         Ok(meta)
     }

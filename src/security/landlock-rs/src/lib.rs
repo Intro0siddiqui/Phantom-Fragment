@@ -282,7 +282,8 @@ impl LandlockContext {
             .handle_access(access_fs)
             .map_err(|e| format!("Failed to configure Landlock fs access: {}", e))?;
 
-        if !pending_net_rules.is_empty() {
+        let has_net_rules = !pending_net_rules.is_empty();
+        if has_net_rules {
             let access_net = AccessNet::from_all(TARGET_ABI);
             attr = attr
                 .handle_access(access_net)
@@ -316,13 +317,34 @@ impl LandlockContext {
             .all_threads(true)
             .map_err(|e| format!("Failed to request all-thread Landlock restriction: {}", e))?;
 
-        // restrict_self consumes RulesetCreated. Fail closed on NotEnforced.
+        // restrict_self consumes RulesetCreated. Fail closed on NotEnforced,
+        // and warn clearly on BestEffort ABI downgrades without breaking older kernels.
         match ruleset.restrict_self() {
             Ok(status) => {
-                if status.ruleset == RulesetStatus::NotEnforced {
-                    log::warn!("Landlock ruleset was not enforced by the kernel");
-                    return Err("Landlock ruleset was not enforced by the kernel".to_string());
-                } else if !status.all_threads {
+                match status.ruleset {
+                    RulesetStatus::NotEnforced => {
+                        log::warn!("Landlock ruleset was not enforced by the kernel");
+                        return Err("Landlock ruleset was not enforced by the kernel".to_string());
+                    }
+                    RulesetStatus::PartiallyEnforced => {
+                        if has_net_rules {
+                            log::warn!(
+                                "Landlock ruleset was only partially enforced (target ABI: {:?}); \
+                                 kernel ABI downgrade may have dropped ABI v2-v5 AccessFs rights \
+                                 and/or ABI v4 AccessNet TCP port restrictions",
+                                TARGET_ABI
+                            );
+                        } else {
+                            log::warn!(
+                                "Landlock ruleset was only partially enforced (target ABI: {:?}); \
+                                 kernel ABI downgrade may have dropped ABI v2-v5 AccessFs rights",
+                                TARGET_ABI
+                            );
+                        }
+                    }
+                    RulesetStatus::FullyEnforced => {}
+                }
+                if !status.all_threads {
                     log::warn!(
                         "Landlock TSYNC unavailable (kernel ABI < 8); \
                          only the calling thread is restricted"

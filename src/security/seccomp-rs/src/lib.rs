@@ -92,7 +92,7 @@ pub fn apply_profile(name: &str) -> Result<(), SeccompError> {
                         ctx.add_rule(ScmpAction::Errno(libc::EPERM), syscall)?;
                     }
                     Err(e) => log::warn!(
-                        "Unknown syscall '{}' in seccomp profile '{}': {}",
+                        "Unknown syscall '{}' in seccomp profile '{}' (skipping block rule): {}",
                         syscall_name,
                         name,
                         e
@@ -107,7 +107,7 @@ pub fn apply_profile(name: &str) -> Result<(), SeccompError> {
                     ctx.add_rule(ScmpAction::Errno(libc::ENOSYS), clone3)?;
                 }
                 Err(e) => log::warn!(
-                    "Unknown syscall 'clone3' in seccomp profile '{}': {}",
+                    "Unknown syscall 'clone3' in seccomp profile '{}' (skipping ENOSYS rule): {}",
                     name,
                     e
                 ),
@@ -115,22 +115,15 @@ pub fn apply_profile(name: &str) -> Result<(), SeccompError> {
 
             // Block namespace creation via clone(2) flags (arg 0) while preserving
             // normal clone usage for threads and fork. One rule per flag ensures any
-            // single namespace flag is rejected with EPERM.
-            match ScmpSyscall::from_name("clone") {
-                Ok(clone) => {
-                    for flag in CLONE_NEW_FLAGS {
-                        ctx.add_rule_conditional(
-                            ScmpAction::Errno(libc::EPERM),
-                            clone,
-                            &[ScmpArgCompare::new(0, ScmpCompareOp::MaskedEqual(flag), flag)],
-                        )?;
-                    }
-                }
-                Err(e) => log::warn!(
-                    "Unknown syscall 'clone' in seccomp profile '{}': {}",
-                    name,
-                    e
-                ),
+            // single namespace flag is rejected with EPERM. Fail closed if `clone`
+            // cannot be resolved so namespace creation is never silently unblocked.
+            let clone = ScmpSyscall::from_name("clone")?;
+            for flag in CLONE_NEW_FLAGS {
+                ctx.add_rule_conditional(
+                    ScmpAction::Errno(libc::EPERM),
+                    clone,
+                    &[ScmpArgCompare::new(0, ScmpCompareOp::MaskedEqual(flag), flag)],
+                )?;
             }
         }
         "strict" | "hardened" => {

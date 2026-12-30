@@ -182,10 +182,13 @@ pub(crate) fn create_volume(
     validate_volume_name(name)?;
     std::fs::create_dir_all(volume_dir)?;
     let vol_path = volume_dir.join(name);
-    if vol_path.exists() {
-        anyhow::bail!("Volume '{}' already exists", name);
+    match std::fs::create_dir(&vol_path) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            anyhow::bail!("Volume '{}' already exists", name);
+        }
+        Err(e) => return Err(e.into()),
     }
-    std::fs::create_dir_all(&vol_path)?;
     let created_at = current_utc_timestamp();
     let meta = serde_json::json!({
         "name": name,
@@ -242,10 +245,13 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
             validate_volume_name(&name)?;
             std::fs::create_dir_all(&volume_dir)?;
             let vol_path = volume_dir.join(&name);
-            if vol_path.exists() {
-                anyhow::bail!("Volume '{}' already exists", name);
+            match std::fs::create_dir(&vol_path) {
+                Ok(()) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    anyhow::bail!("Volume '{}' already exists", name);
+                }
+                Err(e) => return Err(e.into()),
             }
-            std::fs::create_dir_all(&vol_path)?;
             let meta = serde_json::json!({
                 "name": name,
                 "driver": driver,
@@ -329,13 +335,12 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
             }
 
             let store = crate::session::SessionStore::new();
-            if let Ok(sessions) = store.list() {
-                for meta in sessions {
-                    if !matches!(meta.state, crate::session::SessionState::Dead) {
-                        for vol in meta.volumes {
-                            if let Some(name) = vol.volume_name {
-                                active_names.insert(name);
-                            }
+            let sessions = store.list()?;
+            for meta in sessions {
+                if !matches!(meta.state, crate::session::SessionState::Dead) {
+                    for vol in meta.volumes {
+                        if let Some(name) = vol.volume_name {
+                            active_names.insert(name);
                         }
                     }
                 }
@@ -346,7 +351,10 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
             for entry in std::fs::read_dir(&volume_dir)? {
                 let entry = entry?;
                 let path = entry.path();
-                if !path.is_dir() || !path.join("volume.json").exists() {
+                if !entry.file_type()?.is_dir()
+                    || !std::fs::symlink_metadata(path.join("volume.json"))
+                        .is_ok_and(|m| m.is_file())
+                {
                     continue;
                 }
                 let vol_name = entry.file_name().to_string_lossy().to_string();

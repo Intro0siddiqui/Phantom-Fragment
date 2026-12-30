@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::Arc;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
@@ -60,6 +60,10 @@ pub enum SystemCommands {
 }
 
 const MAX_BUFFERED_EVENTS: usize = 128;
+const MAX_EXEC_RECORDS: usize = 1024;
+
+static EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+static EXEC_SEQ: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockerEvent {
@@ -72,6 +76,8 @@ pub struct DockerEvent {
     pub time: u64,
     #[serde(rename = "timeNano")]
     pub time_nano: u64,
+    #[serde(skip)]
+    pub seq: u64,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -87,6 +93,8 @@ pub struct ExecRecord {
     pub attach_stderr: bool,
     pub running: bool,
     pub exit_code: Option<i32>,
+    #[serde(default)]
+    pub created_seq: u64,
 }
 
 #[derive(Clone)]
@@ -122,20 +130,21 @@ impl ApiState {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let ev = DockerEvent {
-            event_type: event_type.to_string(),
-            action: action.to_string(),
-            actor: serde_json::json!({ "ID": id, "Attributes": {} }),
-            time: (now_ns / 1_000_000_000) as u64,
-            time_nano: now_ns as u64,
-        };
         if let Ok(mut buf) = self.events.lock() {
+            let ev = DockerEvent {
+                event_type: event_type.to_string(),
+                action: action.to_string(),
+                actor: serde_json::json!({ "ID": id, "Attributes": {} }),
+                time: (now_ns / 1_000_000_000) as u64,
+                time_nano: now_ns as u64,
+                seq: EVENT_SEQ.fetch_add(1, Ordering::Relaxed),
+            };
             if buf.len() >= MAX_BUFFERED_EVENTS {
                 buf.pop_front();
             }
             buf.push_back(ev.clone());
+            let _ = self.events_tx.send(ev);
         }
-        let _ = self.events_tx.send(ev);
     }
 
     fn log_path_for(&self, id: &str) -> PathBuf {
@@ -217,6 +226,29 @@ pub async fn serve_stdio(state: Arc<ApiState>) -> Result<()> {
         .map_err(|e| anyhow::anyhow!("stdio HTTP/1.1 connection error: {e}"))
 }
 
+struct UmaskGuard {
+    prev: libc::mode_t,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl UmaskGuard {
+    fn new(mask: libc::mode_t) -> Self {
+        static UMASK_LOCK: Mutex<()> = Mutex::new(());
+        let lock = UMASK_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // SAFETY: `umask` only updates the process file-creation mask and cannot
+        // fail; `UMASK_LOCK` serializes concurrent callers.
+        let prev = unsafe { libc::umask(mask) };
+        Self { prev, _lock: lock }
+    }
+}
+
+impl Drop for UmaskGuard {
+    fn drop(&mut self) {
+        // SAFETY: Restores the previous mask while still holding `UMASK_LOCK`.
+        unsafe { libc::umask(self.prev) };
+    }
+}
+
 /// Serve Docker HTTP/1.1 requests over a `0o600` Unix domain socket, exiting
 /// automatically once no connections are active for `idle_timeout`.
 pub async fn serve_socket(
@@ -233,8 +265,11 @@ pub async fn serve_socket(
             .with_context(|| format!("failed to remove stale socket {}", socket_path.display()))?;
     }
 
-    let listener = UnixListener::bind(socket_path)
-        .with_context(|| format!("failed to bind Unix socket {}", socket_path.display()))?;
+    let listener = {
+        let _umask = UmaskGuard::new(0o077);
+        UnixListener::bind(socket_path)
+            .with_context(|| format!("failed to bind Unix socket {}", socket_path.display()))?
+    };
     std::fs::set_permissions(socket_path, std::fs::Permissions::from_mode(0o600))
         .with_context(|| format!("failed to chmod 0600 {}", socket_path.display()))?;
 
@@ -598,7 +633,7 @@ async fn handle_events_stream(state: Arc<ApiState>, raw_query: Option<&str>) -> 
     // Subscribe before snapshotting the ring buffer so no events are lost in between.
     let mut rx = state.events_tx.subscribe();
     let mut replay: Vec<String> = Vec::new();
-    let mut last_replay_ns = 0u64;
+    let mut last_replay_seq = 0u64;
     if let Ok(buf) = state.events.lock() {
         for ev in buf.iter() {
             if let Some(s) = since
@@ -611,8 +646,8 @@ async fn handle_events_stream(state: Arc<ApiState>, raw_query: Option<&str>) -> 
             {
                 continue;
             }
-            if ev.time_nano > last_replay_ns {
-                last_replay_ns = ev.time_nano;
+            if ev.seq > last_replay_seq {
+                last_replay_seq = ev.seq;
             }
             if let Ok(line) = serde_json::to_string(ev) {
                 replay.push(format!("{line}\n"));
@@ -660,9 +695,10 @@ async fn handle_events_stream(state: Arc<ApiState>, raw_query: Option<&str>) -> 
                 msg = rx.recv() => {
                     match msg {
                         Ok(ev) => {
-                            if ev.time_nano <= last_replay_ns {
+                            if ev.seq <= last_replay_seq {
                                 continue;
                             }
+                            last_replay_seq = ev.seq;
                             if let Some(s) = since && ev.time < s {
                                 continue;
                             }
@@ -726,29 +762,34 @@ async fn handle_logs_follow(
     let (tx, stream_rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(64);
     if include_stdout || include_stderr {
         tokio::spawn(async move {
-            use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader};
+            use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncSeekExt, BufReader};
 
-            // Emit initial backlog before tailing newly appended lines.
+            // Emit initial backlog from the same read offset we tail from so
+            // concurrent appends are neither skipped nor duplicated.
             let mut pos = 0u64;
-            if log_path.exists() {
-                if let Ok(m) = std::fs::metadata(&log_path) {
-                    pos = m.len();
-                }
-                let initial_lines = match tail_n {
-                    Some(n) => tail_file(log_path.clone(), n).unwrap_or_default(),
-                    None => std::fs::read_to_string(&log_path)
-                        .map(|s| s.lines().map(String::from).collect())
-                        .unwrap_or_default(),
-                };
-                for line in initial_lines {
-                    let chunk = format_log_line(&line, show_timestamps, pty);
-                    if tx.send(Ok(Frame::data(chunk))).await.is_err() {
-                        return;
+            let mut reader: Option<BufReader<tokio::fs::File>> = None;
+            if let Ok(mut f) = tokio::fs::File::open(&log_path).await {
+                let mut buf = Vec::new();
+                if f.seek(std::io::SeekFrom::Start(pos)).await.is_ok()
+                    && let Ok(bytes_read) = f.read_to_end(&mut buf).await
+                {
+                    pos = pos.saturating_add(bytes_read as u64);
+                    let content = String::from_utf8_lossy(&buf);
+                    let all_lines: Vec<&str> = content.lines().collect();
+                    let initial_lines = match tail_n {
+                        Some(0) => &[][..],
+                        Some(n) => &all_lines[all_lines.len().saturating_sub(n)..],
+                        None => &all_lines[..],
+                    };
+                    for line in initial_lines {
+                        let chunk = format_log_line(line, show_timestamps, pty);
+                        if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                            return;
+                        }
                     }
                 }
+                reader = Some(BufReader::new(f));
             }
-
-            let mut reader: Option<BufReader<tokio::fs::File>> = None;
             let mut final_flush_done = false;
             loop {
                 if tx.is_closed() {
@@ -1054,14 +1095,18 @@ fn dir_size_bytes(path: &Path) -> u64 {
         return 0;
     };
     for entry in entries.flatten() {
-        let p = entry.path();
-        let Ok(meta) = entry.metadata() else {
+        let Ok(ft) = entry.file_type() else {
             continue;
         };
-        if meta.is_file() {
-            total = total.saturating_add(meta.len());
-        } else if meta.is_dir() {
-            total = total.saturating_add(dir_size_bytes(&p));
+        if ft.is_symlink() {
+            continue;
+        }
+        if ft.is_file() {
+            if let Ok(meta) = entry.metadata() {
+                total = total.saturating_add(meta.len());
+            }
+        } else if ft.is_dir() {
+            total = total.saturating_add(dir_size_bytes(&entry.path()));
         }
     }
     total
@@ -1343,12 +1388,36 @@ fn generate_container_name() -> String {
     format!("pf-{:x}", nanos & 0xffff_ffff_ffff)
 }
 
-fn generate_exec_id(seq: usize) -> String {
+fn generate_exec_id(seq: u64) -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     format!("exec-{:x}-{seq}", nanos & 0xffff_ffff)
+}
+
+fn evict_exec_records(map: &mut HashMap<String, ExecRecord>) {
+    while map.len() >= MAX_EXEC_RECORDS {
+        // Prefer evicting the oldest completed record, then oldest non-running
+        // record, and only fall back to oldest overall if all are active.
+        let victim = map
+            .iter()
+            .filter(|(_, rec)| !rec.running && rec.exit_code.is_some())
+            .min_by_key(|(_, rec)| rec.created_seq)
+            .or_else(|| {
+                map.iter()
+                    .filter(|(_, rec)| !rec.running)
+                    .min_by_key(|(_, rec)| rec.created_seq)
+            })
+            .or_else(|| map.iter().min_by_key(|(_, rec)| rec.created_seq))
+            .map(|(k, _)| k.clone());
+        match victim {
+            Some(key) => {
+                map.remove(&key);
+            }
+            None => break,
+        }
+    }
 }
 
 fn volume_record_json(v: &crate::commands::volume::VolumeRecord) -> serde_json::Value {
@@ -2053,7 +2122,9 @@ pub(crate) fn route_request(
             }
             let exec_id = match state.execs.lock() {
                 Ok(mut map) => {
-                    let eid = generate_exec_id(map.len());
+                    evict_exec_records(&mut map);
+                    let seq = EXEC_SEQ.fetch_add(1, Ordering::Relaxed);
+                    let eid = generate_exec_id(seq);
                     map.insert(
                         eid.clone(),
                         ExecRecord {
@@ -2068,6 +2139,7 @@ pub(crate) fn route_request(
                             attach_stderr: req.attach_stderr,
                             running: false,
                             exit_code: None,
+                            created_seq: seq,
                         },
                     );
                     eid
@@ -3165,5 +3237,141 @@ mod tests {
             .await
             .unwrap_err();
         assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
+    }
+
+    #[test]
+    fn dir_size_bytes_skips_symlinks() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let root = tmp.path().join("img");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        std::fs::write(root.join("file.bin"), vec![0u8; 17]).unwrap();
+        let big_file = outside.join("big.bin");
+        std::fs::write(&big_file, vec![0u8; 4096]).unwrap();
+
+        std::os::unix::fs::symlink(&big_file, root.join("link_to_file")).unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("link_to_dir")).unwrap();
+        std::os::unix::fs::symlink(&root, root.join("self_loop")).unwrap();
+
+        assert_eq!(dir_size_bytes(&root), 17);
+    }
+
+    #[tokio::test]
+    async fn execs_cap_evicts_oldest_completed_first() {
+        let (_tmp, state) = test_state();
+        let create_c = route_request(
+            &state,
+            &Method::POST,
+            "/containers/create",
+            Some("name=cap-demo"),
+            br#"{"Image":"alpine","Cmd":["sh"]}"#,
+        );
+        assert_eq!(create_c.status(), StatusCode::CREATED);
+
+        {
+            let mut map = state.execs.lock().unwrap();
+            for i in 0..MAX_EXEC_RECORDS {
+                let id = format!("seed-{i}");
+                let (running, exit_code) = if i == 0 {
+                    (true, None)
+                } else {
+                    (false, Some(0))
+                };
+                map.insert(
+                    id.clone(),
+                    ExecRecord {
+                        id,
+                        container_id: "cap-demo".to_string(),
+                        cmd: vec!["true".to_string()],
+                        env: Vec::new(),
+                        working_dir: String::new(),
+                        user: String::new(),
+                        tty: false,
+                        attach_stdout: false,
+                        attach_stderr: false,
+                        running,
+                        exit_code,
+                        created_seq: i as u64,
+                    },
+                );
+            }
+            assert_eq!(map.len(), MAX_EXEC_RECORDS);
+        }
+
+        let resp = route_request(
+            &state,
+            &Method::POST,
+            "/containers/cap-demo/exec",
+            None,
+            br#"{"Cmd":["echo","hi"]}"#,
+        );
+        assert_eq!(resp.status(), StatusCode::CREATED);
+
+        let map = state.execs.lock().unwrap();
+        assert_eq!(map.len(), MAX_EXEC_RECORDS);
+        assert!(map.contains_key("seed-0"), "active exec should be kept");
+        assert!(
+            !map.contains_key("seed-1"),
+            "oldest completed exec should be evicted"
+        );
+    }
+
+    #[tokio::test]
+    async fn events_stream_preserves_distinct_events_with_same_timestamp() {
+        let (_tmp, state) = test_state();
+        let state = Arc::new(state);
+        let ts_sec = now_unix();
+        let ts_ns = ts_sec * 1_000_000_000 + 123;
+        let seq1 = EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+        let seq2 = EVENT_SEQ.fetch_add(1, Ordering::Relaxed);
+
+        let ev1 = DockerEvent {
+            event_type: "container".to_string(),
+            action: "create".to_string(),
+            actor: serde_json::json!({ "ID": "same-ns", "Attributes": {} }),
+            time: ts_sec,
+            time_nano: ts_ns,
+            seq: seq1,
+        };
+        let ev2 = DockerEvent {
+            event_type: "container".to_string(),
+            action: "start".to_string(),
+            actor: serde_json::json!({ "ID": "same-ns", "Attributes": {} }),
+            time: ts_sec,
+            time_nano: ts_ns,
+            seq: seq2,
+        };
+
+        state.events.lock().unwrap().push_back(ev1);
+
+        let future_until = ts_sec + 2;
+        let query = format!("until={future_until}");
+        let resp = handle_events_stream(Arc::clone(&state), Some(&query)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        let emitter = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let _ = emitter.events_tx.send(ev2);
+        });
+
+        let collected = tokio::time::timeout(
+            Duration::from_secs(5),
+            resp.into_body().collect(),
+        )
+        .await
+        .expect("events stream timed out")
+        .unwrap()
+        .to_bytes();
+        let text = String::from_utf8(collected.to_vec()).unwrap();
+        let events: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["Action"], "create");
+        assert_eq!(events[1]["Action"], "start");
+        assert!(events[0].get("seq").is_none());
     }
 }

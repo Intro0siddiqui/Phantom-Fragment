@@ -847,17 +847,28 @@ fn run_foreground_loop(started: &[String], sup_cfg: &SupervisionConfig) -> Resul
 }
 
 fn stop_with_timeout(started: &[String], timeout: Duration) {
-    let deadline = Instant::now() + timeout;
+    let deadline = Instant::now().checked_add(timeout);
+    if deadline.is_none() {
+        ui::warn(&format!(
+            "Stop timeout ({:?}) overflows Instant; waiting without a deadline",
+            timeout
+        ));
+    }
     for sess_name in started.iter().rev() {
         let now = Instant::now();
-        if now >= deadline {
-            ui::warn(&format!(
-                "Stop timeout ({:?}) reached; remaining services may still be stopping",
-                timeout
-            ));
-            break;
-        }
-        let remaining = deadline.saturating_duration_since(now);
+        let remaining = match deadline {
+            Some(dl) => {
+                if now >= dl {
+                    ui::warn(&format!(
+                        "Stop timeout ({:?}) reached; remaining services may still be stopping",
+                        timeout
+                    ));
+                    break;
+                }
+                Some(dl.saturating_duration_since(now))
+            }
+            None => None,
+        };
         let name = sess_name.clone();
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = std::thread::Builder::new()
@@ -866,7 +877,13 @@ fn stop_with_timeout(started: &[String], timeout: Duration) {
                 let res = session::kill(&name);
                 let _ = tx.send(res);
             });
-        match rx.recv_timeout(remaining) {
+        let recv_result = match remaining {
+            Some(rem) => rx.recv_timeout(rem),
+            None => rx
+                .recv()
+                .map_err(|_| std::sync::mpsc::RecvTimeoutError::Disconnected),
+        };
+        match recv_result {
             Ok(Ok(())) => {}
             Ok(Err(e)) => {
                 ui::warn(&format!("Failed to stop session '{}': {}", sess_name, e));
