@@ -61,6 +61,7 @@ mod state;
 
 pub use client::*;
 pub use handlers::*;
+pub use mother::run_warm_mother_from_args;
 pub use protocol::*;
 pub use state::*;
 

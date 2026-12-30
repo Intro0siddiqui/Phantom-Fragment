@@ -229,6 +229,7 @@ impl Drop for LayerGuard {
 ///
 /// No allocation happens while mounting: every path and option string is a
 /// `CString` prepared here.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub struct ChildLayer {
     tmpfs_root: Option<CString>,
     tmpfs_opts: CString,

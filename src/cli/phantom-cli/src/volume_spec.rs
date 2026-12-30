@@ -27,7 +27,7 @@ pub struct VolumeMount {
 /// Stores `merged_root` and individual validated normal path components so
 /// `mount_and_seal_binds` can walk every component with `openat(..., O_NOFOLLOW)`
 /// without allocating after `fork(2)`.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ChildBindMount {
     pub source: CString,
     pub merged_root: CString,

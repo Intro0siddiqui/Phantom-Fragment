@@ -236,6 +236,11 @@ fn main() -> anyhow::Result<()> {
         return Ok(());
     }
 
+    // Fast single-threaded path for re-exec'd warm mother (before logger/Tokio)
+    if args.iter().any(|a| a == "--internal-warm-mother") {
+        return daemon::run_warm_mother_from_args(&args);
+    }
+
     // Initialize structured logging
     init_logging();
 

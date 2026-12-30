@@ -1,6 +1,7 @@
 //! Mother process sandboxing, namespace setup, and fork/exec loop.
 
 use super::*;
+use std::os::unix::ffi::OsStringExt;
 
 /// `prctl(2)` options that `libc` does not export for linux-gnu.
 pub(super) const PR_SET_PDEATHSIG: libc::c_int = 1;
@@ -16,6 +17,114 @@ pub(super) const MOTHER_SOCKET_FD: RawFd = 3;
 /// `chroot(2)`. The image rootfs is not guaranteed to contain one, and every
 /// exec child redirects 0/1/2 from it.
 pub(super) const MOTHER_DEVNULL_FD: RawFd = 4;
+
+/// Fixed descriptor carrying the serialized `WarmMotherBoot` JSON across
+/// `execve` into the single-threaded `--internal-warm-mother` process.
+const MOTHER_BOOT_FD: RawFd = 5;
+
+/// Fixed descriptors for subid synchronization across `execve` when
+/// `--subid-sync` is passed.
+const MOTHER_SUBID_READY_FD: RawFd = 6;
+const MOTHER_SUBID_DONE_FD: RawFd = 7;
+
+const FIRST_TEMP_FD: RawFd = 8;
+
+/// Serializable bootstrap payload passed across `execve` to eliminate
+/// running Rust allocations/std I/O after `fork()` in a multithreaded daemon.
+#[derive(serde::Serialize, serde::Deserialize)]
+struct WarmMotherBoot {
+    rootfs_path: PathBuf,
+    policy_file_write: bool,
+    policy_seccomp: String,
+    cgroup_procs: Option<CString>,
+    rootfs: CString,
+    layer: Option<ChildLayer>,
+    root_host: PathBuf,
+    uid_map: CString,
+    gid_map: CString,
+    last_cap: libc::c_int,
+    binds: Vec<crate::volume_spec::ChildBindMount>,
+    cap_add_mask: u64,
+}
+
+impl WarmMotherBoot {
+    fn from_setup(config: &DaemonConfig, setup: &MotherSetup) -> Self {
+        Self {
+            rootfs_path: config.rootfs_path.clone(),
+            policy_file_write: setup.policy.file_write,
+            policy_seccomp: setup.policy.seccomp.to_string(),
+            cgroup_procs: setup.cgroup_procs.clone(),
+            rootfs: setup.rootfs.clone(),
+            layer: setup.layer.clone(),
+            root_host: setup.root_host.clone(),
+            uid_map: setup.uid_map.clone(),
+            gid_map: setup.gid_map.clone(),
+            last_cap: setup.last_cap,
+            binds: setup.binds.clone(),
+            cap_add_mask: setup.cap_add_mask,
+        }
+    }
+
+    fn into_parts(self) -> Result<(PathBuf, MotherSetup)> {
+        let seccomp: &'static str = match self.policy_seccomp.as_str() {
+            "none" => "none",
+            "default" => "default",
+            "sandbox" => "sandbox",
+            "hardened" => "hardened",
+            "strict" => "strict",
+            other => anyhow::bail!("unknown seccomp profile in warm mother boot: {}", other),
+        };
+        Ok((
+            self.rootfs_path,
+            MotherSetup {
+                policy: ChildPolicy {
+                    file_write: self.policy_file_write,
+                    seccomp,
+                },
+                cgroup_procs: self.cgroup_procs,
+                rootfs: self.rootfs,
+                layer: self.layer,
+                root_host: self.root_host,
+                uid_map: self.uid_map,
+                gid_map: self.gid_map,
+                last_cap: self.last_cap,
+                binds: self.binds,
+                cap_add_mask: self.cap_add_mask,
+            },
+        ))
+    }
+}
+
+/// Entry point for the single-threaded re-exec'd warm mother process.
+///
+/// Called from `main()` before `init_logging()` and before any Tokio runtime
+/// is created so `prepare_namespaces`, `enter_root`, and `mother_loop` never
+/// execute inside a forked multithreaded address space.
+pub fn run_warm_mother_from_args(args: &[String]) -> Result<()> {
+    use std::io::Read;
+
+    let _ = kernel_rs::set_cloexec(MOTHER_SOCKET_FD);
+    let subid_sync = if args.iter().any(|a| a == "--subid-sync") {
+        let _ = kernel_rs::set_cloexec(MOTHER_SUBID_READY_FD);
+        let _ = kernel_rs::set_cloexec(MOTHER_SUBID_DONE_FD);
+        Some((MOTHER_SUBID_READY_FD, MOTHER_SUBID_DONE_FD))
+    } else {
+        None
+    };
+
+    let mut boot_file = unsafe { std::fs::File::from_raw_fd(MOTHER_BOOT_FD) };
+    let mut payload = Vec::new();
+    boot_file
+        .read_to_end(&mut payload)
+        .context("warm mother: failed to read boot payload")?;
+    drop(boot_file);
+
+    let boot: WarmMotherBoot =
+        serde_json::from_slice(&payload).context("warm mother: invalid boot payload")?;
+    let (rootfs_path, setup) = boot.into_parts()?;
+
+    sandbox_mother(&rootfs_path, &setup, subid_sync)
+}
 
 struct MotherSetup {
     policy: ChildPolicy,
@@ -225,7 +334,7 @@ fn insert_pending_signal(pending_signals: &mut HashMap<u64, u8>, target_id: u64,
 /// fatal: the caller `_exit(127)`s, so a request can never be served without
 /// the profile's confinement.
 fn sandbox_mother(
-    config: &DaemonConfig,
+    rootfs_path: &Path,
     setup: &MotherSetup,
     subid_sync: Option<(RawFd, RawFd)>,
 ) -> ! {
@@ -244,7 +353,7 @@ fn sandbox_mother(
         Ok(ForkResult::Child) => {
             // SAFETY: socket EOF on MOTHER_SOCKET_FD handles daemon termination.
             // Do not use PR_SET_PDEATHSIG from multithreaded caller.
-            if enter_root(config, setup).is_err() {
+            if enter_root(rootfs_path, setup).is_err() {
                 write_stderr_raw(b"warm mother: entering the rootfs failed\n");
                 kernel_rs::exit_raw(127);
             }
@@ -405,7 +514,7 @@ fn prepare_namespaces(setup: &MotherSetup, subid_sync: Option<(RawFd, RawFd)>) -
 ///
 /// The caller must already be inside the new PID namespace: mounting procfs
 /// requires the mounting process to belong to it.
-fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
+fn enter_root(rootfs_path: &Path, setup: &MotherSetup) -> Result<()> {
     // The writable layer is mounted first: the root switch below enters the
     // overlay's merged directory, so anything the mother or its children write
     // lands in the per-mother upper instead of the shared image. This has to
@@ -457,7 +566,7 @@ fn enter_root(config: &DaemonConfig, setup: &MotherSetup) -> Result<()> {
 
     // Enter the image. Everything from here on runs inside the rootfs.
     if let Err(step) = kernel_rs::chroot_chdir(root) {
-        anyhow::bail!("{}({}) failed", step, config.rootfs_path.display());
+        anyhow::bail!("{}({}) failed", step, rootfs_path.display());
     }
 
     // procfs: a cold fragment mounts it, so a warm one must too. Without it
@@ -1167,67 +1276,162 @@ pub(super) fn spawn_mother_process_with_volumes(
             None
         };
 
+    let boot_payload = match serde_json::to_vec(&WarmMotherBoot::from_setup(config, &mother_setup)) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            if let Some(cgroup) = mother_cgroup {
+                let _ = cgroup.destroy();
+            }
+            return Err(e).context("Failed to serialize warm mother boot payload");
+        }
+    };
+    let boot_fd = unsafe { libc::memfd_create(c"phantom-warm-mother".as_ptr(), libc::MFD_CLOEXEC) };
+    if boot_fd < 0 {
+        let e = std::io::Error::last_os_error();
+        if let Some(cgroup) = mother_cgroup {
+            let _ = cgroup.destroy();
+        }
+        return Err(e).context("Failed to create warm mother boot memfd");
+    }
+    let mut written = 0usize;
+    while written < boot_payload.len() {
+        let n = unsafe {
+            libc::write(
+                boot_fd,
+                boot_payload[written..].as_ptr().cast(),
+                boot_payload.len() - written,
+            )
+        };
+        if n < 0 {
+            let e = std::io::Error::last_os_error();
+            if e.kind() == std::io::ErrorKind::Interrupted {
+                continue;
+            }
+            let _ = nix::unistd::close(boot_fd);
+            if let Some(cgroup) = mother_cgroup {
+                let _ = cgroup.destroy();
+            }
+            return Err(e).context("Failed to write warm mother boot memfd");
+        }
+        written += n as usize;
+    }
+    if unsafe { libc::lseek(boot_fd, 0, libc::SEEK_SET) } < 0 {
+        let e = std::io::Error::last_os_error();
+        let _ = nix::unistd::close(boot_fd);
+        if let Some(cgroup) = mother_cgroup {
+            let _ = cgroup.destroy();
+        }
+        return Err(e).context("Failed to rewind warm mother boot memfd");
+    }
+
+    let exe_path = match std::env::current_exe() {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = nix::unistd::close(boot_fd);
+            if let Some(cgroup) = mother_cgroup {
+                let _ = cgroup.destroy();
+            }
+            return Err(e).context("Failed to resolve current executable for warm mother");
+        }
+    };
+    let exe_c = match CString::new(exe_path.into_os_string().into_vec()) {
+        Ok(c) => c,
+        Err(e) => {
+            let _ = nix::unistd::close(boot_fd);
+            if let Some(cgroup) = mother_cgroup {
+                let _ = cgroup.destroy();
+            }
+            return Err(e).context("Warm mother executable path contains NUL byte");
+        }
+    };
+    let has_subid = subid_sync_pipes.is_some();
+    let mut argv_storage: Vec<CString> = vec![
+        exe_c.clone(),
+        CString::new("--internal-warm-mother").expect("static arg"),
+    ];
+    if has_subid {
+        argv_storage.push(CString::new("--subid-sync").expect("static arg"));
+    }
+    let mut argv_ptrs: Vec<*const libc::c_char> = argv_storage.iter().map(|s| s.as_ptr()).collect();
+    argv_ptrs.push(std::ptr::null());
+
+    let envp_storage: Vec<CString> = std::env::vars_os()
+        .filter_map(|(k, v)| {
+            let mut kv = k.into_vec();
+            kv.push(b'=');
+            kv.extend_from_slice(v.as_encoded_bytes());
+            CString::new(kv).ok()
+        })
+        .collect();
+    let mut envp_ptrs: Vec<*const libc::c_char> = envp_storage.iter().map(|s| s.as_ptr()).collect();
+    envp_ptrs.push(std::ptr::null());
+
     let daemon_fd = daemon_sock.into_raw_fd();
     let mother_fd = mother_sock.into_raw_fd();
 
     let mother_pid = match unsafe { fork() } {
         Ok(ForkResult::Child) => {
+            // STRICTLY ASYNC-SIGNAL-SAFE: relocate target fds and execve()
+            // immediately so the warm mother runs in a fresh single-threaded
+            // process with zero inherited Tokio/allocator locks.
             let _ = nix::unistd::close(daemon_fd);
             if let Some(lfd) = listener_fd
-                && lfd != MOTHER_SOCKET_FD
                 && lfd != mother_fd
+                && lfd != boot_fd
             {
                 let _ = nix::unistd::close(lfd);
             }
-            // Convert all subid pipe OwnedFds to raw fds before duping onto
-            // MOTHER_SOCKET_FD (3) or MOTHER_DEVNULL_FD (4) so no OwnedFd can
-            // ever be dropped after its fd number is overwritten or closed.
-            let child_subid_sync =
-                subid_sync_pipes.map(|(ready_r, ready_w, done_r, done_w, _, _)| {
-                    let ready_r_fd = ready_r.into_raw_fd();
-                    let ready_w_fd = ready_w.into_raw_fd();
-                    let done_r_fd = done_r.into_raw_fd();
-                    let done_w_fd = done_w.into_raw_fd();
-                    let _ = nix::unistd::close(ready_r_fd);
-                    let _ = nix::unistd::close(done_w_fd);
-                    let relocate = |fd: RawFd| -> RawFd {
-                        if fd > MOTHER_DEVNULL_FD {
-                            fd
-                        } else {
-                            // SAFETY: F_DUPFD_CLOEXEC is async-signal-safe.
-                            let new_fd = unsafe {
-                                libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, MOTHER_DEVNULL_FD + 1)
-                            };
-                            if new_fd < 0 {
-                                kernel_rs::exit_raw(127);
-                            }
-                            let _ = nix::unistd::close(fd);
-                            new_fd
-                        }
-                    };
-                    (relocate(ready_w_fd), relocate(done_r_fd))
-                });
-            if mother_fd != MOTHER_SOCKET_FD {
-                if kernel_rs::dup_cloexec(mother_fd, MOTHER_SOCKET_FD).is_err() {
+
+            let stage_high = |fd: RawFd| -> RawFd {
+                // SAFETY: F_DUPFD_CLOEXEC is async-signal-safe.
+                let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, FIRST_TEMP_FD) };
+                if new_fd < 0 {
                     kernel_rs::exit_raw(127);
                 }
-                let _ = nix::unistd::close(mother_fd);
-            } else {
-                let _ = kernel_rs::set_cloexec(MOTHER_SOCKET_FD);
+                let _ = nix::unistd::close(fd);
+                new_fd
+            };
+            let place_inheritable = |src: RawFd, dst: RawFd| {
+                // dup2 clears O_CLOEXEC on dst, so dst survives execve().
+                if unsafe { libc::dup2(src, dst) } < 0 {
+                    kernel_rs::exit_raw(127);
+                }
+                let _ = nix::unistd::close(src);
+            };
+
+            let staged_mother = stage_high(mother_fd);
+            let staged_boot = stage_high(boot_fd);
+            let staged_subid = subid_sync_pipes.map(|(ready_r, ready_w, done_r, done_w, _, _)| {
+                let ready_r_fd = ready_r.into_raw_fd();
+                let ready_w_fd = ready_w.into_raw_fd();
+                let done_r_fd = done_r.into_raw_fd();
+                let done_w_fd = done_w.into_raw_fd();
+                let _ = nix::unistd::close(ready_r_fd);
+                let _ = nix::unistd::close(done_w_fd);
+                (stage_high(ready_w_fd), stage_high(done_r_fd))
+            });
+
+            place_inheritable(staged_mother, MOTHER_SOCKET_FD);
+            place_inheritable(staged_boot, MOTHER_BOOT_FD);
+            if let Some((staged_ready, staged_done)) = staged_subid {
+                place_inheritable(staged_ready, MOTHER_SUBID_READY_FD);
+                place_inheritable(staged_done, MOTHER_SUBID_DONE_FD);
             }
-            if child_subid_sync.is_none() {
-                close_inherited_fds(MOTHER_SOCKET_FD);
-            }
-            // Do not set PR_SET_PDEATHSIG here: in multithreaded daemon,
-            // PDEATHSIG fires when the creating thread terminates, killing
-            // the mother prematurely. Socket EOF handles daemon death cleanly.
+
             if nix::unistd::getppid().as_raw() == 1 {
                 kernel_rs::exit_raw(127);
             }
-            sandbox_mother(config, &mother_setup, child_subid_sync)
+
+            // SAFETY: exe_c, argv_ptrs, and envp_ptrs were built before fork()
+            // and remain valid NUL-terminated arrays in the child address space.
+            unsafe {
+                libc::execve(exe_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+            }
+            kernel_rs::exit_raw(127);
         }
         Ok(ForkResult::Parent { child }) => {
             let _ = nix::unistd::close(mother_fd);
+            let _ = nix::unistd::close(boot_fd);
             if let Some((ready_r, ready_w, done_r, done_w, uid_map, gid_map)) = subid_sync_pipes {
                 drop(ready_w);
                 drop(done_r);
@@ -1260,6 +1464,7 @@ pub(super) fn spawn_mother_process_with_volumes(
         Err(e) => {
             let _ = nix::unistd::close(daemon_fd);
             let _ = nix::unistd::close(mother_fd);
+            let _ = nix::unistd::close(boot_fd);
             if let Some(cgroup) = mother_cgroup {
                 let _ = cgroup.destroy();
             }
