@@ -6,7 +6,9 @@
 
 use anyhow::{Context, Result};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
-use http_body_util::{BodyExt, Full};
+use http_body_util::combinators::BoxBody;
+use http_body_util::{BodyExt, Full, StreamBody};
+use hyper::body::Frame;
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
 use hyper::service::service_fn;
@@ -24,7 +26,10 @@ use std::task::{Context as TaskContext, Poll};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tokio::io::{AsyncRead, AsyncWrite, ReadBuf};
 use tokio::net::UnixListener;
-use tokio::sync::Notify;
+use tokio::sync::{Notify, broadcast, mpsc};
+use tokio_stream::wrappers::ReceiverStream;
+
+type ApiBody = BoxBody<Bytes, Infallible>;
 
 use crate::commands::CommandContext;
 use crate::commands::images::{remove_cached_image, validate_image_name};
@@ -92,17 +97,20 @@ pub struct ApiState {
     /// Optional override for container log directory (defaults to `io_utils::get_log_path`).
     pub logs_dir: Option<PathBuf>,
     pub events: Arc<Mutex<VecDeque<DockerEvent>>>,
+    pub events_tx: broadcast::Sender<DockerEvent>,
     pub execs: Arc<Mutex<HashMap<String, ExecRecord>>>,
 }
 
 impl ApiState {
     pub fn from_context(ctx: &CommandContext<'_>) -> Self {
+        let (events_tx, _) = broadcast::channel(MAX_BUFFERED_EVENTS);
         Self {
             store: SessionStore::new(),
             rootfs_dir: ctx.paths.rootfs(),
             volumes_dir: ctx.paths.volumes(),
             logs_dir: None,
             events: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_EVENTS))),
+            events_tx,
             execs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
@@ -123,8 +131,9 @@ impl ApiState {
             if buf.len() >= MAX_BUFFERED_EVENTS {
                 buf.pop_front();
             }
-            buf.push_back(ev);
+            buf.push_back(ev.clone());
         }
+        let _ = self.events_tx.send(ev);
     }
 
     fn log_path_for(&self, id: &str) -> PathBuf {
@@ -300,26 +309,330 @@ fn spawn_socket_conn(
     });
 }
 
+fn box_full(resp: Response<Full<Bytes>>) -> Response<ApiBody> {
+    resp.map(|b| b.boxed())
+}
+
+fn format_log_line(line: &str, show_timestamps: bool, pty: bool) -> Bytes {
+    let formatted = if show_timestamps {
+        format!("{line}\n")
+    } else {
+        format!("{}\n", strip_timestamp(line))
+    };
+    if pty {
+        Bytes::from(formatted.into_bytes())
+    } else {
+        Bytes::from(encode_docker_frame(1, formatted.as_bytes()))
+    }
+}
+
 async fn handle_hyper_request(
     state: Arc<ApiState>,
     req: Request<Incoming>,
-) -> Result<Response<Full<Bytes>>, Infallible> {
+) -> Result<Response<ApiBody>, Infallible> {
     let method = req.method().clone();
     let uri = req.uri().clone();
     let body = match req.into_body().collect().await {
         Ok(collected) => collected.to_bytes(),
         Err(e) => {
-            return Ok(json_error(
+            return Ok(box_full(json_error(
                 StatusCode::BAD_REQUEST,
                 &format!("failed to read request body: {e}"),
-            ));
+            )));
         }
     };
     let path = strip_api_version(uri.path());
     if method == Method::POST && path == "/images/create" {
-        return Ok(handle_image_pull(&state, uri.query()).await);
+        return Ok(box_full(handle_image_pull(&state, uri.query()).await));
     }
-    Ok(route_request(&state, &method, uri.path(), uri.query(), &body))
+    if method == Method::GET && path == "/events" {
+        return Ok(handle_events_stream(Arc::clone(&state), uri.query()).await);
+    }
+    if let Some(rest) = path.strip_prefix("/containers/") {
+        if method == Method::GET
+            && let Some(id) = rest.strip_suffix("/logs")
+        {
+            let query = parse_query(uri.query());
+            if is_truthy(query.get("follow")) {
+                let id = percent_decode(id);
+                return Ok(handle_logs_follow(Arc::clone(&state), id, query).await);
+            }
+        }
+        if method == Method::POST
+            && let Some(id) = rest.strip_suffix("/wait")
+        {
+            let id = percent_decode(id);
+            return Ok(box_full(handle_container_wait(&state, &id).await));
+        }
+    }
+    Ok(box_full(route_request(
+        &state,
+        &method,
+        uri.path(),
+        uri.query(),
+        &body,
+    )))
+}
+
+async fn handle_events_stream(state: Arc<ApiState>, raw_query: Option<&str>) -> Response<ApiBody> {
+    let query = parse_query(raw_query);
+    let since = query.get("since").and_then(|v| v.parse::<u64>().ok());
+    let until = query.get("until").and_then(|v| v.parse::<u64>().ok());
+
+    // Subscribe before snapshotting the ring buffer so no events are lost in between.
+    let mut rx = state.events_tx.subscribe();
+    let mut replay: Vec<String> = Vec::new();
+    let mut last_replay_ns = 0u64;
+    if let Ok(buf) = state.events.lock() {
+        for ev in buf.iter() {
+            if let Some(s) = since
+                && ev.time < s
+            {
+                continue;
+            }
+            if let Some(u) = until
+                && ev.time > u
+            {
+                continue;
+            }
+            if ev.time_nano > last_replay_ns {
+                last_replay_ns = ev.time_nano;
+            }
+            if let Ok(line) = serde_json::to_string(ev) {
+                replay.push(format!("{line}\n"));
+            }
+        }
+    }
+
+    if let Some(u) = until
+        && now_unix() >= u
+    {
+        let out = replay.concat();
+        let resp = Response::builder()
+            .status(StatusCode::OK)
+            .header("Content-Type", "application/json")
+            .body(Full::new(Bytes::from(out)))
+            .expect("build bounded events response");
+        return box_full(with_docker_headers(resp));
+    }
+
+    let (tx, stream_rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(64);
+    tokio::spawn(async move {
+        for line in replay {
+            if tx.send(Ok(Frame::data(Bytes::from(line)))).await.is_err() {
+                return;
+            }
+        }
+
+        let until_sleep = until.map(|u| {
+            let secs = u.saturating_sub(now_unix());
+            tokio::time::sleep(Duration::from_secs(secs))
+        });
+        tokio::pin!(until_sleep);
+
+        loop {
+            tokio::select! {
+                _ = async {
+                    if let Some(sleep) = until_sleep.as_mut().as_pin_mut() {
+                        sleep.await;
+                    } else {
+                        std::future::pending::<()>().await;
+                    }
+                } => {
+                    break;
+                }
+                msg = rx.recv() => {
+                    match msg {
+                        Ok(ev) => {
+                            if ev.time_nano <= last_replay_ns {
+                                continue;
+                            }
+                            if let Some(s) = since && ev.time < s {
+                                continue;
+                            }
+                            if let Some(u) = until && ev.time > u {
+                                break;
+                            }
+                            if let Ok(line) = serde_json::to_string(&ev)
+                                && tx.send(Ok(Frame::data(Bytes::from(format!("{line}\n"))))).await.is_err()
+                            {
+                                break;
+                            }
+                        }
+                        Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                        Err(broadcast::error::RecvError::Closed) => break,
+                    }
+                }
+            }
+        }
+    });
+
+    let body = StreamBody::new(ReceiverStream::new(stream_rx)).boxed();
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", "application/json")
+        .body(body)
+        .expect("build streaming events response");
+    with_docker_headers(resp)
+}
+
+async fn handle_logs_follow(
+    state: Arc<ApiState>,
+    id: String,
+    query: HashMap<String, String>,
+) -> Response<ApiBody> {
+    let meta = match state.store.load(&id) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return box_full(json_error(
+                StatusCode::NOT_FOUND,
+                &format!("No such container: {id}"),
+            ));
+        }
+        Err(e) => {
+            return box_full(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("{e}"),
+            ));
+        }
+    };
+
+    let include_stdout = query.get("stdout").is_none_or(|v| is_truthy(Some(v)));
+    let include_stderr = query.get("stderr").is_none_or(|v| is_truthy(Some(v)));
+    let show_timestamps = is_truthy(query.get("timestamps"));
+    let tail_n = query
+        .get("tail")
+        .filter(|t| t.as_str() != "all")
+        .and_then(|t| t.parse::<usize>().ok());
+    let pty = meta.pty;
+    let log_path = state.log_path_for(&id);
+
+    let (tx, stream_rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(64);
+    if include_stdout || include_stderr {
+        tokio::spawn(async move {
+            use tokio::io::{AsyncBufReadExt, AsyncSeekExt, BufReader};
+
+            // Emit initial backlog before tailing newly appended lines.
+            let mut pos = 0u64;
+            if log_path.exists() {
+                if let Ok(m) = std::fs::metadata(&log_path) {
+                    pos = m.len();
+                }
+                let initial_lines = match tail_n {
+                    Some(n) => tail_file(log_path.clone(), n).unwrap_or_default(),
+                    None => std::fs::read_to_string(&log_path)
+                        .map(|s| s.lines().map(String::from).collect())
+                        .unwrap_or_default(),
+                };
+                for line in initial_lines {
+                    let chunk = format_log_line(&line, show_timestamps, pty);
+                    if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                        return;
+                    }
+                }
+            }
+
+            let mut reader: Option<BufReader<tokio::fs::File>> = None;
+            let mut final_flush_done = false;
+            loop {
+                if tx.is_closed() {
+                    break;
+                }
+                if reader.is_none()
+                    && log_path.exists()
+                    && let Ok(mut f) = tokio::fs::File::open(&log_path).await
+                {
+                    let _ = f.seek(std::io::SeekFrom::Start(pos)).await;
+                    reader = Some(BufReader::new(f));
+                }
+
+                let mut got_line = false;
+                if let Some(r) = reader.as_mut() {
+                    let mut line = String::new();
+                    match r.read_line(&mut line).await {
+                        Ok(n) if n > 0 => {
+                            pos = pos.saturating_add(n as u64);
+                            let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                            let chunk = format_log_line(trimmed, show_timestamps, pty);
+                            if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                                break;
+                            }
+                            got_line = true;
+                        }
+                        Ok(_) => {}
+                        Err(_) => break,
+                    }
+                }
+                if got_line {
+                    continue;
+                }
+
+                // Check for log truncation/rotation.
+                if let Ok(fmeta) = tokio::fs::metadata(&log_path).await
+                    && fmeta.len() < pos
+                {
+                    pos = 0;
+                    reader = None;
+                    continue;
+                }
+
+                let alive = matches!(state.store.load(&id), Ok(Some(m)) if session_is_alive(&m));
+                if !alive {
+                    if final_flush_done {
+                        break;
+                    }
+                    final_flush_done = true;
+                    continue;
+                }
+                tokio::time::sleep(Duration::from_millis(200)).await;
+            }
+        });
+    }
+
+    let content_type = if pty {
+        "application/vnd.docker.raw-stream"
+    } else {
+        "application/vnd.docker.multiplexed-stream"
+    };
+    let body = StreamBody::new(ReceiverStream::new(stream_rx)).boxed();
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", content_type)
+        .body(body)
+        .expect("build streaming logs response");
+    with_docker_headers(resp)
+}
+
+async fn handle_container_wait(state: &ApiState, id: &str) -> Response<Full<Bytes>> {
+    loop {
+        match state.store.load(id) {
+            Ok(Some(m)) if !session_is_alive(&m) => {
+                let mut exit_code = m.exit_code;
+                if exit_code.is_none() && m.command_pid != 0 {
+                    // Brief reload in case the supervisor persisted exit_code just after PID exit.
+                    tokio::time::sleep(Duration::from_millis(100)).await;
+                    if let Ok(Some(reloaded)) = state.store.load(id) {
+                        exit_code = reloaded.exit_code;
+                    }
+                }
+                return json_response(
+                    StatusCode::OK,
+                    &serde_json::json!({
+                        "StatusCode": exit_code.unwrap_or(0),
+                        "Error": serde_json::Value::Null,
+                    }),
+                );
+            }
+            Ok(None) => {
+                return json_error(StatusCode::NOT_FOUND, &format!("No such container: {id}"));
+            }
+            Ok(Some(_)) => {}
+            Err(e) => {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}"));
+            }
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+    }
 }
 
 async fn handle_image_pull(state: &ApiState, raw_query: Option<&str>) -> Response<Full<Bytes>> {
@@ -468,7 +781,7 @@ fn now_unix() -> u64 {
         .unwrap_or(0)
 }
 
-fn with_docker_headers(mut resp: Response<Full<Bytes>>) -> Response<Full<Bytes>> {
+fn with_docker_headers<B>(mut resp: Response<B>) -> Response<B> {
     let h = resp.headers_mut();
     h.insert("Api-Version", HeaderValue::from_static(DOCKER_API_VERSION));
     h.insert("OSType", HeaderValue::from_static("linux"));
@@ -1414,12 +1727,14 @@ mod tests {
         std::fs::create_dir_all(&volumes).unwrap();
         let logs = dir.path().join("logs");
         std::fs::create_dir_all(&logs).unwrap();
+        let (events_tx, _) = broadcast::channel(MAX_BUFFERED_EVENTS);
         let state = ApiState {
             store: SessionStore::with_dir(sessions),
             rootfs_dir: rootfs,
             volumes_dir: volumes,
             logs_dir: Some(logs),
             events: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_EVENTS))),
+            events_tx,
             execs: Arc::new(Mutex::new(HashMap::new())),
         };
         (dir, state)
@@ -1894,5 +2209,115 @@ mod tests {
 
         let missing_exec = route_request(&state, &Method::POST, "/exec/missing/start", None, &[]);
         assert_eq!(missing_exec.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn events_stream_replays_and_delivers_live_events() {
+        let (_tmp, state) = test_state();
+        let state = Arc::new(state);
+        state.record_event("container", "create", "ev1");
+
+        let future_until = now_unix() + 2;
+        let query = format!("until={future_until}");
+        let resp = handle_events_stream(Arc::clone(&state), Some(&query)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+
+        // Emit a live event after opening the stream.
+        let emitter = Arc::clone(&state);
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            emitter.record_event("container", "start", "ev1");
+        });
+
+        let collected = tokio::time::timeout(
+            Duration::from_secs(5),
+            resp.into_body().collect(),
+        )
+        .await
+        .expect("events stream timed out")
+        .unwrap()
+        .to_bytes();
+        let text = String::from_utf8(collected.to_vec()).unwrap();
+        let events: Vec<serde_json::Value> = text
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(events.len(), 2);
+        assert_eq!(events[0]["Action"], "create");
+        assert_eq!(events[1]["Action"], "start");
+    }
+
+    #[tokio::test]
+    async fn events_bounded_past_until_returns_immediately() {
+        let (_tmp, state) = test_state();
+        let state = Arc::new(state);
+        state.record_event("container", "create", "old-ev");
+        let past_until = now_unix().saturating_sub(10);
+        let query = format!("until={past_until}");
+        let resp = handle_events_stream(state, Some(&query)).await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        let collected = resp.into_body().collect().await.unwrap().to_bytes();
+        assert!(collected.is_empty());
+    }
+
+    #[tokio::test]
+    async fn logs_follow_streams_backlog_and_closes_on_stopped_container() {
+        let (_tmp, state) = test_state();
+        let logs_dir = state.logs_dir.clone().unwrap();
+        let c = route_request(
+            &state,
+            &Method::POST,
+            "/containers/create",
+            Some("name=follow-demo"),
+            br#"{"Image":"alpine","Cmd":["sh"],"Tty":false}"#,
+        );
+        assert_eq!(c.status(), StatusCode::CREATED);
+        std::fs::write(
+            logs_dir.join("follow-demo.log"),
+            "2026-12-29 10:00:00 │ line-one\n2026-12-29 10:00:01 │ line-two\n",
+        )
+        .unwrap();
+
+        let resp = handle_logs_follow(
+            Arc::new(state),
+            "follow-demo".to_string(),
+            parse_query(Some("stdout=1&tail=1&follow=1")),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers().get("Content-Type").unwrap(),
+            "application/vnd.docker.multiplexed-stream"
+        );
+        let bytes = tokio::time::timeout(
+            Duration::from_secs(2),
+            resp.into_body().collect(),
+        )
+        .await
+        .expect("logs follow did not close for stopped container")
+        .unwrap()
+        .to_bytes();
+        assert_eq!(&bytes[..], &encode_docker_frame(1, b"line-two\n")[..]);
+    }
+
+    #[tokio::test]
+    async fn container_wait_handles_missing_and_stopped() {
+        let (_tmp, state) = test_state();
+        let missing = handle_container_wait(&state, "nope").await;
+        assert_eq!(missing.status(), StatusCode::NOT_FOUND);
+
+        let c = route_request(
+            &state,
+            &Method::POST,
+            "/containers/create",
+            Some("name=wait-demo"),
+            br#"{"Image":"alpine","Cmd":["true"]}"#,
+        );
+        assert_eq!(c.status(), StatusCode::CREATED);
+        let w = handle_container_wait(&state, "wait-demo").await;
+        assert_eq!(w.status(), StatusCode::OK);
+        let wj: serde_json::Value = serde_json::from_slice(&body_bytes(w).await).unwrap();
+        assert_eq!(wj["StatusCode"], 0);
+        assert!(wj["Error"].is_null());
     }
 }
