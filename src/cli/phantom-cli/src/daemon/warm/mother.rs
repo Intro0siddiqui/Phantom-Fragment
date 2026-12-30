@@ -1475,3 +1475,75 @@ pub(super) fn spawn_mother_process_with_volumes(
     let mother_stream = unsafe { UnixStream::from_raw_fd(daemon_fd) };
     Ok((mother_pid, mother_stream, mother_cgroup))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_boot(seccomp: &str) -> WarmMotherBoot {
+        WarmMotherBoot {
+            rootfs_path: PathBuf::from("/tmp/test-rootfs"),
+            policy_file_write: false,
+            policy_seccomp: seccomp.to_string(),
+            cgroup_procs: Some(CString::new("/sys/fs/cgroup/phantom-test/cgroup.procs").unwrap()),
+            rootfs: CString::new("/tmp/test-rootfs").unwrap(),
+            layer: None,
+            root_host: PathBuf::from("/tmp/test-rootfs"),
+            uid_map: CString::new("1000 1000 1").unwrap(),
+            gid_map: CString::new("1000 1000 1").unwrap(),
+            last_cap: 40,
+            binds: vec![crate::volume_spec::ChildBindMount {
+                source: CString::new("/tmp/src").unwrap(),
+                merged_root: CString::new("/tmp/test-rootfs").unwrap(),
+                target_components: vec![CString::new("data").unwrap()],
+                target_is_dir: true,
+                read_only: true,
+                is_named_volume: false,
+            }],
+            cap_add_mask: 1 << 10,
+        }
+    }
+
+    #[test]
+    fn warm_mother_boot_roundtrip_preserves_fields() {
+        let boot = sample_boot("hardened");
+        let encoded = serde_json::to_vec(&boot).expect("serialize WarmMotherBoot");
+        let decoded: WarmMotherBoot =
+            serde_json::from_slice(&encoded).expect("deserialize WarmMotherBoot");
+        let (rootfs_path, setup) = decoded.into_parts().expect("into_parts");
+
+        assert_eq!(rootfs_path, PathBuf::from("/tmp/test-rootfs"));
+        assert!(!setup.policy.file_write);
+        assert_eq!(setup.policy.seccomp, "hardened");
+        assert_eq!(
+            setup.cgroup_procs.as_deref(),
+            Some(c"/sys/fs/cgroup/phantom-test/cgroup.procs")
+        );
+        assert_eq!(setup.rootfs.as_c_str(), c"/tmp/test-rootfs");
+        assert_eq!(setup.uid_map.as_c_str(), c"1000 1000 1");
+        assert_eq!(setup.gid_map.as_c_str(), c"1000 1000 1");
+        assert_eq!(setup.last_cap, 40);
+        assert_eq!(setup.binds.len(), 1);
+        assert!(setup.binds[0].read_only);
+        assert_eq!(setup.cap_add_mask, 1 << 10);
+    }
+
+    #[test]
+    fn warm_mother_boot_rejects_unknown_seccomp_profile() {
+        let boot = sample_boot("nonexistent-profile");
+        let err = match boot.into_parts() {
+            Ok(_) => panic!("expected unknown seccomp profile to fail"),
+            Err(e) => e,
+        };
+        assert!(
+            err.to_string().contains("unknown seccomp profile"),
+            "unexpected error: {err}"
+        );
+    }
+
+    #[test]
+    fn warm_mother_boot_rejects_malformed_json() {
+        assert!(serde_json::from_slice::<WarmMotherBoot>(b"not valid json").is_err());
+        assert!(serde_json::from_slice::<WarmMotherBoot>(b"").is_err());
+    }
+}

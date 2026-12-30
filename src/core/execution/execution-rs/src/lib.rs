@@ -208,8 +208,10 @@ impl AdaptiveEngine {
             })?);
         }
 
-        // Pre-construct SecurityManager before fork() to avoid allocating in the child.
+        // Pre-construct SecurityManager and Landlock rules before fork() to avoid
+        // heap allocations and filesystem canonicalization inside the child.
         let mut security_manager = security_policy.map(|_| SecurityManager::new());
+        let prebuilt_landlock = self.prepare_landlock(mode)?;
 
         // Fallback to fork-exec for full security policy application
         use nix::sys::signal::{SigSet, SigmaskHow, pthread_sigmask};
@@ -282,7 +284,7 @@ impl AdaptiveEngine {
                         libc::_exit(127);
                     }
 
-                    if let Err(msg) = self.apply_security_policies(mode) {
+                    if let Err(msg) = self.apply_security_policies(mode, &prebuilt_landlock) {
                         let _ = nix::unistd::write(std::io::stderr(), msg.as_bytes());
                         libc::_exit(1);
                     }
@@ -400,10 +402,16 @@ impl AdaptiveEngine {
         }
     }
 
-    fn apply_security_policies(&self, mode: ExecutionMode) -> Result<(), &'static str> {
+    fn apply_security_policies(
+        &self,
+        mode: ExecutionMode,
+        landlock_ctx: &landlock_rs::LandlockContext,
+    ) -> Result<(), &'static str> {
         self.apply_network_isolation(mode)?;
         self.apply_capabilities(mode)?;
-        self.apply_landlock(mode)?;
+        if landlock_ctx.apply().is_err() {
+            return Err("Failed to apply Landlock ruleset\n");
+        }
         self.apply_seccomp(mode)?;
         Ok(())
     }
@@ -443,13 +451,13 @@ impl AdaptiveEngine {
         Ok(())
     }
 
-    fn apply_landlock(&self, mode: ExecutionMode) -> Result<(), &'static str> {
-        let ctx = match landlock_rs::LandlockContext::new() {
-            Some(c) => c,
-            None => {
-                return Err("Landlock not available (requires kernel 5.13+)\n");
-            }
-        };
+    fn prepare_landlock(
+        &self,
+        mode: ExecutionMode,
+    ) -> Result<landlock_rs::LandlockContext, PhantomError> {
+        let ctx = landlock_rs::LandlockContext::new().ok_or_else(|| {
+            PhantomError::Internal("Landlock not available (requires kernel 5.13+)".to_string())
+        })?;
 
         const SANDBOX_PATHS: &[&str] = &["/usr", "/lib", "/tmp"];
         const HARDENED_PATHS: &[&str] = &["/usr/bin"];
@@ -467,7 +475,12 @@ impl AdaptiveEngine {
             let meta = match std::fs::symlink_metadata(path_obj) {
                 Ok(m) => m,
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => return Err("Failed to inspect Landlock path\n"),
+                Err(e) => {
+                    return Err(PhantomError::Internal(format!(
+                        "Failed to inspect Landlock path {}: {}",
+                        path, e
+                    )));
+                }
             };
 
             if meta.file_type().is_symlink() {
@@ -477,7 +490,12 @@ impl AdaptiveEngine {
                 let canonical = match std::fs::canonicalize(path_obj) {
                     Ok(p) => p,
                     Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
-                    Err(_) => return Err("Failed to resolve symlinked Landlock path\n"),
+                    Err(e) => {
+                        return Err(PhantomError::Internal(format!(
+                            "Failed to resolve symlinked Landlock path {}: {}",
+                            path, e
+                        )));
+                    }
                 };
                 if allowed_paths
                     .iter()
@@ -485,23 +503,27 @@ impl AdaptiveEngine {
                 {
                     continue;
                 }
-                let canonical_str = match canonical.to_str() {
-                    Some(s) => s,
-                    None => return Err("Non-UTF-8 canonical Landlock path\n"),
-                };
+                let canonical_str = canonical.to_str().ok_or_else(|| {
+                    PhantomError::Internal(format!(
+                        "Non-UTF-8 canonical Landlock path for {}",
+                        path
+                    ))
+                })?;
                 if ctx.add_rule(canonical_str, access_rights).is_err() {
-                    return Err("Failed to add Landlock rule for symlink target\n");
+                    return Err(PhantomError::Internal(format!(
+                        "Failed to add Landlock rule for symlink target {}",
+                        canonical_str
+                    )));
                 }
             } else if ctx.add_rule(path, access_rights).is_err() {
-                return Err("Failed to add Landlock rule\n");
+                return Err(PhantomError::Internal(format!(
+                    "Failed to add Landlock rule for {}",
+                    path
+                )));
             }
         }
 
-        if ctx.apply().is_err() {
-            return Err("Failed to apply Landlock ruleset\n");
-        }
-
-        Ok(())
+        Ok(ctx)
     }
 
     fn apply_hardware_isolation(&self, profile: &HardwareProfile) -> Result<(), &'static str> {
