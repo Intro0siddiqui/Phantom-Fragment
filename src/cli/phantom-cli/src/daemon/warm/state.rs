@@ -133,6 +133,7 @@ pub struct ActiveSession {
     pub name: String,
     pub command_pid: u32,
     pub command_pid_is_host: bool,
+    pub pidfd: Option<OwnedFd>,
     pub mother_pid: nix::unistd::Pid,
     pub mother_cgroup: Option<CgroupManager>,
     pub pty_master: Arc<OwnedFd>,

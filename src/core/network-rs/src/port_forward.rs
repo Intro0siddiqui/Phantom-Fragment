@@ -152,15 +152,28 @@ impl FromStr for PortForwardSpec {
     }
 }
 
+fn normalize_ip(ip: IpAddr) -> IpAddr {
+    match ip {
+        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
+            Some(v4) => IpAddr::V4(v4),
+            None => IpAddr::V6(v6),
+        },
+        v4 => v4,
+    }
+}
+
 fn ips_conflict(a: IpAddr, b: IpAddr) -> bool {
+    let a = normalize_ip(a);
+    let b = normalize_ip(b);
     if a == b {
         return true;
     }
     match (a, b) {
         (IpAddr::V4(va), IpAddr::V4(vb)) => va.is_unspecified() || vb.is_unspecified(),
         (IpAddr::V6(va), IpAddr::V6(vb)) => va.is_unspecified() || vb.is_unspecified(),
-        (IpAddr::V4(va), IpAddr::V6(vb)) => va.is_unspecified() && vb.is_unspecified(),
-        (IpAddr::V6(va), IpAddr::V4(vb)) => va.is_unspecified() && vb.is_unspecified(),
+        // Linux defaults to IPV6_V6ONLY=0, so `::` binds both IPv6 and IPv4.
+        (IpAddr::V4(_), IpAddr::V6(vb)) => vb.is_unspecified(),
+        (IpAddr::V6(va), IpAddr::V4(_)) => va.is_unspecified(),
     }
 }
 
@@ -169,12 +182,14 @@ fn ips_conflict(a: IpAddr, b: IpAddr) -> bool {
 ///
 /// Rejects:
 /// - `host_port == 0` or `guest_port == 0`
-/// - Exact duplicate `(host_ip, host_port, protocol)` bindings
-/// - Same-family wildcard collisions on the same `(host_port, protocol)`:
-///   `0.0.0.0` vs any IPv4 address, and `::` vs any IPv6 address.
+/// - Exact duplicate `(host_ip, host_port, protocol)` bindings (including
+///   IPv4-mapped IPv6 addresses such as `::ffff:127.0.0.1` vs `127.0.0.1`)
+/// - Wildcard collisions on the same `(host_port, protocol)`:
+///   `0.0.0.0` vs any IPv4 address, and dual-stack `::` vs any IPv6 or IPv4
+///   address (since Linux defaults to `IPV6_V6ONLY=0`).
 ///
-/// Bindings on different protocols (TCP vs UDP) or different IP families
-/// (IPv4 vs IPv6) on the same port are permitted.
+/// Bindings on different protocols (TCP vs UDP) or non-wildcard different IP
+/// families (e.g., `127.0.0.1` vs `::1`) on the same port are permitted.
 pub fn validate_port_specs(specs: &[PortForwardSpec]) -> Result<(), ParsePortSpecError> {
     let mut seen: HashMap<(u16, Protocol), Vec<IpAddr>> = HashMap::new();
     for spec in specs {
@@ -202,8 +217,9 @@ pub fn validate_port_specs(specs: &[PortForwardSpec]) -> Result<(), ParsePortSpe
 ///
 /// Rejects empty strings, strings containing NUL bytes, port `0`, malformed
 /// specs, unknown protocols, exact duplicate `(host_ip, host_port, protocol)`
-/// bindings, and same-family wildcard collisions (`0.0.0.0` vs any IPv4 or
-/// `::` vs any IPv6 on the same port and protocol).
+/// bindings (including IPv4-mapped IPv6 equivalents), and wildcard collisions
+/// (`0.0.0.0` vs any IPv4 or dual-stack `::` vs any IPv6/IPv4 on the same port
+/// and protocol).
 pub fn parse_port_specs(raw: &[String]) -> Result<Vec<PortForwardSpec>, ParsePortSpecError> {
     let mut specs = Vec::with_capacity(raw.len());
     for entry in raw {
@@ -367,6 +383,8 @@ pub async fn start_forwards(
 /// Hard cap on concurrent proxied TCP connections per forwarded port to prevent
 /// unbounded task and file-descriptor exhaustion.
 const MAX_TCP_CONNS: usize = 1024;
+/// Upper bound for establishing an upstream TCP connection in the proxy task.
+const TCP_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// Backoff duration after transient `accept()` / `recv_from()` errors (e.g. EMFILE/ENFILE)
 /// to prevent spinning at 100% CPU.
 const IO_ERROR_BACKOFF: Duration = Duration::from_millis(50);
@@ -402,22 +420,42 @@ async fn run_tcp_proxy(
             _ = shutdown.changed() => return,
         };
 
+        let mut conn_shutdown = shutdown.clone();
         tokio::spawn(async move {
             let _permit = permit;
-            match TcpStream::connect(target).await {
-                Ok(mut outbound) => {
-                    if let Err(e) = inbound.set_nodelay(true) {
-                        log::debug!("set_nodelay on inbound {peer} failed: {e}");
+            if *conn_shutdown.borrow() {
+                return;
+            }
+            let mut outbound = tokio::select! {
+                res = tokio::time::timeout(TCP_CONNECT_TIMEOUT, TcpStream::connect(target)) => {
+                    match res {
+                        Ok(Ok(stream)) => stream,
+                        Ok(Err(e)) => {
+                            log::debug!("TCP proxy connect to {target} failed: {e}");
+                            return;
+                        }
+                        Err(_) => {
+                            log::debug!("TCP proxy connect to {target} timed out after {TCP_CONNECT_TIMEOUT:?}");
+                            return;
+                        }
                     }
-                    if let Err(e) = outbound.set_nodelay(true) {
-                        log::debug!("set_nodelay on outbound {target} failed: {e}");
-                    }
-                    if let Err(e) = copy_bidirectional(&mut inbound, &mut outbound).await {
+                }
+                _ = conn_shutdown.changed() => return,
+            };
+            if let Err(e) = inbound.set_nodelay(true) {
+                log::debug!("set_nodelay on inbound {peer} failed: {e}");
+            }
+            if let Err(e) = outbound.set_nodelay(true) {
+                log::debug!("set_nodelay on outbound {target} failed: {e}");
+            }
+            tokio::select! {
+                res = copy_bidirectional(&mut inbound, &mut outbound) => {
+                    if let Err(e) = res {
                         log::debug!("TCP proxy {peer} <-> {target} closed: {e}");
                     }
                 }
-                Err(e) => {
-                    log::debug!("TCP proxy connect to {target} failed: {e}");
+                _ = conn_shutdown.changed() => {
+                    log::debug!("TCP proxy {peer} <-> {target} aborted on shutdown");
                 }
             }
         });
@@ -802,6 +840,96 @@ mod tests {
                 ..
             }
         ));
+
+        // Dual-stack wildcard collision ([::] vs 0.0.0.0, reversed)
+        let err = parse_port_specs(&[
+            "[::]:9091:90/tcp".to_string(),
+            "0.0.0.0:9091:91/tcp".to_string(),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 9091,
+                protocol: Protocol::Tcp,
+                ..
+            }
+        ));
+
+        // Dual-stack wildcard collision ([::] vs 127.0.0.1)
+        let err = parse_port_specs(&[
+            "[::]:9092:90/tcp".to_string(),
+            "127.0.0.1:9092:91/tcp".to_string(),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 9092,
+                protocol: Protocol::Tcp,
+                ..
+            }
+        ));
+
+        // Dual-stack wildcard collision (127.0.0.1 vs [::], reversed)
+        let err = parse_port_specs(&[
+            "127.0.0.1:9092:90/tcp".to_string(),
+            "[::]:9092:91/tcp".to_string(),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 9092,
+                protocol: Protocol::Tcp,
+                ..
+            }
+        ));
+
+        // IPv4-mapped IPv6 address vs IPv4
+        let err = parse_port_specs(&[
+            "[::ffff:127.0.0.1]:9093:90/tcp".to_string(),
+            "127.0.0.1:9093:91/tcp".to_string(),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 9093,
+                protocol: Protocol::Tcp,
+                ..
+            }
+        ));
+
+        // IPv4-mapped IPv6 wildcard vs IPv4
+        let err = parse_port_specs(&[
+            "[::ffff:0.0.0.0]:9094:90/udp".to_string(),
+            "127.0.0.1:9094:91/udp".to_string(),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 9094,
+                protocol: Protocol::Udp,
+                ..
+            }
+        ));
+
+        // IPv4-mapped IPv6 vs dual-stack [::]
+        let err = parse_port_specs(&[
+            "[::ffff:127.0.0.1]:9095:90/tcp".to_string(),
+            "[::]:9095:91/tcp".to_string(),
+        ])
+        .unwrap_err();
+        assert!(matches!(
+            err,
+            ParsePortSpecError::DuplicateBinding {
+                host_port: 9095,
+                protocol: Protocol::Tcp,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -811,9 +939,10 @@ mod tests {
             "127.0.0.1:8080:80/udp".to_string(),
             "127.0.0.2:8080:80/tcp".to_string(),
             "[::1]:8080:80/tcp".to_string(),
+            "[::ffff:127.0.0.3]:8080:80/tcp".to_string(),
         ])
         .unwrap();
-        assert_eq!(specs.len(), 4);
+        assert_eq!(specs.len(), 5);
     }
 
     #[test]

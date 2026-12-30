@@ -59,6 +59,7 @@ use std::sync::{Arc, Mutex};
 /// Main engine for adaptive execution
 pub struct AdaptiveEngine {
     default_mode: ExecutionMode,
+    security_mode: SecurityMode,
     /// Track cgroup names for cleanup (PID -> cgroup_name)
     cgroup_names: Arc<Mutex<std::collections::HashMap<i32, String>>>,
 }
@@ -89,9 +90,10 @@ impl AdaptiveEngine {
     }
 
     /// Create a new AdaptiveEngine with specified security mode
-    pub fn with_security_mode(_security_mode: SecurityMode) -> Result<Self, PhantomError> {
+    pub fn with_security_mode(security_mode: SecurityMode) -> Result<Self, PhantomError> {
         Ok(Self {
             default_mode: ExecutionMode::Sandbox,
+            security_mode,
             cgroup_names: Arc::new(Mutex::new(std::collections::HashMap::new())),
         })
     }
@@ -206,6 +208,9 @@ impl AdaptiveEngine {
             })?);
         }
 
+        // Pre-construct SecurityManager before fork() to avoid allocating in the child.
+        let mut security_manager = security_policy.map(|_| SecurityManager::new());
+
         // Fallback to fork-exec for full security policy application
         use nix::sys::signal::{SigSet, SigmaskHow, pthread_sigmask};
         use nix::unistd::{ForkResult, fork};
@@ -250,6 +255,11 @@ impl AdaptiveEngine {
                     if let Some(hw) = hardware
                         && let Err(e) = self.apply_cgroup_limits(child_pid, hw)
                     {
+                        if self.security_mode == SecurityMode::Strict {
+                            let _ = nix::sys::signal::kill(child, nix::sys::signal::Signal::SIGKILL);
+                            let _ = nix::sys::wait::waitpid(child, None);
+                            return Err(e);
+                        }
                         log::warn!("Failed to apply cgroup limits: {:?}", e);
                     }
 
@@ -277,8 +287,9 @@ impl AdaptiveEngine {
                         libc::_exit(1);
                     }
 
-                    if let Some(policy) = security_policy {
-                        let mut manager = SecurityManager::new();
+                    if let (Some(policy), Some(manager)) =
+                        (security_policy, security_manager.as_mut())
+                    {
                         // In the child process after fork, use graceful mode since
                         // privilege checks were already done at CLI layer
                         if manager
@@ -390,10 +401,10 @@ impl AdaptiveEngine {
     }
 
     fn apply_security_policies(&self, mode: ExecutionMode) -> Result<(), &'static str> {
-        self.apply_landlock(mode)?;
-        self.apply_seccomp(mode)?;
         self.apply_network_isolation(mode)?;
         self.apply_capabilities(mode)?;
+        self.apply_landlock(mode)?;
+        self.apply_seccomp(mode)?;
         Ok(())
     }
 
@@ -492,6 +503,12 @@ impl AdaptiveEngine {
         let cgroup = CgroupManager::new(&cgroup_name);
 
         if let Err(e) = cgroup.create() {
+            if self.security_mode == SecurityMode::Strict {
+                return Err(PhantomError::Internal(format!(
+                    "Failed to create cgroup '{}': {}",
+                    cgroup_name, e
+                )));
+            }
             log::warn!(
                 "Failed to create cgroup '{}': {}. Continuing without resource limits.",
                 cgroup_name,
@@ -507,6 +524,13 @@ impl AdaptiveEngine {
         };
 
         if let Err(e) = cgroup.set_memory_limit(memory_mb) {
+            if self.security_mode == SecurityMode::Strict {
+                let _ = cgroup.destroy();
+                return Err(PhantomError::Internal(format!(
+                    "Failed to set memory limit {}MB for cgroup '{}': {}",
+                    memory_mb, cgroup_name, e
+                )));
+            }
             log::warn!(
                 "Failed to set memory limit {}MB: {}. Continuing without memory limit.",
                 memory_mb,
@@ -518,6 +542,13 @@ impl AdaptiveEngine {
 
         if profile.cpu_count > 0 {
             if let Err(e) = cgroup.set_cpu_limit(profile.cpu_count as u64) {
+                if self.security_mode == SecurityMode::Strict {
+                    let _ = cgroup.destroy();
+                    return Err(PhantomError::Internal(format!(
+                        "Failed to set CPU limit {} cores for cgroup '{}': {}",
+                        profile.cpu_count, cgroup_name, e
+                    )));
+                }
                 log::warn!(
                     "Failed to set CPU limit {} cores: {}. Continuing without CPU limit.",
                     profile.cpu_count,
@@ -529,11 +560,6 @@ impl AdaptiveEngine {
         }
 
         if let Err(e) = cgroup.add_process(child_pid as i32) {
-            log::warn!(
-                "Failed to add process {} to cgroup: {}. Continuing without resource limits.",
-                child_pid,
-                e
-            );
             if let Err(destroy_err) = cgroup.destroy() {
                 log::warn!(
                     "Failed to destroy unused cgroup '{}': {:?}",
@@ -541,6 +567,17 @@ impl AdaptiveEngine {
                     destroy_err
                 );
             }
+            if self.security_mode == SecurityMode::Strict {
+                return Err(PhantomError::Internal(format!(
+                    "Failed to add process {} to cgroup '{}': {}",
+                    child_pid, cgroup_name, e
+                )));
+            }
+            log::warn!(
+                "Failed to add process {} to cgroup: {}. Continuing without resource limits.",
+                child_pid,
+                e
+            );
             return Ok(());
         }
 

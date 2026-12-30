@@ -319,26 +319,42 @@ pub fn mount_and_seal_binds(binds: &[ChildBindMount]) -> Result<(), &'static str
             )
             .map_err(|_| "open volume dir target (symlink or non-dir)")?
         } else {
-            // Create regular file if absent, refusing symlinks via O_NOFOLLOW.
-            let fd = openat(
+            // Create regular file if absent using O_EXCL so we never block on a
+            // pre-existing FIFO or open a device node for write before fstat.
+            let target_path_fd = match openat(
                 &dir_fd,
                 leaf.as_c_str(),
-                OFlag::O_CREAT | OFlag::O_WRONLY | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                OFlag::O_CREAT
+                    | OFlag::O_EXCL
+                    | OFlag::O_WRONLY
+                    | OFlag::O_NOFOLLOW
+                    | OFlag::O_CLOEXEC,
                 Mode::from_bits_truncate(0o644),
-            )
-            .map_err(|_| "create volume file target (symlink or error)")?;
-            let st = fstat(&fd).map_err(|_| "stat volume file target")?;
+            ) {
+                Ok(fd) => {
+                    drop(fd);
+                    openat(
+                        &dir_fd,
+                        leaf.as_c_str(),
+                        OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                        Mode::empty(),
+                    )
+                    .map_err(|_| "open volume file target")?
+                }
+                Err(nix::errno::Errno::EEXIST) => openat(
+                    &dir_fd,
+                    leaf.as_c_str(),
+                    OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
+                    Mode::empty(),
+                )
+                .map_err(|_| "open volume file target (symlink or error)")?,
+                Err(_) => return Err("create volume file target (symlink or error)"),
+            };
+            let st = fstat(&target_path_fd).map_err(|_| "stat volume file target")?;
             if SFlag::from_bits_truncate(st.st_mode) != SFlag::S_IFREG {
                 return Err("volume file target is not a regular file");
             }
-            drop(fd);
-            openat(
-                &dir_fd,
-                leaf.as_c_str(),
-                OFlag::O_PATH | OFlag::O_NOFOLLOW | OFlag::O_CLOEXEC,
-                Mode::empty(),
-            )
-            .map_err(|_| "open volume file target")?
+            target_path_fd
         };
 
         let source_fd = if b.is_named_volume {

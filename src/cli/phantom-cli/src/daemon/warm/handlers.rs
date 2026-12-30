@@ -149,6 +149,30 @@ pub(super) fn extract_host_pid_from_pidfd(pidfd: RawFd) -> Option<u32> {
     None
 }
 
+pub(super) fn signal_session_process(
+    pidfd: Option<&OwnedFd>,
+    command_pid: u32,
+    command_pid_is_host: bool,
+    sig: Signal,
+) {
+    if let Some(pfd) = pidfd {
+        // SAFETY: `pfd` is an open pidfd owned by this session; passing null
+        // siginfo and flags 0 sends `sig` directly to the process referred to
+        // by `pfd` without PID-reuse races.
+        let _ = unsafe {
+            libc::syscall(
+                libc::SYS_pidfd_send_signal,
+                pfd.as_raw_fd(),
+                sig as libc::c_int,
+                std::ptr::null::<libc::siginfo_t>(),
+                0 as libc::c_uint,
+            )
+        };
+    } else if command_pid_is_host && command_pid > 0 {
+        let _ = kill(Pid::from_raw(command_pid as i32), sig);
+    }
+}
+
 fn handle_session_exec(
     state: &Arc<DaemonState>,
     stream: &mut UnixStream,
@@ -375,16 +399,20 @@ fn handle_session_exec(
             started_resp.error.as_deref().unwrap_or("unknown error")
         );
     }
-    let (command_pid, command_pid_is_host) = if let Some(&pfd) = started_fds.0.first() {
+    let (command_pid, command_pid_is_host, command_pidfd) = if !started_fds.0.is_empty() {
+        let pfd = started_fds.0.remove(0);
         let host_pid = extract_host_pid_from_pidfd(pfd);
+        // SAFETY: `pfd` came from SCM_RIGHTS and was removed from `started_fds`,
+        // so this `OwnedFd` is its sole owner.
+        let owned = unsafe { OwnedFd::from_raw_fd(pfd) };
         drop(started_fds);
         match host_pid {
-            Some(pid) => (pid, true),
-            None => (started_resp.pid, false),
+            Some(pid) => (pid, true, Some(owned)),
+            None => (started_resp.pid, false, Some(owned)),
         }
     } else {
         drop(started_fds);
-        (started_resp.pid, false)
+        (started_resp.pid, false, None)
     };
 
     let now = std::time::SystemTime::now()
@@ -447,6 +475,7 @@ fn handle_session_exec(
         name: session_name.to_string(),
         command_pid,
         command_pid_is_host,
+        pidfd: command_pidfd,
         mother_pid,
         mother_cgroup,
         pty_master: Arc::clone(&pty_master),
@@ -876,7 +905,7 @@ fn handle_signal(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
         session_guard.values().next()
     };
     if let Some(session) = session {
-        if !session.command_pid_is_host || session.command_pid == 0 {
+        if session.pidfd.is_none() && (!session.command_pid_is_host || session.command_pid == 0) {
             return send_error(
                 stream,
                 "cannot safely signal session: host PID unavailable (no pidfd)",
@@ -887,7 +916,12 @@ fn handle_signal(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
                 session.stop_requested.store(true, Ordering::SeqCst);
                 let _ = SessionStore::mark_stop_requested(&session.name);
             }
-            let _ = kill(Pid::from_raw(session.command_pid as i32), sig);
+            signal_session_process(
+                session.pidfd.as_ref(),
+                session.command_pid,
+                session.command_pid_is_host,
+                sig,
+            );
         }
         return send_response(
             stream,

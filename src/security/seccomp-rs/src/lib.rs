@@ -19,6 +19,49 @@ pub fn is_supported() -> bool {
         .unwrap_or(false)
 }
 
+const DEFAULT_BLOCKED_SYSCALLS: &[&str] = &[
+    "ptrace",
+    "personality",
+    "init_module",
+    "delete_module",
+    "kexec_load",
+    "kexec_file_load",
+    "io_uring_setup",
+    "io_uring_enter",
+    "io_uring_register",
+    "userfaultfd",
+    "bpf",
+    "mount",
+    "umount2",
+    "pivot_root",
+    "fsopen",
+    "fsconfig",
+    "fsmount",
+    "move_mount",
+    "open_tree",
+    "fspick",
+    "unshare",
+    "setns",
+    "process_vm_readv",
+    "process_vm_writev",
+    "finit_module",
+    "open_by_handle_at",
+    "chroot",
+    "keyctl",
+    "perf_event_open",
+    "syslog",
+];
+
+const CLONE_NEW_FLAGS: [u64; 7] = [
+    libc::CLONE_NEWNS as u64,
+    libc::CLONE_NEWUTS as u64,
+    libc::CLONE_NEWIPC as u64,
+    libc::CLONE_NEWUSER as u64,
+    libc::CLONE_NEWPID as u64,
+    libc::CLONE_NEWNET as u64,
+    libc::CLONE_NEWCGROUP as u64,
+];
+
 pub fn apply_profile(name: &str) -> Result<(), SeccompError> {
     if name == "allow_all" {
         return Ok(());
@@ -43,34 +86,7 @@ pub fn apply_profile(name: &str) -> Result<(), SeccompError> {
     match name {
         "default" | "sandbox" => {
             // Block dangerous syscalls while allowing most operations
-            let blocked_syscalls = [
-                "ptrace",
-                "personality",
-                "init_module",
-                "delete_module",
-                "kexec_load",
-                "kexec_file_load",
-                "io_uring_setup",
-                "io_uring_enter",
-                "io_uring_register",
-                "userfaultfd",
-                "bpf",
-                "mount",
-                "umount2",
-                "pivot_root",
-                "unshare",
-                "setns",
-                "process_vm_readv",
-                "process_vm_writev",
-                "finit_module",
-                "open_by_handle_at",
-                "chroot",
-                "keyctl",
-                "perf_event_open",
-                "syslog",
-            ];
-
-            for syscall_name in blocked_syscalls.iter() {
+            for syscall_name in DEFAULT_BLOCKED_SYSCALLS.iter() {
                 match ScmpSyscall::from_name(syscall_name) {
                     Ok(syscall) => {
                         ctx.add_rule(ScmpAction::Errno(libc::EPERM), syscall)?;
@@ -82,6 +98,39 @@ pub fn apply_profile(name: &str) -> Result<(), SeccompError> {
                         e
                     ),
                 }
+            }
+
+            // Return ENOSYS for clone3 so glibc/musl cleanly falls back to clone,
+            // preventing namespace/cgroup escape via clone3 flags (e.g. CLONE_INTO_CGROUP).
+            match ScmpSyscall::from_name("clone3") {
+                Ok(clone3) => {
+                    ctx.add_rule(ScmpAction::Errno(libc::ENOSYS), clone3)?;
+                }
+                Err(e) => log::warn!(
+                    "Unknown syscall 'clone3' in seccomp profile '{}': {}",
+                    name,
+                    e
+                ),
+            }
+
+            // Block namespace creation via clone(2) flags (arg 0) while preserving
+            // normal clone usage for threads and fork. One rule per flag ensures any
+            // single namespace flag is rejected with EPERM.
+            match ScmpSyscall::from_name("clone") {
+                Ok(clone) => {
+                    for flag in CLONE_NEW_FLAGS {
+                        ctx.add_rule_conditional(
+                            ScmpAction::Errno(libc::EPERM),
+                            clone,
+                            &[ScmpArgCompare::new(0, ScmpCompareOp::MaskedEqual(flag), flag)],
+                        )?;
+                    }
+                }
+                Err(e) => log::warn!(
+                    "Unknown syscall 'clone' in seccomp profile '{}': {}",
+                    name,
+                    e
+                ),
             }
         }
         "strict" | "hardened" => {
@@ -345,6 +394,24 @@ mod tests {
         }));
         let Some(code) = code else { return };
         assert_eq!(code, 0, "fork() failed under hardened, child exited {code}");
+    }
+
+    #[test]
+    fn default_profile_blocks_new_mount_api_syscalls() {
+        for syscall in [
+            "fsopen",
+            "fsconfig",
+            "fsmount",
+            "move_mount",
+            "open_tree",
+            "fspick",
+        ] {
+            assert!(
+                DEFAULT_BLOCKED_SYSCALLS.contains(&syscall),
+                "expected '{}' to be blocked in default/sandbox profile",
+                syscall
+            );
+        }
     }
 
     #[test]

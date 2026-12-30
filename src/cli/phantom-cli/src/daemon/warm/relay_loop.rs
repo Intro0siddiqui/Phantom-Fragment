@@ -126,6 +126,7 @@ struct RespawnedSession {
     pty_master: Arc<OwnedFd>,
     command_pid: u32,
     command_pid_is_host: bool,
+    pidfd: Option<OwnedFd>,
 }
 
 fn spawn_session_instance(
@@ -251,16 +252,20 @@ fn spawn_session_instance(
             started_resp.error.as_deref().unwrap_or("unknown error")
         );
     }
-    let (command_pid, command_pid_is_host) = if let Some(&pfd) = started_fds.0.first() {
+    let (command_pid, command_pid_is_host, command_pidfd) = if !started_fds.0.is_empty() {
+        let pfd = started_fds.0.remove(0);
         let host_pid = super::handlers::extract_host_pid_from_pidfd(pfd);
+        // SAFETY: `pfd` came from SCM_RIGHTS and was removed from `started_fds`,
+        // so this `OwnedFd` is its sole owner.
+        let owned = unsafe { OwnedFd::from_raw_fd(pfd) };
         drop(started_fds);
         match host_pid {
-            Some(pid) => (pid, true),
-            None => (started_resp.pid, false),
+            Some(pid) => (pid, true, Some(owned)),
+            None => (started_resp.pid, false, Some(owned)),
         }
     } else {
         drop(started_fds);
-        (started_resp.pid, false)
+        (started_resp.pid, false, None)
     };
 
     mother_guard.pid = None;
@@ -273,6 +278,7 @@ fn spawn_session_instance(
         pty_master,
         command_pid,
         command_pid_is_host,
+        pidfd: command_pidfd,
     })
 }
 
@@ -499,10 +505,12 @@ pub(super) fn mother_waiter_loop(
                 let old_pid = session.mother_pid;
                 let old_cgroup = session.mother_cgroup.take();
                 let old_writer = session.mother_writer.take();
+                let old_pidfd = session.pidfd.take();
                 (
                     old_pid,
                     old_cgroup,
                     old_writer,
+                    old_pidfd,
                     session.restart_policy,
                     session.restart_count,
                     session.launch_spec.clone(),
@@ -524,6 +532,7 @@ pub(super) fn mother_waiter_loop(
             old_pid,
             old_cgroup,
             old_writer,
+            old_pidfd,
             in_mem_policy,
             restart_count,
             launch_spec_opt,
@@ -538,6 +547,7 @@ pub(super) fn mother_waiter_loop(
             break exit_code;
         };
 
+        drop(old_pidfd);
         drop(old_writer);
         if let Some(cgroup) = old_cgroup {
             let _ = cgroup.destroy();
@@ -668,6 +678,7 @@ pub(super) fn mother_waiter_loop(
                 session.pty_master = respawned.pty_master;
                 session.command_pid = respawned.command_pid;
                 session.command_pid_is_host = respawned.command_pid_is_host;
+                session.pidfd = respawned.pidfd.take();
                 session.restart_count = next_count;
                 session.started_at = Instant::now();
                 session.restarting = false;
@@ -867,21 +878,16 @@ pub(super) fn run_attached_client_relay(
                         if msg.payload.len() >= 4 {
                             let rows = u16::from_le_bytes([msg.payload[0], msg.payload[1]]);
                             let cols = u16::from_le_bytes([msg.payload[2], msg.payload[3]]);
-                            let target = {
-                                let guard = state.active_sessions.lock().unwrap();
-                                guard.get(session_name).map(|s| {
-                                    (
-                                        Arc::clone(&s.pty_master),
-                                        s.command_pid,
-                                        s.command_pid_is_host,
-                                    )
-                                })
-                            };
-                            if let Some((master, pid, is_host)) = target {
-                                let _ = kernel_rs::tty_set_winsize(master.as_raw_fd(), rows, cols);
-                                if is_host && pid > 0 {
-                                    let _ = kill(Pid::from_raw(pid as i32), Signal::SIGWINCH);
-                                }
+                            let guard = state.active_sessions.lock().unwrap();
+                            if let Some(s) = guard.get(session_name) {
+                                let _ =
+                                    kernel_rs::tty_set_winsize(s.pty_master.as_raw_fd(), rows, cols);
+                                super::handlers::signal_session_process(
+                                    s.pidfd.as_ref(),
+                                    s.command_pid,
+                                    s.command_pid_is_host,
+                                    Signal::SIGWINCH,
+                                );
                             }
                         }
                     }
@@ -890,17 +896,14 @@ pub(super) fn run_attached_client_relay(
                         if let Some(&signo) = msg.payload.first()
                             && let Ok(sig) = Signal::try_from(signo as i32)
                         {
-                            let target = {
-                                let guard = state.active_sessions.lock().unwrap();
-                                guard
-                                    .get(session_name)
-                                    .map(|s| (s.command_pid, s.command_pid_is_host))
-                            };
-                            if let Some((pid, is_host)) = target
-                                && is_host
-                                && pid > 0
-                            {
-                                let _ = kill(Pid::from_raw(pid as i32), sig);
+                            let guard = state.active_sessions.lock().unwrap();
+                            if let Some(s) = guard.get(session_name) {
+                                super::handlers::signal_session_process(
+                                    s.pidfd.as_ref(),
+                                    s.command_pid,
+                                    s.command_pid_is_host,
+                                    sig,
+                                );
                             }
                         }
                     }

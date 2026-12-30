@@ -1130,23 +1130,45 @@ pub(super) fn spawn_mother_process_with_volumes(
     let (mother_setup, mother_cgroup) =
         MotherSetup::prepare(config, cgroup_name, layer, volumes, cap_add_mask)?;
 
-    let (daemon_sock, mother_sock) =
-        UnixStream::pair().context("Failed to create daemon↔mother socketpair")?;
-    let daemon_fd = daemon_sock.into_raw_fd();
-    let mother_fd = mother_sock.into_raw_fd();
+    let (daemon_sock, mother_sock) = match UnixStream::pair() {
+        Ok(pair) => pair,
+        Err(e) => {
+            if let Some(cgroup) = mother_cgroup {
+                let _ = cgroup.destroy();
+            }
+            return Err(e).context("Failed to create daemon↔mother socketpair");
+        }
+    };
 
     let host_uid = nix::unistd::getuid().as_raw();
     let host_gid = nix::unistd::getgid().as_raw();
     let subid_sync_pipes =
         if let Some((uid_map, gid_map)) = crate::subid::resolve_subid_pair(host_uid, host_gid) {
-            let (ready_r, ready_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
-                .context("Failed to create subid ready pipe")?;
-            let (done_r, done_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
-                .context("Failed to create subid done pipe")?;
+            let (ready_r, ready_w) = match nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC) {
+                Ok(fds) => fds,
+                Err(e) => {
+                    if let Some(cgroup) = mother_cgroup {
+                        let _ = cgroup.destroy();
+                    }
+                    return Err(e).context("Failed to create subid ready pipe");
+                }
+            };
+            let (done_r, done_w) = match nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC) {
+                Ok(fds) => fds,
+                Err(e) => {
+                    if let Some(cgroup) = mother_cgroup {
+                        let _ = cgroup.destroy();
+                    }
+                    return Err(e).context("Failed to create subid done pipe");
+                }
+            };
             Some((ready_r, ready_w, done_r, done_w, uid_map, gid_map))
         } else {
             None
         };
+
+    let daemon_fd = daemon_sock.into_raw_fd();
+    let mother_fd = mother_sock.into_raw_fd();
 
     let mother_pid = match unsafe { fork() } {
         Ok(ForkResult::Child) => {

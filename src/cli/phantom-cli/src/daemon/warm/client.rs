@@ -274,11 +274,23 @@ where
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use std::os::unix::io::AsFd;
 
+    const MAX_DRAIN_ITERS: usize = 256;
+    const POST_RELAY_EOF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+
     let mut buf = [0u8; 4096];
     let mut exit_code = 0i32;
     let mut exited = false;
+    let mut relay_open = true;
+    let mut relay_closed_at: Option<std::time::Instant> = None;
+
     loop {
-        let (r0, r1) = {
+        if let Some(closed_at) = relay_closed_at
+            && closed_at.elapsed() >= POST_RELAY_EOF_TIMEOUT
+        {
+            break;
+        }
+
+        let (r0, r1) = if relay_open {
             let mut pfds = [
                 PollFd::new(stream.as_fd(), PollFlags::POLLIN),
                 PollFd::new(relay.as_fd(), PollFlags::POLLIN),
@@ -291,17 +303,38 @@ where
                 Err(nix::errno::Errno::EINTR) => continue,
                 Err(_) => break,
             }
+        } else {
+            let mut pfds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
+            match poll(&mut pfds, PollTimeout::from(100u16)) {
+                Ok(_) => (
+                    pfds[0].revents().unwrap_or(PollFlags::empty()),
+                    PollFlags::empty(),
+                ),
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(_) => break,
+            }
         };
 
-        if r1.contains(PollFlags::POLLIN) {
+        if relay_open && r1.contains(PollFlags::POLLIN) {
             match nix::unistd::read(&relay, &mut buf) {
                 Ok(n) if n > 0 => {
                     if !on_output(&buf[..n]) {
                         break;
                     }
                 }
-                _ => break,
+                Ok(_) => {
+                    relay_open = false;
+                    relay_closed_at = Some(std::time::Instant::now());
+                }
+                Err(nix::errno::Errno::EINTR | nix::errno::Errno::EAGAIN) => {}
+                Err(_) => {
+                    relay_open = false;
+                    relay_closed_at = Some(std::time::Instant::now());
+                }
             }
+        } else if relay_open && r1.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+            relay_open = false;
+            relay_closed_at = Some(std::time::Instant::now());
         }
 
         if r0.contains(PollFlags::POLLIN) {
@@ -311,6 +344,20 @@ where
                 if msg.msg_type == MessageType::ExecResponse
                     && let Ok(resp) = parse_exec_response(&msg.payload)
                 {
+                    if relay_open {
+                        let _ = relay.set_nonblocking(true);
+                        for _ in 0..MAX_DRAIN_ITERS {
+                            match nix::unistd::read(&relay, &mut buf) {
+                                Ok(n) if n > 0 => {
+                                    if !on_output(&buf[..n]) {
+                                        break;
+                                    }
+                                }
+                                Err(nix::errno::Errno::EINTR) => continue,
+                                Ok(_) | Err(nix::errno::Errno::EAGAIN) | Err(_) => break,
+                            }
+                        }
+                    }
                     exit_code = resp.exit_code;
                     exited = true;
                     break;
@@ -319,7 +366,7 @@ where
             break;
         }
 
-        if (r0 | r1).intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+        if r0.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
             break;
         }
     }

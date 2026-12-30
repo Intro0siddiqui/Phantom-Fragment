@@ -211,6 +211,10 @@ pub fn create(
 }
 
 pub fn create_with_options(opts: &SessionCreateOptions<'_>) -> Result<()> {
+    create_with_options_and_cwd(opts, None)
+}
+
+pub fn create_with_options_and_cwd(opts: &SessionCreateOptions<'_>, cwd: Option<&str>) -> Result<()> {
     let image = opts.image;
     let cmd = opts.cmd;
     let name = opts.name;
@@ -333,7 +337,7 @@ pub fn create_with_options(opts: &SessionCreateOptions<'_>) -> Result<()> {
         command: command_name,
         args,
         env,
-        cwd: None,
+        cwd: cwd.map(str::to_string),
         hardware_profile: None,
         session: Some(name.to_string()),
         freeze_after,
@@ -434,7 +438,7 @@ pub fn attach(name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn kill(name: &str) -> Result<()> {
+fn terminate_session(name: &str, remove_metadata: bool) -> Result<()> {
     SessionStore::validate_name(name)?;
 
     let store = SessionStore::new();
@@ -446,7 +450,7 @@ pub fn kill(name: &str) -> Result<()> {
     };
 
     // Mark stop_requested on disk before signaling so auto-restart supervision
-    // cannot respawn the session if the daemon observes exit before remove().
+    // cannot respawn the session if the daemon observes exit before cleanup.
     let _ = SessionStore::mark_stop_requested(name);
 
     // First signal the daemon if active
@@ -470,7 +474,15 @@ pub fn kill(name: &str) -> Result<()> {
         let _ = pool.release_session_pid(meta.daemon_pid, name);
     }
 
-    let _ = store.remove(name);
+    if remove_metadata {
+        let _ = store.remove(name);
+    } else {
+        let _ = store.update(name, |m| {
+            m.state = SessionState::Dead;
+            m.stop_requested = true;
+            m.exit_code.get_or_insert(137);
+        });
+    }
 
     // The daemon also removes this layer when the command exits; `kill` can run
     // after the daemon is gone, so the client does it too. Idempotent.
@@ -486,6 +498,15 @@ pub fn kill(name: &str) -> Result<()> {
     }
 
     Ok(())
+}
+
+pub fn kill(name: &str) -> Result<()> {
+    terminate_session(name, true)
+}
+
+#[cfg(feature = "docker-api")]
+pub fn stop_keep_metadata(name: &str) -> Result<()> {
+    terminate_session(name, false)
 }
 
 pub fn pause(name: &str) -> Result<()> {

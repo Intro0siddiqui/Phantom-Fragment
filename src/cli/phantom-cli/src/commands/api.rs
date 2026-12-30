@@ -7,7 +7,7 @@
 use anyhow::{Context, Result};
 use http::{HeaderValue, Method, Request, Response, StatusCode};
 use http_body_util::combinators::BoxBody;
-use http_body_util::{BodyExt, Full, StreamBody};
+use http_body_util::{BodyExt, Full, Limited, StreamBody};
 use hyper::body::Frame;
 use hyper::body::{Bytes, Incoming};
 use hyper::server::conn::http1;
@@ -328,20 +328,43 @@ fn format_log_line(line: &str, show_timestamps: bool, pty: bool) -> Bytes {
     }
 }
 
+const MAX_API_BODY_BYTES: usize = 4 * 1024 * 1024;
+
+async fn read_body_limited<B>(
+    body: B,
+    limit: usize,
+) -> std::result::Result<Bytes, (StatusCode, String)>
+where
+    B: hyper::body::Body,
+    B::Error: Into<Box<dyn std::error::Error + Send + Sync>>,
+{
+    match Limited::new(body, limit).collect().await {
+        Ok(collected) => Ok(collected.to_bytes()),
+        Err(e) => {
+            if e.is::<http_body_util::LengthLimitError>() {
+                Err((
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    format!("request body exceeds limit of {limit} bytes"),
+                ))
+            } else {
+                Err((
+                    StatusCode::BAD_REQUEST,
+                    format!("failed to read request body: {e}"),
+                ))
+            }
+        }
+    }
+}
+
 async fn handle_hyper_request(
     state: Arc<ApiState>,
     req: Request<Incoming>,
 ) -> Result<Response<ApiBody>, Infallible> {
     let method = req.method().clone();
     let uri = req.uri().clone();
-    let body = match req.into_body().collect().await {
-        Ok(collected) => collected.to_bytes(),
-        Err(e) => {
-            return Ok(box_full(json_error(
-                StatusCode::BAD_REQUEST,
-                &format!("failed to read request body: {e}"),
-            )));
-        }
+    let body = match read_body_limited(req.into_body(), MAX_API_BODY_BYTES).await {
+        Ok(bytes) => bytes,
+        Err((status, msg)) => return Ok(box_full(json_error(status, &msg))),
     };
     let path = strip_api_version(uri.path());
     if method == Method::POST && path == "/images/create" {
@@ -357,6 +380,12 @@ async fn handle_hyper_request(
             let query = parse_query(uri.query());
             if is_truthy(query.get("follow")) {
                 let id = percent_decode(id);
+                if SessionStore::validate_name(&id).is_err() {
+                    return Ok(box_full(json_error(
+                        StatusCode::BAD_REQUEST,
+                        &format!("invalid container id: {id}"),
+                    )));
+                }
                 return Ok(handle_logs_follow(Arc::clone(&state), id, query).await);
             }
         }
@@ -364,6 +393,12 @@ async fn handle_hyper_request(
             && let Some(id) = rest.strip_suffix("/wait")
         {
             let id = percent_decode(id);
+            if SessionStore::validate_name(&id).is_err() {
+                return Ok(box_full(json_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid container id: {id}"),
+                )));
+            }
             return Ok(box_full(handle_container_wait(&state, &id).await));
         }
     }
@@ -1688,6 +1723,9 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/json")
         {
             let id = percent_decode(id);
+            if SessionStore::validate_name(&id).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
+            }
             return match state.store.load(&id) {
                 Ok(Some(meta)) => json_response(StatusCode::OK, &container_inspect_json(&meta)),
                 Ok(None) => json_error(StatusCode::NOT_FOUND, &format!("No such container: {id}")),
@@ -1698,6 +1736,9 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/start")
         {
             let id = percent_decode(id);
+            if SessionStore::validate_name(&id).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
+            }
             let meta = match state.store.load(&id) {
                 Ok(Some(m)) => m,
                 Ok(None) => {
@@ -1733,7 +1774,7 @@ pub(crate) fn route_request(
                 cap_add: &meta.cap_add,
                 ports: &port_specs,
             };
-            return match session::create_with_options(&opts) {
+            return match session::create_with_options_and_cwd(&opts, spec.cwd.as_deref()) {
                 Ok(()) => {
                     state.record_event("container", "start", &id);
                     empty_response(StatusCode::NO_CONTENT)
@@ -1745,6 +1786,9 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/restart")
         {
             let id = percent_decode(id);
+            if SessionStore::validate_name(&id).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
+            }
             let meta = match state.store.load(&id) {
                 Ok(Some(m)) => m,
                 Ok(None) => {
@@ -1760,7 +1804,7 @@ pub(crate) fn route_request(
             };
             if session_is_alive(&meta) {
                 let _ = SessionStore::mark_stop_requested(&id);
-                if let Err(e) = session::kill(&id) {
+                if let Err(e) = session::stop_keep_metadata(&id) {
                     return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}"));
                 }
             }
@@ -1783,7 +1827,7 @@ pub(crate) fn route_request(
                 cap_add: &meta.cap_add,
                 ports: &port_specs,
             };
-            return match session::create_with_options(&opts) {
+            return match session::create_with_options_and_cwd(&opts, spec.cwd.as_deref()) {
                 Ok(()) => {
                     state.record_event("container", "restart", &id);
                     empty_response(StatusCode::NO_CONTENT)
@@ -1795,6 +1839,9 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/pause")
         {
             let id = percent_decode(id);
+            if SessionStore::validate_name(&id).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
+            }
             let meta = match state.store.load(&id) {
                 Ok(Some(m)) => m,
                 Ok(None) => {
@@ -1820,6 +1867,9 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/unpause")
         {
             let id = percent_decode(id);
+            if SessionStore::validate_name(&id).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
+            }
             let meta = match state.store.load(&id) {
                 Ok(Some(m)) => m,
                 Ok(None) => {
@@ -1842,6 +1892,9 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/rename")
         {
             let id = percent_decode(id);
+            if SessionStore::validate_name(&id).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
+            }
             let Some(new_name) = query.get("name").filter(|n| !n.is_empty()) else {
                 return json_error(StatusCode::BAD_REQUEST, "missing name query parameter");
             };
@@ -1873,6 +1926,9 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/stop")
         {
             let id = percent_decode(id);
+            if SessionStore::validate_name(&id).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
+            }
             let meta = match state.store.load(&id) {
                 Ok(Some(m)) => m,
                 Ok(None) => {
@@ -1884,7 +1940,7 @@ pub(crate) fn route_request(
                 return empty_response(StatusCode::NOT_MODIFIED);
             }
             let _ = SessionStore::mark_stop_requested(&id);
-            return match session::kill(&id) {
+            return match session::stop_keep_metadata(&id) {
                 Ok(()) => {
                     state.record_event("container", "stop", &id);
                     empty_response(StatusCode::NO_CONTENT)
@@ -1896,6 +1952,9 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/kill")
         {
             let id = percent_decode(id);
+            if SessionStore::validate_name(&id).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
+            }
             match state.store.load(&id) {
                 Ok(Some(_)) => {}
                 Ok(None) => {
@@ -1904,7 +1963,7 @@ pub(crate) fn route_request(
                 Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
             };
             let _ = SessionStore::mark_stop_requested(&id);
-            return match session::kill(&id) {
+            return match session::stop_keep_metadata(&id) {
                 Ok(()) => {
                     state.record_event("container", "kill", &id);
                     empty_response(StatusCode::NO_CONTENT)
@@ -1916,6 +1975,9 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/logs")
         {
             let id = percent_decode(id);
+            if SessionStore::validate_name(&id).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
+            }
             let meta = match state.store.load(&id) {
                 Ok(Some(m)) => m,
                 Ok(None) => {
@@ -1970,6 +2032,9 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/exec")
         {
             let id = percent_decode(id);
+            if SessionStore::validate_name(&id).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
+            }
             match state.store.load(&id) {
                 Ok(Some(_)) => {}
                 Ok(None) => {
@@ -2020,6 +2085,9 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/wait")
         {
             let id = percent_decode(id);
+            if SessionStore::validate_name(&id).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
+            }
             let meta = match state.store.load(&id) {
                 Ok(Some(m)) => m,
                 Ok(None) => {
@@ -2037,6 +2105,9 @@ pub(crate) fn route_request(
         }
         if method == Method::DELETE && !rest.contains('/') {
             let id = percent_decode(rest);
+            if SessionStore::validate_name(&id).is_err() {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
+            }
             let force = is_truthy(query.get("force"));
             let meta = match state.store.load(&id) {
                 Ok(Some(m)) => m,
@@ -3056,5 +3127,43 @@ mod tests {
 
         let gone = route_request(&state, &Method::GET, "/networks/appnet", None, &[]);
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn container_routes_reject_path_traversal_ids() {
+        let (_tmp, state) = test_state();
+        let bad = "..%2f..%2ffoo";
+        for (method, path) in [
+            (Method::GET, format!("/containers/{bad}/json")),
+            (Method::POST, format!("/containers/{bad}/start")),
+            (Method::POST, format!("/containers/{bad}/restart")),
+            (Method::POST, format!("/containers/{bad}/pause")),
+            (Method::POST, format!("/containers/{bad}/unpause")),
+            (Method::POST, format!("/containers/{bad}/rename")),
+            (Method::POST, format!("/containers/{bad}/stop")),
+            (Method::POST, format!("/containers/{bad}/kill")),
+            (Method::GET, format!("/containers/{bad}/logs")),
+            (Method::POST, format!("/containers/{bad}/exec")),
+            (Method::POST, format!("/containers/{bad}/wait")),
+            (Method::DELETE, format!("/containers/{bad}")),
+        ] {
+            let resp = route_request(&state, &method, &path, Some("name=safe"), &[]);
+            assert_eq!(
+                resp.status(),
+                StatusCode::BAD_REQUEST,
+                "expected 400 for {method} {path}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn read_body_limited_enforces_payload_limit() {
+        let ok = read_body_limited(Full::new(Bytes::from_static(b"1234")), 4).await;
+        assert_eq!(ok.unwrap(), Bytes::from_static(b"1234"));
+
+        let err = read_body_limited(Full::new(Bytes::from_static(b"12345")), 4)
+            .await
+            .unwrap_err();
+        assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
     }
 }

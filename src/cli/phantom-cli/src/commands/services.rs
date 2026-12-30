@@ -270,7 +270,18 @@ fn shell_single_quote(s: &str) -> String {
     out
 }
 
-fn systemd_quote(s: &str) -> String {
+fn validate_init_path_arg(label: &str, value: &str) -> Result<()> {
+    if value.contains(['\n', '\r', '\0']) {
+        anyhow::bail!(
+            "{} must not contain newline, carriage return, or NUL bytes",
+            label
+        );
+    }
+    Ok(())
+}
+
+fn systemd_quote(s: &str) -> Result<String> {
+    validate_init_path_arg("systemd unit value", s)?;
     let mut out = String::with_capacity(s.len() + 2);
     out.push('"');
     for ch in s.chars() {
@@ -278,11 +289,12 @@ fn systemd_quote(s: &str) -> String {
             '\\' => out.push_str("\\\\"),
             '"' => out.push_str("\\\""),
             '%' => out.push_str("%%"),
+            '$' => out.push_str("$$"),
             _ => out.push(ch),
         }
     }
     out.push('"');
-    out
+    Ok(out)
 }
 
 pub(crate) fn render_init_files(
@@ -291,9 +303,11 @@ pub(crate) fn render_init_files(
     config_file: &Path,
     phantom_bin: &str,
     stop_timeout: u64,
-) -> Vec<GeneratedFile> {
+) -> Result<Vec<GeneratedFile>> {
     let unit_name = format!("phantom-{project}");
     let file_str = config_file.to_string_lossy();
+    validate_init_path_arg("phantom_bin", phantom_bin)?;
+    validate_init_path_arg("config_file", &file_str)?;
     let stop_timeout_str = stop_timeout.to_string();
 
     match init {
@@ -320,7 +334,7 @@ pub(crate) fn render_init_files(
                  mkdir -p {log_dir_q}\n\
                  exec svlogd -tt {log_dir_q}\n"
             );
-            vec![
+            Ok(vec![
                 GeneratedFile {
                     rel_path: PathBuf::from(&unit_name).join("run"),
                     content: run_script,
@@ -336,7 +350,7 @@ pub(crate) fn render_init_files(
                     content: log_run,
                     executable: true,
                 },
-            ]
+            ])
         }
         InitSystem::Openrc => {
             let bin_q = shell_single_quote(phantom_bin);
@@ -375,16 +389,16 @@ pub(crate) fn render_init_files(
                 out_q = shell_single_quote(&log_out),
                 err_q = shell_single_quote(&log_err),
             );
-            vec![GeneratedFile {
+            Ok(vec![GeneratedFile {
                 rel_path: PathBuf::from(&unit_name),
                 content: script,
                 executable: true,
-            }]
+            }])
         }
         InitSystem::Systemd => {
-            let bin_q = systemd_quote(phantom_bin);
-            let file_q = systemd_quote(&file_str);
-            let proj_q = systemd_quote(project);
+            let bin_q = systemd_quote(phantom_bin)?;
+            let file_q = systemd_quote(&file_str)?;
+            let proj_q = systemd_quote(project)?;
             let timeout_stop = stop_timeout.saturating_add(5);
 
             let unit = format!(
@@ -404,11 +418,11 @@ pub(crate) fn render_init_files(
                  [Install]\n\
                  WantedBy=multi-user.target\n"
             );
-            vec![GeneratedFile {
+            Ok(vec![GeneratedFile {
                 rel_path: PathBuf::from(format!("{unit_name}.service")),
                 content: unit,
                 executable: false,
-            }]
+            }])
         }
     }
 }
@@ -442,11 +456,13 @@ fn generate(
     if stop_timeout == 0 {
         anyhow::bail!("--stop-timeout must be greater than 0");
     }
+    validate_init_path_arg("phantom_bin", phantom_bin)?;
+    validate_init_path_arg("file", &file.to_string_lossy())?;
     let cfg = load_services_file(file)?;
     let _order = cfg.validate_services(&ctx.paths.volumes())?;
     let project_name = derive_project_name(file, project)?;
     let abs_file = std::fs::canonicalize(file).unwrap_or_else(|_| file.to_path_buf());
-    let files = render_init_files(init, &project_name, &abs_file, phantom_bin, stop_timeout);
+    let files = render_init_files(init, &project_name, &abs_file, phantom_bin, stop_timeout)?;
 
     if let Some(out_dir) = out {
         write_generated_files(out_dir, &files)?;
@@ -1703,7 +1719,8 @@ mod tests {
             Path::new("/srv/my app/phantom.toml"),
             "/usr/local/bin/phantom",
             15,
-        );
+        )
+        .unwrap();
         assert_eq!(files.len(), 3);
         assert_eq!(files[0].rel_path, PathBuf::from("phantom-my-app/run"));
         assert!(files[0].executable);
@@ -1745,7 +1762,8 @@ mod tests {
             Path::new("/etc/phantom/web's.toml"),
             "phantom",
             10,
-        );
+        )
+        .unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].rel_path, PathBuf::from("phantom-web"));
         assert!(files[0].executable);
@@ -1776,7 +1794,8 @@ mod tests {
             Path::new("/srv/api 100%/phantom.toml"),
             "/usr/bin/phantom",
             12,
-        );
+        )
+        .unwrap();
         assert_eq!(files.len(), 1);
         assert_eq!(files[0].rel_path, PathBuf::from("phantom-api.service"));
         assert!(!files[0].executable);
@@ -1796,6 +1815,33 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o644);
+    }
+
+    #[test]
+    fn systemd_quote_escapes_dollar_and_rejects_control_chars() {
+        assert_eq!(
+            systemd_quote("/srv/$HOME/${VAR}/phantom.toml").unwrap(),
+            "\"/srv/$$HOME/$${VAR}/phantom.toml\""
+        );
+        for bad in ["a\nb", "a\rb", "a\0b"] {
+            assert!(systemd_quote(bad).is_err(), "expected error for {bad:?}");
+            assert!(
+                render_init_files(
+                    InitSystem::Systemd,
+                    "api",
+                    Path::new("/srv/phantom.toml"),
+                    bad,
+                    10,
+                )
+                .is_err(),
+                "expected phantom_bin rejection for {bad:?}"
+            );
+            assert!(
+                render_init_files(InitSystem::Systemd, "api", Path::new(bad), "phantom", 10)
+                    .is_err(),
+                "expected config_file rejection for {bad:?}"
+            );
+        }
     }
 
     #[test]

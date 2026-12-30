@@ -339,12 +339,14 @@ impl SessionStore {
 
     /// Acquire an exclusive lock on `<name>.lock`.
     pub fn lock(&self, name: &str) -> Result<SessionLock> {
+        Self::validate_name(name)?;
         SessionLock::acquire(&lock_file(&self.dir, name))
     }
 
     /// Load a session metadata record from disk without taking a lock.
     /// Returns Ok(None) if file does not exist or JSON is corrupt.
     pub fn load(&self, name: &str) -> Result<Option<SessionMeta>> {
+        Self::validate_name(name)?;
         let path = session_file(&self.dir, name);
         if !path.exists() {
             return Ok(None);
@@ -422,6 +424,7 @@ impl SessionStore {
 
     /// Remove a session metadata file and its lock file.
     pub fn remove(&self, name: &str) -> Result<()> {
+        Self::validate_name(name)?;
         let _lock = self.lock(name)?;
         let path = session_file(&self.dir, name);
         if path.exists() {
@@ -678,5 +681,16 @@ mod tests {
         assert!(!meta.stop_requested);
         assert_eq!(meta.last_started_at, 0);
         assert_eq!(meta.restart_count, 0);
+    }
+
+    #[test]
+    fn test_store_rejects_path_traversal() {
+        let temp = TempDir::new().unwrap();
+        let store = SessionStore::with_dir(temp.path().to_path_buf());
+        for bad in ["../../foo", "../evil", "dir/sub", ""] {
+            assert!(store.load(bad).is_err(), "load should reject '{bad}'");
+            assert!(store.remove(bad).is_err(), "remove should reject '{bad}'");
+            assert!(store.lock(bad).is_err(), "lock should reject '{bad}'");
+        }
     }
 }
