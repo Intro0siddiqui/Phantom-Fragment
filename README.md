@@ -170,7 +170,8 @@ Wired endpoints (`src/cli/phantom-cli/src/commands/api.rs`):
 - **Images**: `GET /images/json`, `POST /images/create` (`fromImage`, optional `tag`), `GET /images/{name}/json`, `DELETE /images/{name}`
 - **Containers**: `GET /containers/json` (`all=1`), `POST /containers/create` (`name`, `HostConfig.Binds`, `HostConfig.PortBindings`), `GET /containers/{id}/json`, `POST /containers/{id}/start`, `POST /containers/{id}/stop`, `POST /containers/{id}/kill`, `POST /containers/{id}/restart`, `POST /containers/{id}/pause`, `POST /containers/{id}/unpause`, `POST /containers/{id}/rename?name=<new>`, `GET /containers/{id}/logs` (`stdout`, `stderr`, `timestamps`, `tail`, `follow=1`), `POST /containers/{id}/wait` (blocks until exit), `DELETE /containers/{id}` (`force=1`)
 - **Volumes**: `GET /volumes`, `POST /volumes/create`, `GET /volumes/{name}`, `DELETE /volumes/{name}` (`force=1`)
-- **Exec**: `POST /containers/{id}/exec`, `GET /exec/{id}/json` (`POST /exec/{id}/start` currently returns `501 Not Implemented` — use `phantom exec` for interactive sessions)
+- **Networks**: `GET /networks`, `POST /networks/create`, `GET /networks/{id}`, `DELETE /networks/{id}`
+- **Exec**: `POST /containers/{id}/exec`, `GET /exec/{id}/json`, `POST /exec/{id}/start` (headless streaming over session socket; `Detach: true` supported)
 
 ## Feature Status
 

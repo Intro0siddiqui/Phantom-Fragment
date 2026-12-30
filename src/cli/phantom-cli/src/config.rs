@@ -38,6 +38,11 @@ impl PhantomPaths {
         self.base.join("volumes")
     }
 
+    #[cfg(feature = "docker-api")]
+    pub fn networks(&self) -> PathBuf {
+        self.base.join("networks")
+    }
+
     pub fn registry(&self) -> PathBuf {
         self.base.join("registry.json")
     }

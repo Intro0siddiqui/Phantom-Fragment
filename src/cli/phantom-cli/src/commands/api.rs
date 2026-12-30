@@ -94,6 +94,7 @@ pub struct ApiState {
     pub store: SessionStore,
     pub rootfs_dir: PathBuf,
     pub volumes_dir: PathBuf,
+    pub networks_dir: PathBuf,
     /// Optional override for container log directory (defaults to `io_utils::get_log_path`).
     pub logs_dir: Option<PathBuf>,
     pub events: Arc<Mutex<VecDeque<DockerEvent>>>,
@@ -108,6 +109,7 @@ impl ApiState {
             store: SessionStore::new(),
             rootfs_dir: ctx.paths.rootfs(),
             volumes_dir: ctx.paths.volumes(),
+            networks_dir: ctx.paths.networks(),
             logs_dir: None,
             events: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_EVENTS))),
             events_tx,
@@ -365,6 +367,13 @@ async fn handle_hyper_request(
             return Ok(box_full(handle_container_wait(&state, &id).await));
         }
     }
+    if let Some(rest) = path.strip_prefix("/exec/")
+        && method == Method::POST
+        && let Some(id) = rest.strip_suffix("/start")
+    {
+        let id = percent_decode(id);
+        return Ok(handle_exec_start(Arc::clone(&state), id, &body).await);
+    }
     Ok(box_full(route_request(
         &state,
         &method,
@@ -372,6 +381,178 @@ async fn handle_hyper_request(
         uri.query(),
         &body,
     )))
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct StartExecRequest {
+    #[serde(default)]
+    detach: bool,
+}
+
+async fn handle_exec_start(state: Arc<ApiState>, exec_id: String, body: &[u8]) -> Response<ApiBody> {
+    let rec = match state.execs.lock() {
+        Ok(map) => map.get(&exec_id).cloned(),
+        Err(e) => {
+            return box_full(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("exec registry error: {e}"),
+            ));
+        }
+    };
+    let Some(rec) = rec else {
+        return box_full(json_error(
+            StatusCode::NOT_FOUND,
+            &format!("No such exec instance: {exec_id}"),
+        ));
+    };
+
+    let meta = match state.store.load(&rec.container_id) {
+        Ok(Some(m)) => m,
+        Ok(None) => {
+            return box_full(json_error(
+                StatusCode::NOT_FOUND,
+                &format!("No such container: {}", rec.container_id),
+            ));
+        }
+        Err(e) => {
+            return box_full(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("{e}"),
+            ));
+        }
+    };
+    if !session_is_alive(&meta) {
+        return box_full(json_error(
+            StatusCode::CONFLICT,
+            &format!("Container {} is not running", rec.container_id),
+        ));
+    }
+
+    let req: StartExecRequest = if body.is_empty() {
+        StartExecRequest::default()
+    } else {
+        match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => {
+                return box_full(json_error(
+                    StatusCode::BAD_REQUEST,
+                    &format!("invalid JSON body: {e}"),
+                ));
+            }
+        }
+    };
+
+    let (command, args) = match rec.cmd.split_first() {
+        Some((c, rest)) => (c.clone(), rest.to_vec()),
+        None => {
+            return box_full(json_error(
+                StatusCode::BAD_REQUEST,
+                "exec Cmd must not be empty",
+            ));
+        }
+    };
+    let mut env = HashMap::new();
+    for entry in &rec.env {
+        if let Some((k, v)) = entry.split_once('=') {
+            env.insert(k.to_string(), v.to_string());
+        }
+    }
+
+    let exec_req = crate::daemon::ExecRequest {
+        command,
+        args,
+        env,
+        cwd: if rec.working_dir.is_empty() {
+            None
+        } else {
+            Some(rec.working_dir.clone())
+        },
+        hardware_profile: None,
+        session: Some(rec.container_id.clone()),
+        freeze_after: None,
+        detach: req.detach,
+    };
+
+    if let Ok(mut map) = state.execs.lock()
+        && let Some(entry) = map.get_mut(&exec_id)
+    {
+        entry.running = true;
+        entry.exit_code = None;
+    }
+
+    let socket_path = meta.socket.clone();
+    if req.detach {
+        let res = tokio::task::spawn_blocking(move || {
+            crate::daemon::exec_session_headless(&socket_path, &exec_req, |_| true)
+        })
+        .await;
+        return match res {
+            Ok(Ok(resp)) => {
+                if let Ok(mut map) = state.execs.lock()
+                    && let Some(entry) = map.get_mut(&exec_id)
+                {
+                    entry.running = false;
+                    entry.exit_code = Some(resp.exit_code);
+                }
+                box_full(empty_response(StatusCode::OK))
+            }
+            Ok(Err(e)) => {
+                if let Ok(mut map) = state.execs.lock()
+                    && let Some(entry) = map.get_mut(&exec_id)
+                {
+                    entry.running = false;
+                    entry.exit_code = Some(1);
+                }
+                box_full(json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    &format!("{e}"),
+                ))
+            }
+            Err(e) => box_full(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                &format!("exec task join error: {e}"),
+            )),
+        };
+    }
+
+    let pty = rec.tty;
+    let (tx, stream_rx) = mpsc::channel::<std::result::Result<Frame<Bytes>, Infallible>>(64);
+    let state_clone = Arc::clone(&state);
+    let eid = exec_id.clone();
+    tokio::task::spawn_blocking(move || {
+        let outcome = crate::daemon::exec_session_headless(&socket_path, &exec_req, |chunk| {
+            let data = if pty {
+                Bytes::copy_from_slice(chunk)
+            } else {
+                Bytes::from(encode_docker_frame(1, chunk))
+            };
+            tx.blocking_send(Ok(Frame::data(data))).is_ok()
+        });
+        let code = match outcome {
+            Ok(resp) => resp.exit_code,
+            Err(_) => 1,
+        };
+        if let Ok(mut map) = state_clone.execs.lock()
+            && let Some(entry) = map.get_mut(&eid)
+        {
+            entry.running = false;
+            entry.exit_code = Some(code);
+        }
+    });
+
+    let content_type = if pty {
+        "application/vnd.docker.raw-stream"
+    } else {
+        "application/vnd.docker.multiplexed-stream"
+    };
+    let body = StreamBody::new(ReceiverStream::new(stream_rx)).boxed();
+    let resp = Response::builder()
+        .status(StatusCode::OK)
+        .header("Content-Type", content_type)
+        .body(body)
+        .expect("build exec start stream response");
+    with_docker_headers(resp)
 }
 
 async fn handle_events_stream(state: Arc<ApiState>, raw_query: Option<&str>) -> Response<ApiBody> {
@@ -1156,6 +1337,94 @@ struct CreateVolumeRequest {
     driver: Option<String>,
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct NetworkRecord {
+    id: String,
+    name: String,
+    driver: String,
+    created: String,
+    labels: HashMap<String, String>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct CreateNetworkRequest {
+    name: String,
+    #[serde(default)]
+    driver: Option<String>,
+    #[serde(default)]
+    labels: Option<HashMap<String, String>>,
+}
+
+fn network_record_json(n: &NetworkRecord) -> serde_json::Value {
+    serde_json::json!({
+        "Name": n.name,
+        "Id": n.id,
+        "Created": n.created,
+        "Scope": "local",
+        "Driver": n.driver,
+        "EnableIPv6": false,
+        "Internal": false,
+        "Attachable": false,
+        "Ingress": false,
+        "Labels": n.labels,
+        "Containers": {},
+    })
+}
+
+fn list_networks(dir: &Path) -> Result<Vec<NetworkRecord>> {
+    if !dir.exists() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for entry in std::fs::read_dir(dir)? {
+        let entry = entry?;
+        let p = entry.path();
+        if p.extension().and_then(|e| e.to_str()) != Some("json") {
+            continue;
+        }
+        if let Ok(raw) = std::fs::read_to_string(&p)
+            && let Ok(rec) = serde_json::from_str::<NetworkRecord>(&raw)
+        {
+            out.push(rec);
+        }
+    }
+    out.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(out)
+}
+
+fn find_network(dir: &Path, id_or_name: &str) -> Result<Option<NetworkRecord>> {
+    Ok(list_networks(dir)?
+        .into_iter()
+        .find(|n| n.id == id_or_name || n.name == id_or_name))
+}
+
+fn create_network(
+    dir: &Path,
+    name: &str,
+    driver: &str,
+    labels: HashMap<String, String>,
+) -> Result<NetworkRecord> {
+    if name.is_empty() || name.contains('/') || name.contains('\\') || name.contains("..") {
+        anyhow::bail!("invalid network name '{name}'");
+    }
+    std::fs::create_dir_all(dir)?;
+    if find_network(dir, name)?.is_some() {
+        anyhow::bail!("network with name '{name}' already exists");
+    }
+    let id = generate_container_name().replace("pf-", "net-");
+    let rec = NetworkRecord {
+        id: id.clone(),
+        name: name.to_string(),
+        driver: driver.to_string(),
+        created: crate::commands::volume::format_utc_iso8601(now_unix()),
+        labels,
+    };
+    let path = dir.join(format!("{id}.json"));
+    std::fs::write(path, serde_json::to_string_pretty(&rec)?)?;
+    Ok(rec)
+}
+
 /// Pure routing entrypoint shared by `--stdio`, `dial-stdio`, `--socket`, and unit tests.
 pub(crate) fn route_request(
     state: &ApiState,
@@ -1881,6 +2150,97 @@ pub(crate) fn route_request(
         }
     }
 
+    // ── Networks ──
+    if method == Method::GET && path == "/networks" {
+        return match list_networks(&state.networks_dir) {
+            Ok(nets) => {
+                let items: Vec<_> = nets.iter().map(network_record_json).collect();
+                json_response(StatusCode::OK, &items)
+            }
+            Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+        };
+    }
+    if method == Method::POST && path == "/networks/create" {
+        let req: CreateNetworkRequest = match serde_json::from_slice(body) {
+            Ok(r) => r,
+            Err(e) => {
+                return json_error(StatusCode::BAD_REQUEST, &format!("invalid JSON body: {e}"));
+            }
+        };
+        let driver = req
+            .driver
+            .filter(|d| !d.is_empty())
+            .unwrap_or_else(|| "bridge".to_string());
+        return match create_network(
+            &state.networks_dir,
+            &req.name,
+            &driver,
+            req.labels.unwrap_or_default(),
+        ) {
+            Ok(rec) => {
+                state.record_event("network", "create", &rec.id);
+                json_response(
+                    StatusCode::CREATED,
+                    &serde_json::json!({ "Id": rec.id, "Warning": "" }),
+                )
+            }
+            Err(e) => {
+                let msg = format!("{e}");
+                let code = if msg.contains("already exists") {
+                    StatusCode::CONFLICT
+                } else {
+                    StatusCode::BAD_REQUEST
+                };
+                json_error(code, &msg)
+            }
+        };
+    }
+    if let Some(rest) = path.strip_prefix("/networks/")
+        && !rest.contains('/')
+    {
+        let id_or_name = percent_decode(rest);
+        if method == Method::GET {
+            return match find_network(&state.networks_dir, &id_or_name) {
+                Ok(Some(rec)) => json_response(StatusCode::OK, &network_record_json(&rec)),
+                Ok(None) => json_error(
+                    StatusCode::NOT_FOUND,
+                    &format!("network {id_or_name} not found"),
+                ),
+                Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+            };
+        }
+        if method == Method::DELETE {
+            let rec = match find_network(&state.networks_dir, &id_or_name) {
+                Ok(Some(r)) => r,
+                Ok(None) => {
+                    return json_error(
+                        StatusCode::NOT_FOUND,
+                        &format!("network {id_or_name} not found"),
+                    );
+                }
+                Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
+            };
+            let in_use = list_sessions_raw(&state.store).into_iter().any(|m| {
+                session_is_alive(&m)
+                    && m.launch_spec.as_ref().and_then(|s| s.network.as_deref()).is_some_and(|n| {
+                        n == rec.name || n == rec.id
+                    })
+            });
+            if in_use {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    &format!("network '{}' has active endpoints", rec.name),
+                );
+            }
+            let p = state.networks_dir.join(format!("{}.json", rec.id));
+            if let Err(e) = std::fs::remove_file(&p) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}"));
+            }
+            state.record_event("network", "destroy", &rec.id);
+            return empty_response(StatusCode::NO_CONTENT);
+        }
+    }
+
     // ── Exec ──
     if let Some(rest) = path.strip_prefix("/exec/") {
         if method == Method::GET
@@ -1935,8 +2295,8 @@ pub(crate) fn route_request(
                 return json_error(StatusCode::NOT_FOUND, &format!("No such exec instance: {id}"));
             }
             return json_error(
-                StatusCode::NOT_IMPLEMENTED,
-                "exec start streaming is not yet implemented; use `phantom exec`",
+                StatusCode::CONFLICT,
+                "exec start requires a running container over the HTTP server transport",
             );
         }
     }
@@ -1959,6 +2319,8 @@ mod tests {
         std::fs::create_dir_all(&rootfs).unwrap();
         let volumes = dir.path().join("volumes");
         std::fs::create_dir_all(&volumes).unwrap();
+        let networks = dir.path().join("networks");
+        std::fs::create_dir_all(&networks).unwrap();
         let logs = dir.path().join("logs");
         std::fs::create_dir_all(&logs).unwrap();
         let (events_tx, _) = broadcast::channel(MAX_BUFFERED_EVENTS);
@@ -1966,6 +2328,7 @@ mod tests {
             store: SessionStore::with_dir(sessions),
             rootfs_dir: rootfs,
             volumes_dir: volumes,
+            networks_dir: networks,
             logs_dir: Some(logs),
             events: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_BUFFERED_EVENTS))),
             events_tx,
@@ -2439,7 +2802,11 @@ mod tests {
             None,
             br#"{"Detach":false}"#,
         );
-        assert_eq!(start.status(), StatusCode::NOT_IMPLEMENTED);
+        assert_eq!(start.status(), StatusCode::CONFLICT);
+        let async_start = handle_exec_start(Arc::new(state.clone()), exec_id.to_string(), br#"{"Detach":false}"#).await;
+        assert_eq!(async_start.status(), StatusCode::CONFLICT);
+        let async_missing = handle_exec_start(Arc::new(state.clone()), "missing".to_string(), &[]).await;
+        assert_eq!(async_missing.status(), StatusCode::NOT_FOUND);
 
         let missing_exec = route_request(&state, &Method::POST, "/exec/missing/start", None, &[]);
         assert_eq!(missing_exec.status(), StatusCode::NOT_FOUND);
@@ -2642,6 +3009,52 @@ mod tests {
         assert_eq!(del.status(), StatusCode::NO_CONTENT);
 
         let gone = route_request(&state, &Method::GET, "/volumes/appdata", None, &[]);
+        assert_eq!(gone.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    async fn networks_create_list_inspect_delete_roundtrip() {
+        let (_tmp, state) = test_state();
+
+        let empty = route_request(&state, &Method::GET, "/networks", None, &[]);
+        assert_eq!(empty.status(), StatusCode::OK);
+        let ej: serde_json::Value = serde_json::from_slice(&body_bytes(empty).await).unwrap();
+        assert_eq!(ej.as_array().unwrap().len(), 0);
+
+        let create = route_request(
+            &state,
+            &Method::POST,
+            "/networks/create",
+            None,
+            br#"{"Name":"appnet","Driver":"bridge","Labels":{"env":"dev"}}"#,
+        );
+        assert_eq!(create.status(), StatusCode::CREATED);
+        let cj: serde_json::Value = serde_json::from_slice(&body_bytes(create).await).unwrap();
+        let net_id = cj["Id"].as_str().unwrap();
+
+        let dup = route_request(
+            &state,
+            &Method::POST,
+            "/networks/create",
+            None,
+            br#"{"Name":"appnet"}"#,
+        );
+        assert_eq!(dup.status(), StatusCode::CONFLICT);
+
+        let by_name = route_request(&state, &Method::GET, "/networks/appnet", None, &[]);
+        assert_eq!(by_name.status(), StatusCode::OK);
+        let by_id = route_request(&state, &Method::GET, &format!("/networks/{net_id}"), None, &[]);
+        assert_eq!(by_id.status(), StatusCode::OK);
+
+        let list = route_request(&state, &Method::GET, "/networks", None, &[]);
+        let lj: serde_json::Value = serde_json::from_slice(&body_bytes(list).await).unwrap();
+        assert_eq!(lj.as_array().unwrap().len(), 1);
+        assert_eq!(lj[0]["Labels"]["env"], "dev");
+
+        let del = route_request(&state, &Method::DELETE, "/networks/appnet", None, &[]);
+        assert_eq!(del.status(), StatusCode::NO_CONTENT);
+
+        let gone = route_request(&state, &Method::GET, "/networks/appnet", None, &[]);
         assert_eq!(gone.status(), StatusCode::NOT_FOUND);
     }
 }
