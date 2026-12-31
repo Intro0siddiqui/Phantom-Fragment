@@ -12,7 +12,7 @@ use crate::config::{Config, ServiceConfig};
 use crate::fragment_pool::FragmentPool;
 use crate::healthcheck::RestartPolicy;
 use crate::io_utils::{follow_file_from, get_log_path, strip_timestamp, tail_file};
-use crate::session::{SessionState, SessionStore, session_is_alive};
+use crate::session::{SessionState, FragmentStore, session_is_alive};
 use crate::supervision::{SupervisionConfig, notify_ready, notify_stopping};
 use crate::ui;
 
@@ -205,7 +205,7 @@ fn sanitize_identifier(raw: &str) -> String {
 pub(crate) fn derive_project_name(file: &Path, explicit: Option<&str>) -> Result<String> {
     if let Some(p) = explicit {
         let sanitized = sanitize_identifier(p);
-        SessionStore::validate_name(&sanitized)
+        FragmentStore::validate_name(&sanitized)
             .with_context(|| format!("invalid project name '{}'", p))?;
         return Ok(sanitized);
     }
@@ -221,7 +221,7 @@ pub(crate) fn derive_project_name(file: &Path, explicit: Option<&str>) -> Result
 
 pub(crate) fn service_session_name(project: &str, service: &str) -> Result<String> {
     let name = format!("{}-{}", project, sanitize_identifier(service));
-    SessionStore::validate_name(&name)
+    FragmentStore::validate_name(&name)
         .with_context(|| format!("derived session name '{}' is invalid", name))?;
     Ok(name)
 }
@@ -733,7 +733,7 @@ async fn up(
                     svc.image, profile
                 ),
             );
-            let warm_ctx = CommandContext::new(ctx.config, ctx.registry);
+            let warm_ctx = CommandContext::new(ctx.config, ctx.store);
             if let Err(e) = warm::exec(
                 warm_ctx,
                 WarmCommands::Create {
@@ -814,7 +814,7 @@ fn run_foreground_loop(started: &[String], sup_cfg: &SupervisionConfig) -> Resul
         return Err(e).context("failed to notify supervisor readiness");
     }
 
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
     let mut crashed_service: Option<String> = None;
 
     while !shutdown.load(Ordering::SeqCst) {
@@ -928,7 +928,7 @@ fn down(file: &Path, project_arg: Option<&str>) -> Result<()> {
     let cfg = load_services_file(file)?;
     let order = cfg.resolve_service_order()?;
     let project = derive_project_name(file, project_arg)?;
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
 
     let mut stopped = 0usize;
     let mut errors: Vec<String> = Vec::new();
@@ -980,7 +980,7 @@ fn status(file: &Path, project_arg: Option<&str>, check: bool) -> Result<()> {
     let cfg = load_services_file(file)?;
     let order = cfg.resolve_service_order()?;
     let project = derive_project_name(file, project_arg)?;
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
 
     let mut unhealthy: Vec<String> = Vec::new();
 
@@ -1347,7 +1347,7 @@ async fn logs(
     let cfg = load_services_file(file)?;
     let order = cfg.resolve_service_order()?;
     let project = derive_project_name(file, project_arg)?;
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
 
     let targets: Vec<(String, String)> = if let Some(target_svc) = service {
         if !cfg.services.contains_key(target_svc) {

@@ -43,8 +43,9 @@ impl PhantomPaths {
         self.base.join("networks")
     }
 
-    pub fn registry(&self) -> PathBuf {
-        self.base.join("registry.json")
+    /// Unified per-fragment metadata directory (`~/.phantom/fragments/`).
+    pub fn fragments(&self) -> PathBuf {
+        self.base.join("fragments")
     }
 
     pub fn storage(&self) -> PathBuf {
@@ -59,6 +60,8 @@ impl PhantomPaths {
         self.base.join("fragment-pools")
     }
 
+    /// Legacy session metadata directory (`~/.phantom/sessions/`), read as a
+    /// backward-compatible fallback by `FragmentStore`.
     pub fn sessions(&self) -> PathBuf {
         self.base.join("sessions")
     }
@@ -348,22 +351,6 @@ impl Profile {
             "hardened" => execution_rs::ExecutionMode::Hardened,
             "wasm" => execution_rs::ExecutionMode::Wasm,
             _ => execution_rs::ExecutionMode::Sandbox,
-        }
-    }
-
-    pub fn to_risk_profile(&self) -> execution_rs::RiskProfile {
-        execution_rs::RiskProfile {
-            network_access: self.network,
-            file_write: self.file_write,
-            privileged_ops: false, // Config profiles shouldn't grant root implicitly?
-            untrusted_source: self.isolation == "hardened" || self.isolation == "wasm",
-        }
-    }
-
-    pub fn to_performance_profile(&self) -> execution_rs::PerformanceProfile {
-        execution_rs::PerformanceProfile {
-            latency_sensitive: false,
-            high_throughput: false,
         }
     }
 

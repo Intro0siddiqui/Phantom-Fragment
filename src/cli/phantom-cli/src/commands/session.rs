@@ -7,7 +7,7 @@ use crate::daemon::{
     TTY_ENV, VOLUMES_ENV, attach_session, exec_session_in_daemon,
 };
 use crate::fragment_pool::{FragmentPool, pool_dir};
-use crate::session::{SessionState, SessionStore, session_is_alive};
+use crate::session::{SessionState, FragmentStore, session_is_alive};
 
 #[derive(clap::Subcommand, Clone, Debug)]
 pub enum SessionCommands {
@@ -226,7 +226,7 @@ pub fn create_with_options_and_cwd(opts: &SessionCreateOptions<'_>, cwd: Option<
     let detach = opts.detach;
     let restart = opts.restart;
 
-    SessionStore::validate_name(name)?;
+    FragmentStore::validate_name(name)?;
 
     if freeze_after.is_some() {
         let cgroup_usable = std::path::Path::new("/sys/fs/cgroup/cgroup.controllers").exists()
@@ -238,7 +238,7 @@ pub fn create_with_options_and_cwd(opts: &SessionCreateOptions<'_>, cwd: Option<
         }
     }
 
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
     if let Some(existing) = store.load(name)? {
         if session_is_alive(&existing) {
             anyhow::bail!("Session '{}' already exists and is active", name);
@@ -369,7 +369,7 @@ pub fn create_with_options_and_cwd(opts: &SessionCreateOptions<'_>, cwd: Option<
 }
 
 pub fn list() -> Result<()> {
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
     let sessions = store.list()?;
     if sessions.is_empty() {
         println!("No active sessions");
@@ -402,9 +402,9 @@ pub fn list() -> Result<()> {
 }
 
 pub fn attach(name: &str) -> Result<()> {
-    SessionStore::validate_name(name)?;
+    FragmentStore::validate_name(name)?;
 
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
     let meta = match store.load(name)? {
         Some(m) => m,
         None => {
@@ -446,9 +446,9 @@ pub fn attach(name: &str) -> Result<()> {
 }
 
 fn terminate_session(name: &str, remove_metadata: bool) -> Result<()> {
-    SessionStore::validate_name(name)?;
+    FragmentStore::validate_name(name)?;
 
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
     let meta = match store.load(name)? {
         Some(m) => m,
         None => {
@@ -458,7 +458,7 @@ fn terminate_session(name: &str, remove_metadata: bool) -> Result<()> {
 
     // Mark stop_requested on disk before signaling so auto-restart supervision
     // cannot respawn the session if the daemon observes exit before cleanup.
-    let _ = SessionStore::mark_stop_requested(name);
+    let _ = FragmentStore::mark_stop_requested(name);
 
     // First signal the daemon if active
     if let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&meta.socket) {
@@ -503,6 +503,12 @@ fn terminate_session(name: &str, remove_metadata: bool) -> Result<()> {
     if relay_sock.exists() {
         let _ = std::fs::remove_file(&relay_sock);
     }
+    if let Some(legacy) = store.legacy_dir() {
+        let legacy_sock = crate::daemon::relay::relay_socket_path(legacy, name);
+        if legacy_sock.exists() {
+            let _ = std::fs::remove_file(&legacy_sock);
+        }
+    }
 
     Ok(())
 }
@@ -517,9 +523,9 @@ pub fn stop_keep_metadata(name: &str) -> Result<()> {
 }
 
 pub fn pause(name: &str) -> Result<()> {
-    SessionStore::validate_name(name)?;
+    FragmentStore::validate_name(name)?;
 
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
     let meta = match store.load(name)? {
         Some(m) => m,
         None => anyhow::bail!("Session '{}' not found", name),
@@ -544,9 +550,9 @@ pub fn pause(name: &str) -> Result<()> {
 }
 
 pub fn unpause(name: &str) -> Result<()> {
-    SessionStore::validate_name(name)?;
+    FragmentStore::validate_name(name)?;
 
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
     let meta = match store.load(name)? {
         Some(m) => m,
         None => anyhow::bail!("Session '{}' not found", name),
@@ -596,9 +602,9 @@ pub fn checkpoint(
     parent: Option<&std::path::Path>,
     tree: bool,
 ) -> Result<()> {
-    SessionStore::validate_name(name)?;
+    FragmentStore::validate_name(name)?;
 
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
     let meta = match store.load(name)? {
         Some(m) => m,
         None => anyhow::bail!("Session '{}' not found", name),
@@ -760,10 +766,10 @@ pub fn restore(
     preserve_pid: Option<i32>,
     tree: bool,
 ) -> Result<()> {
-    SessionStore::validate_name(name)?;
+    FragmentStore::validate_name(name)?;
 
     let paths = crate::config::PhantomPaths::new();
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
     let meta_opt = store.load(name)?;
 
     let ckpt_dir = meta_opt
@@ -857,10 +863,10 @@ pub fn restore(
 }
 
 pub fn compact(name: &str) -> Result<()> {
-    SessionStore::validate_name(name)?;
+    FragmentStore::validate_name(name)?;
 
     let paths = crate::config::PhantomPaths::new();
-    let store = SessionStore::new();
+    let store = FragmentStore::new();
     let meta_opt = store.load(name)?;
     let ckpt_dir = meta_opt
         .as_ref()

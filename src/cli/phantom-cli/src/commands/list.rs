@@ -1,5 +1,5 @@
 use crate::commands::CommandContext;
-use crate::fragment_registry::{FragmentRegistry, FragmentStatus};
+use crate::session::{SessionState, session_is_alive};
 use crate::ui::{dimmed, print_divider_full, print_header};
 use colored::*;
 
@@ -9,46 +9,36 @@ pub struct ListArgs {
     #[arg(short, long)]
     pub all: bool,
 
-    /// Validate all running fragments and update timestamps
+    /// Validate all fragments and reap dead records
     #[arg(long)]
     pub validate: bool,
 }
 
 pub fn exec(ctx: CommandContext, args: ListArgs) -> anyhow::Result<()> {
-    let CommandContext { registry, .. } = ctx;
-    print_header("Fragment Registry");
+    let CommandContext { store, .. } = ctx;
+    print_header("Fragment Store");
     print_divider_full();
 
-    // Auto-prune stale fragments before displaying
-    let pruned = registry.prune_stale()?;
-    if !pruned.is_empty() {
-        println!(
-            "{} Auto-pruned {} stale fragment(s): {}",
-            "[PRUNE]".yellow().bold(),
-            pruned.len(),
-            pruned.join(", ")
-        );
-        println!();
-    }
-
-    // Handle --validate flag (extra validation with timestamp update)
     if args.validate {
-        let validated = registry.validate_all()?;
+        let live = store.list()?;
         println!(
-            "{} Validated {} running fragment(s)",
+            "{} Validated {} live fragment(s)",
             "[VALIDATE]".blue().bold(),
-            validated
+            live.len()
         );
         println!();
     }
 
-    let fragments = if args.all {
-        registry.list()
+    let all_fragments = store.list_all()?;
+    let fragments: Vec<_> = if args.all {
+        all_fragments.clone()
     } else {
-        registry.list_by_status(FragmentStatus::Running)
+        all_fragments
+            .iter()
+            .filter(|f| session_is_alive(f))
+            .cloned()
+            .collect()
     };
-
-    let stale_fragments = registry.get_stale_fragments();
 
     if fragments.is_empty() {
         dimmed("No fragments found");
@@ -56,60 +46,63 @@ pub fn exec(ctx: CommandContext, args: ListArgs) -> anyhow::Result<()> {
     }
 
     println!(
-        "{:<20} {:<10} {:<10} {:<12} {:<10} {:<15} {:<12}",
+        "{:<20} {:<10} {:<13} {:<16} {:<12} {:<8}",
         "NAME".bold(),
         "PID".bold(),
-        "STATUS".bold(),
+        "STATE".bold(),
+        "IMAGE".bold(),
         "PROFILE".bold(),
-        "MEMORY".bold(),
-        "MODE".bold(),
-        "STALE".bold()
+        "ALIVE".bold()
     );
     print_divider_full();
 
-    for fragment in fragments {
-        let status_colored = match fragment.status {
-            FragmentStatus::Running => "Running".green(),
-            FragmentStatus::Stopped => "Stopped".yellow(),
-            FragmentStatus::Failed => "Failed".red(),
+    for fragment in &fragments {
+        let alive = session_is_alive(fragment);
+        let state_colored = match fragment.state {
+            SessionState::Running => "running".green(),
+            SessionState::Detached => "detached".green(),
+            SessionState::Frozen => "frozen".cyan(),
+            SessionState::Checkpointed => "checkpointed".blue(),
+            SessionState::Dead => "stopped".yellow(),
         };
 
-        let pid_str = fragment.pid.map_or("N/A".to_string(), |p| p.to_string());
-
-        // Check if this fragment is stale (running status but dead PID)
-        let is_stale = fragment.status == FragmentStatus::Running
-            && fragment.pid.is_some()
-            && !FragmentRegistry::validate_pid(fragment.pid.unwrap());
-
-        let stale_indicator = if is_stale {
-            "YES".red().bold()
+        let pid_str = if fragment.command_pid > 0 {
+            fragment.command_pid.to_string()
         } else {
-            "-".dimmed()
+            "N/A".to_string()
+        };
+        let image_str = if fragment.image.is_empty() {
+            "-"
+        } else {
+            fragment.image.as_str()
+        };
+        let profile_str = fragment.profile.as_deref().unwrap_or("sandbox");
+        let alive_str = if alive {
+            "yes".green()
+        } else {
+            "no".dimmed()
         };
 
         println!(
-            "{:<20} {:<10} {:<10} {:<12} {:<10} {:<15} {:<12}",
+            "{:<20} {:<10} {:<13} {:<16} {:<12} {:<8}",
             fragment.name.cyan(),
             pid_str,
-            status_colored,
-            fragment.profile,
-            format!("{} KB", fragment.memory_kb),
-            fragment.mode,
-            stale_indicator
+            state_colored,
+            image_str,
+            profile_str,
+            alive_str
         );
     }
 
     println!();
-    let total = registry.list().len();
-    let running = registry.list_by_status(FragmentStatus::Running).len();
-    let stale_count = stale_fragments.len();
+    let total = all_fragments.len();
+    let running = all_fragments.iter().filter(|f| session_is_alive(f)).count();
 
     println!(
-        "{} {} total, {} running, {} stale",
+        "{} {} total, {} running",
         "Summary:".dimmed(),
         total,
-        running,
-        stale_count
+        running
     );
 
     Ok(())

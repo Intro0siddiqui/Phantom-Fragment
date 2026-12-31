@@ -15,7 +15,7 @@ mod tests {
         attach_session, exec_in_daemon, is_safe_command, ping_daemon, read_message,
         read_message_with_fds, write_message,
     };
-    use crate::session::{SessionState, SessionStore};
+    use crate::session::{SessionState, FragmentStore};
     use execution_rs::HardwareProfile;
     use std::os::unix::io::FromRawFd;
 
@@ -1927,7 +1927,7 @@ mod tests {
         wait_for_socket(&socket_path, 1000).expect("Socket should be available");
 
         let session_name = format!("test_detach_{}", std::process::id());
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
 
         let request = ExecRequest {
             command: "/bin/sh".to_string(),
@@ -1947,7 +1947,7 @@ mod tests {
         assert!(cmd_pid > 0);
 
         // Verify the command is still alive and record says Detached
-        let meta = SessionStore::load_meta(&session_name)
+        let meta = FragmentStore::load_meta(&session_name)
             .expect("load_meta failed")
             .expect("session metadata missing");
         assert_eq!(meta.state, SessionState::Detached);
@@ -1967,7 +1967,7 @@ mod tests {
         let _relay_stream = unsafe { UnixStream::from_raw_fd(fds[0]) };
 
         // Verify record is now Running (attached)
-        let meta_after = SessionStore::load_meta(&session_name).unwrap().unwrap();
+        let meta_after = FragmentStore::load_meta(&session_name).unwrap().unwrap();
         assert_eq!(meta_after.state, SessionState::Running);
 
         // Cleanup
@@ -1978,7 +1978,7 @@ mod tests {
             nix::sys::signal::Signal::SIGKILL,
         );
         shutdown_daemon(&socket_path, handle);
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
     }
 
     #[test]
@@ -2004,7 +2004,7 @@ mod tests {
         wait_for_socket(&socket_path, 1000).expect("Socket should be available");
 
         let session_name = format!("test_output_{}", std::process::id());
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
 
         let request = ExecRequest {
             command: "/bin/sh".to_string(),
@@ -2057,7 +2057,7 @@ mod tests {
             nix::sys::signal::Signal::SIGKILL,
         );
         shutdown_daemon(&socket_path, handle);
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
     }
 
     #[test]
@@ -2079,7 +2079,7 @@ mod tests {
         wait_for_socket(&socket_path, 1000).expect("Socket should be available");
 
         let session_name = format!("test_busy_{}", std::process::id());
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
 
         let request = ExecRequest {
             command: "/bin/sh".to_string(),
@@ -2120,7 +2120,7 @@ mod tests {
 
         // Verify first client is still connected and alive
         drop(client2);
-        let meta = SessionStore::load_meta(&session_name).unwrap().unwrap();
+        let meta = FragmentStore::load_meta(&session_name).unwrap().unwrap();
         assert_eq!(meta.state, SessionState::Running);
 
         // Cleanup
@@ -2131,7 +2131,7 @@ mod tests {
             nix::sys::signal::Signal::SIGKILL,
         );
         shutdown_daemon(&socket_path, handle);
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
     }
 
     #[test]
@@ -2153,7 +2153,7 @@ mod tests {
         wait_for_socket(&socket_path, 1000).expect("Socket should be available");
 
         let session_name = format!("test_reap_{}", std::process::id());
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
 
         let request = ExecRequest {
             command: "/bin/sh".to_string(),
@@ -2172,7 +2172,7 @@ mod tests {
         thread::sleep(Duration::from_millis(300));
 
         // Calling list removes dead records
-        let store = SessionStore::new();
+        let store = FragmentStore::new();
         let _ = store.list().expect("list failed");
 
         // Verify the record was reaped (deleted)
@@ -2230,7 +2230,7 @@ mod tests {
         wait_for_socket(&socket_path, 1000).expect("Socket should be available");
 
         let session_name = format!("test_freeze_{}", std::process::id());
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
 
         let request = ExecRequest {
             command: "/bin/sh".to_string(),
@@ -2272,7 +2272,7 @@ mod tests {
             nix::sys::signal::Signal::SIGKILL,
         );
         shutdown_daemon(&socket_path, handle);
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
         let _ = cgroup.destroy();
     }
 
@@ -2295,7 +2295,7 @@ mod tests {
         wait_for_socket(&socket_path, 1000).expect("Socket should be available");
 
         let session_name = format!("test_kill_{}", std::process::id());
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
 
         let request = ExecRequest {
             command: "/bin/sh".to_string(),
@@ -2313,7 +2313,7 @@ mod tests {
         let cmd_pid = resp.pid;
         assert!(cmd_pid > 0);
 
-        let meta = SessionStore::load_meta(&session_name)
+        let meta = FragmentStore::load_meta(&session_name)
             .expect("load_meta failed")
             .expect("session metadata missing");
         assert_eq!(meta.state, SessionState::Detached);
@@ -2333,7 +2333,7 @@ mod tests {
         assert!(!health_rs::is_process_alive(cmd_pid));
 
         shutdown_daemon(&socket_path, handle);
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
     }
 
     #[test]
@@ -2361,7 +2361,7 @@ read dummy
         wait_for_socket(&socket_path, 1000).expect("Socket should be available");
 
         let session_name = format!("test_pause_attached_{}", std::process::id());
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
 
         let request = ExecRequest {
             command: "/bin/sh".to_string(),
@@ -2410,7 +2410,7 @@ read dummy
         crate::commands::session::kill(&session_name).ok();
         let _ = client_thread.join();
         shutdown_daemon(&socket_path, handle);
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
     }
 
     #[test]
@@ -2438,7 +2438,7 @@ read dummy
         wait_for_socket(&socket_path, 1000).expect("Socket should be available");
 
         let session_name = format!("test_unpause_{}", std::process::id());
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
 
         let request = ExecRequest {
             command: "/bin/sh".to_string(),
@@ -2470,7 +2470,7 @@ read dummy
 
         crate::commands::session::kill(&session_name).ok();
         shutdown_daemon(&socket_path, handle);
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
     }
 
     #[test]
@@ -2507,7 +2507,7 @@ read dummy
         let mut pids = Vec::new();
 
         for sname in &session_names {
-            let _ = SessionStore::delete_session(sname);
+            let _ = FragmentStore::delete_session(sname);
             let req = ExecRequest {
                 command: "/bin/sh".to_string(),
                 args: vec!["/bin/sleep_multi".to_string()],
@@ -2527,7 +2527,7 @@ read dummy
 
         // Verify all 4 sessions are recorded and Detached
         for sname in &session_names {
-            let meta = SessionStore::load_meta(sname).unwrap().unwrap();
+            let meta = FragmentStore::load_meta(sname).unwrap().unwrap();
             assert_eq!(meta.state, SessionState::Detached);
         }
 
@@ -2543,10 +2543,10 @@ read dummy
         let relay_stream = unsafe { UnixStream::from_raw_fd(fds[0]) };
 
         // Session 1 is Running, others remain Detached
-        let meta1 = SessionStore::load_meta(&session_names[0]).unwrap().unwrap();
+        let meta1 = FragmentStore::load_meta(&session_names[0]).unwrap().unwrap();
         assert_eq!(meta1.state, SessionState::Running);
         for sname in &session_names[1..] {
-            let meta = SessionStore::load_meta(sname).unwrap().unwrap();
+            let meta = FragmentStore::load_meta(sname).unwrap().unwrap();
             assert_eq!(meta.state, SessionState::Detached);
         }
 
@@ -2564,7 +2564,7 @@ read dummy
                 thread::sleep(Duration::from_millis(20));
             }
             assert!(!health_rs::is_process_alive(pid));
-            let _ = SessionStore::delete_session(sname);
+            let _ = FragmentStore::delete_session(sname);
         }
 
         shutdown_daemon(&socket_path, handle);
@@ -2647,9 +2647,9 @@ read dummy
         crate::commands::session::kill(&s1).ok();
         crate::commands::session::kill(&s2).ok();
         shutdown_daemon(&socket_path, handle);
-        let _ = SessionStore::delete_session(&s1);
-        let _ = SessionStore::delete_session(&s2);
-        let _ = SessionStore::delete_session(&s3);
+        let _ = FragmentStore::delete_session(&s1);
+        let _ = FragmentStore::delete_session(&s2);
+        let _ = FragmentStore::delete_session(&s3);
     }
 
     #[test]
@@ -2793,7 +2793,7 @@ read dummy
         drop(stream);
         for sname in &session_names {
             crate::commands::session::kill(sname).ok();
-            let _ = SessionStore::delete_session(sname);
+            let _ = FragmentStore::delete_session(sname);
         }
 
         shutdown_daemon(&socket_path, handle);
@@ -2823,7 +2823,7 @@ while true; do echo tick; sleep 0.1; done
         wait_for_socket(&socket_path, 1000).expect("Socket should be available");
 
         let session_name = format!("test_delegated_{}", std::process::id());
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
 
         let request = ExecRequest {
             command: "/bin/sh".to_string(),
@@ -2841,7 +2841,7 @@ while true; do echo tick; sleep 0.1; done
 
         match crate::daemon::freeze_session(&socket_path, &session_name) {
             Ok(()) => {
-                let meta = SessionStore::load_meta(&session_name).unwrap().unwrap();
+                let meta = FragmentStore::load_meta(&session_name).unwrap().unwrap();
                 assert_eq!(meta.state, SessionState::Frozen);
 
                 let cgroup_name = format!(
@@ -2864,7 +2864,7 @@ while true; do echo tick; sleep 0.1; done
 
                 crate::daemon::unfreeze_session(&socket_path, &session_name)
                     .expect("unfreeze failed");
-                let meta_thawed = SessionStore::load_meta(&session_name).unwrap().unwrap();
+                let meta_thawed = FragmentStore::load_meta(&session_name).unwrap().unwrap();
                 assert_eq!(meta_thawed.state, SessionState::Detached);
                 assert!(
                     !cgroup.is_frozen().unwrap_or(true),
@@ -2881,7 +2881,7 @@ while true; do echo tick; sleep 0.1; done
             nix::sys::signal::Signal::SIGKILL,
         );
         shutdown_daemon(&socket_path, handle);
-        let _ = SessionStore::delete_session(&session_name);
+        let _ = FragmentStore::delete_session(&session_name);
     }
 
     #[test]
@@ -2928,7 +2928,7 @@ read dummy
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.pool_dir);
                 for s in &self.sessions {
-                    let _ = SessionStore::delete_session(s);
+                    let _ = FragmentStore::delete_session(s);
                 }
             }
         }
@@ -2977,7 +2977,7 @@ read dummy
         )
         .expect("session 2 create must succeed on same slot");
 
-        let store = SessionStore::new();
+        let store = FragmentStore::new();
         let list = store.list().expect("list failed");
         let names: Vec<String> = list.into_iter().map(|s| s.name).collect();
         assert!(names.contains(&s1), "s1 must be in session list");
@@ -3074,9 +3074,9 @@ read dummy
         // Cleanup
         shutdown_daemon(&socket_path, handle);
         let _ = fs::remove_dir_all(&pool_dir);
-        let _ = SessionStore::delete_session(&s1);
-        let _ = SessionStore::delete_session(&s2);
-        let _ = SessionStore::delete_session(&s3);
+        let _ = FragmentStore::delete_session(&s1);
+        let _ = FragmentStore::delete_session(&s2);
+        let _ = FragmentStore::delete_session(&s3);
     }
 
     #[test]
@@ -3132,7 +3132,7 @@ read dummy
             fn drop(&mut self) {
                 let _ = fs::remove_dir_all(&self.pool_dir);
                 for s in &self.sessions {
-                    let _ = SessionStore::delete_session(s);
+                    let _ = FragmentStore::delete_session(s);
                 }
             }
         }
@@ -3208,7 +3208,7 @@ read dummy
         crate::commands::session::kill(&s2).ok();
         shutdown_daemon(&socket_path, handle);
         let _ = fs::remove_dir_all(&pool_dir);
-        let _ = SessionStore::delete_session(&s1);
-        let _ = SessionStore::delete_session(&s2);
+        let _ = FragmentStore::delete_session(&s1);
+        let _ = FragmentStore::delete_session(&s2);
     }
 }

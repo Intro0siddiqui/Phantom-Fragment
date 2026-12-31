@@ -32,17 +32,19 @@ pub enum DebugCommands {
 use crate::commands::CommandContext;
 
 pub fn exec(ctx: CommandContext, command: DebugCommands) -> Result<()> {
-    let CommandContext { registry, .. } = ctx;
+    let CommandContext { store, .. } = ctx;
     match command {
         DebugCommands::Attach { name, debugger } => {
-            let fragment = registry
-                .get(&name)
+            crate::session::FragmentStore::validate_name(&name)?;
+            let fragment = store
+                .load(&name)?
                 .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", name))?;
 
             print_header(&format!("Attaching debugger: {}", name));
             println!("  {} {}", "Debugger:".yellow(), debugger);
 
-            if let Some(pid) = fragment.pid {
+            if fragment.command_pid > 0 && crate::session::session_is_alive(&fragment) {
+                let pid = fragment.command_pid;
                 println!("  {} {}", "Target PID:".yellow(), pid);
                 println!();
                 println!("  {} Debug session started", "→".yellow());
@@ -60,15 +62,22 @@ pub fn exec(ctx: CommandContext, command: DebugCommands) -> Result<()> {
             duration,
             profile_type,
         } => {
-            let fragment = registry
-                .get(&name)
+            crate::session::FragmentStore::validate_name(&name)?;
+            let fragment = store
+                .load(&name)?
                 .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", name))?;
 
             print_header(&format!("Profiling fragment: {}", name));
             println!("  {} {}", "Profile type:".yellow(), profile_type);
             println!("  {} {}", "Duration:".yellow(), duration);
 
-            if let Some(pid) = fragment.pid {
+            if fragment.command_pid > 0 && crate::session::session_is_alive(&fragment) {
+                let pid = fragment.command_pid;
+                let mem_mb = fragment
+                    .launch_spec
+                    .as_ref()
+                    .and_then(|s| s.memory_mb)
+                    .unwrap_or(0);
                 println!("  {} {}", "Target PID:".yellow(), pid);
                 println!();
                 println!("  {} Profiling for {}...", "→".yellow(), duration);
@@ -77,9 +86,7 @@ pub fn exec(ctx: CommandContext, command: DebugCommands) -> Result<()> {
 
                 println!();
                 println!("{} {}", "→".yellow(), "Profile Summary:".yellow());
-                println!("  CPU: 15% average");
-                println!("  Memory: {} KB", fragment.memory_kb);
-                println!("  Syscalls: 1,234 total");
+                println!("  Memory limit: {} MiB", mem_mb);
                 println!();
                 println!("{} Profiling complete", "✓".green().bold());
             } else {

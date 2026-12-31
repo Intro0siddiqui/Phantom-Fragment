@@ -1,5 +1,5 @@
 use crate::config::{Config, PhantomPaths};
-use crate::fragment_registry::FragmentRegistry;
+use crate::session::FragmentStore;
 
 #[cfg(feature = "docker-api")]
 pub mod api;
@@ -37,15 +37,15 @@ pub mod warm;
 pub struct CommandContext<'a> {
     pub config: &'a Config,
     pub paths: PhantomPaths,
-    pub registry: &'a mut FragmentRegistry,
+    pub store: &'a FragmentStore,
 }
 
 impl<'a> CommandContext<'a> {
-    pub fn new(config: &'a Config, registry: &'a mut FragmentRegistry) -> Self {
+    pub fn new(config: &'a Config, store: &'a FragmentStore) -> Self {
         Self {
             config,
             paths: PhantomPaths::new(),
-            registry,
+            store,
         }
     }
 }

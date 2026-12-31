@@ -2,6 +2,7 @@ use anyhow::Result;
 use colored::*;
 
 use crate::commands::CommandContext;
+use crate::session::{FragmentStore, session_is_alive};
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct InspectArgs {
@@ -16,20 +17,41 @@ pub struct InspectArgs {
 }
 
 pub fn exec(ctx: CommandContext, args: InspectArgs) -> Result<()> {
-    let CommandContext { registry, .. } = ctx;
-    let fragment = registry
-        .get(&args.name)
-        .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", args.name))?
-        .clone();
+    let CommandContext { store, .. } = ctx;
+    FragmentStore::validate_name(&args.name)?;
+
+    let fragment = store
+        .load(&args.name)?
+        .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", args.name))?;
+
+    let alive = session_is_alive(&fragment);
+    let profile = fragment.profile.as_deref().unwrap_or("sandbox");
+    let memory_mb = fragment.launch_spec.as_ref().and_then(|s| s.memory_mb);
+    let cpu_count = fragment.launch_spec.as_ref().and_then(|s| s.cpu_count);
+    let network_mode = fragment
+        .launch_spec
+        .as_ref()
+        .and_then(|s| s.network.as_deref());
 
     let inspect_data = serde_json::json!({
         "name": fragment.name,
-        "profile": fragment.profile,
-        "pid": fragment.pid,
-        "status": format!("{:?}", fragment.status),
-        "mode": fragment.mode,
-        "memory_kb": fragment.memory_kb,
-        "components": fragment.components,
+        "image": fragment.image,
+        "profile": profile,
+        "state": fragment.state.to_string(),
+        "alive": alive,
+        "command_pid": fragment.command_pid,
+        "daemon_pid": fragment.daemon_pid,
+        "socket": fragment.socket,
+        "pty": fragment.pty,
+        "memory_mb": memory_mb,
+        "cpu_count": cpu_count,
+        "network": network_mode,
+        "volumes": fragment.volumes,
+        "ports": fragment.ports,
+        "cap_add": fragment.cap_add,
+        "restart_policy": format!("{:?}", fragment.restart_policy),
+        "restart_count": fragment.restart_count,
+        "exit_code": fragment.exit_code,
         "created_at": fragment.created_at,
         "created_at_human": format_unix_timestamp(fragment.created_at),
     });
@@ -38,25 +60,27 @@ pub fn exec(ctx: CommandContext, args: InspectArgs) -> Result<()> {
         Some("config") => {
             let config_json = serde_json::to_string_pretty(&serde_json::json!({
                 "name": fragment.name,
-                "profile": fragment.profile,
-                "mode": fragment.mode,
-                "memory_kb": fragment.memory_kb,
+                "image": fragment.image,
+                "profile": profile,
+                "memory_mb": memory_mb,
+                "cpu_count": cpu_count,
+                "cap_add": fragment.cap_add,
+                "launch_spec": fragment.launch_spec,
             }))?;
             println!("{}", config_json);
         }
         Some("network") => {
             let network_json = serde_json::to_string_pretty(&serde_json::json!({
                 "name": fragment.name,
-                "network_access": fragment.components.contains(&"TcpStack".to_string()),
-                "dns": fragment.components.contains(&"DnsResolver".to_string()),
+                "network": network_mode.unwrap_or("default"),
+                "ports": fragment.ports,
             }))?;
             println!("{}", network_json);
         }
         Some("mounts") => {
             let mounts_json = serde_json::to_string_pretty(&serde_json::json!({
                 "name": fragment.name,
-                "binds": [],
-                "volumes": [],
+                "volumes": fragment.volumes,
             }))?;
             println!("{}", mounts_json);
         }
@@ -69,12 +93,29 @@ pub fn exec(ctx: CommandContext, args: InspectArgs) -> Result<()> {
                 println!("{}", "Fragment Details".cyan().bold());
                 println!("{}", "─".repeat(60).dimmed());
                 println!("  {:<15} {}", "Name:".yellow(), fragment.name.cyan());
-                println!("  {:<15} {}", "Profile:".yellow(), fragment.profile);
-                println!("  {:<15} {:?}", "Status:".yellow(), fragment.status);
-                println!("  {:<15} {:?}", "Mode:".yellow(), fragment.mode);
-                println!("  {:<15} {:?}", "PID:".yellow(), fragment.pid);
-                println!("  {:<15} {} KB", "Memory:".yellow(), fragment.memory_kb);
-                println!("  {:<15} {:?}", "Components:".yellow(), fragment.components);
+                if !fragment.image.is_empty() {
+                    println!("  {:<15} {}", "Image:".yellow(), fragment.image);
+                }
+                println!("  {:<15} {}", "Profile:".yellow(), profile);
+                println!("  {:<15} {} (alive: {})", "State:".yellow(), fragment.state, alive);
+                if fragment.command_pid > 0 {
+                    println!("  {:<15} {}", "Command PID:".yellow(), fragment.command_pid);
+                }
+                if fragment.daemon_pid > 0 {
+                    println!("  {:<15} {}", "Daemon PID:".yellow(), fragment.daemon_pid);
+                }
+                if let Some(mb) = memory_mb {
+                    println!("  {:<15} {} MiB", "Memory Limit:".yellow(), mb);
+                }
+                if let Some(cpus) = cpu_count {
+                    println!("  {:<15} {}", "CPU Limit:".yellow(), cpus);
+                }
+                if !fragment.volumes.is_empty() {
+                    println!("  {:<15} {:?}", "Volumes:".yellow(), fragment.volumes);
+                }
+                if !fragment.ports.is_empty() {
+                    println!("  {:<15} {:?}", "Ports:".yellow(), fragment.ports);
+                }
             }
         }
     }

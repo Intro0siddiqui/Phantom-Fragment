@@ -20,7 +20,7 @@ use std::time::Duration;
 
 use super::pty::PtySession;
 use super::warm::{Message, MessageType, RingBuffer, ping_daemon, read_message, write_message};
-use crate::session::SessionStore;
+use crate::session::FragmentStore;
 
 /// Socket path for a restored session's PTY relay.
 pub fn relay_socket_path(sessions_dir: &Path, name: &str) -> PathBuf {
@@ -319,7 +319,7 @@ fn serve_relay(
         });
     }
 
-    // Waiter thread: reaps restored process, updates SessionStore, unlinks socket.
+    // Waiter thread: reaps restored process, updates FragmentStore, unlinks socket.
     {
         let st = Arc::clone(&state);
         let run = Arc::clone(&running);
@@ -339,7 +339,7 @@ fn serve_relay(
                 guard.exit_code = Some(code);
                 guard.client_tx = None;
             }
-            if let Err(err) = SessionStore::set_dead(&sname, code) {
+            if let Err(err) = FragmentStore::set_dead(&sname, code) {
                 log::warn!("relay: failed to mark session '{sname}' dead (exit {code}): {err:#}");
             }
             let _ = std::fs::remove_file(&sock);

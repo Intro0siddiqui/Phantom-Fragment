@@ -365,7 +365,7 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
             let mut active_names: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
 
-            let store = crate::session::SessionStore::new();
+            let store = crate::session::FragmentStore::new();
             let sessions = store.list()?;
             for meta in sessions {
                 if !matches!(meta.state, crate::session::SessionState::Dead) {

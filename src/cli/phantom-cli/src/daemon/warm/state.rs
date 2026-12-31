@@ -563,7 +563,7 @@ impl DaemonState {
                         } else {
                             log::info!("Session '{}' idle frozen after {}s", session.name, secs);
                             session.is_frozen = true;
-                            let _ = SessionStore::update_state(&session.name, SessionState::Frozen);
+                            let _ = FragmentStore::update_state(&session.name, SessionState::Frozen);
                         }
                     }
                     Err(e) => {
@@ -606,13 +606,13 @@ impl WarmDaemon {
             })?;
         }
 
-        // Reconcile before binding: SessionStore::list() pings each session's
+        // Reconcile before binding: FragmentStore::list() pings each session's
         // socket, which would deadlock against our own bound-but-unaccepted listener.
-        let store = SessionStore::new();
+        let store = FragmentStore::new();
         if let Ok(sessions) = store.list() {
             for s in sessions {
                 if s.socket == config.socket_path {
-                    let _ = SessionStore::delete_session(&s.name);
+                    let _ = FragmentStore::delete_session(&s.name);
                     // The session's layer is unreachable now: nothing can attach
                     // to a session this daemon just dropped.
                     crate::layer::remove(&crate::layer::session_layer_dir(

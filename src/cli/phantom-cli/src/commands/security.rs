@@ -53,32 +53,38 @@ pub enum SecurityCommands {
 use crate::commands::CommandContext;
 
 pub async fn exec(ctx: CommandContext<'_>, command: SecurityCommands) -> Result<()> {
-    let CommandContext { registry, .. } = ctx;
+    let CommandContext { store, .. } = ctx;
 
     match command {
         SecurityCommands::Audit {
             name,
             comprehensive,
         } => {
-            let fragment = registry
-                .get(&name)
+            crate::session::FragmentStore::validate_name(&name)?;
+            let fragment = store
+                .load(&name)?
                 .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", name))?;
 
             print_header(&format!("Security Audit: {}", name));
 
             let mut score = 100;
             let mut issues: Vec<String> = Vec::new();
+            let profile = fragment.profile.as_deref().unwrap_or("sandbox");
 
-            if fragment.components.contains(&"TcpStack".to_string()) {
-                issues.push("Network access enabled".to_string());
+            if !fragment.ports.is_empty() {
+                issues.push(format!("Published ports enabled ({:?})", fragment.ports));
                 score -= 10;
             }
-            if fragment.components.contains(&"FileIo".to_string()) {
-                issues.push("File I/O enabled".to_string());
+            if !fragment.cap_add.is_empty() {
+                issues.push(format!("Extra capabilities granted ({:?})", fragment.cap_add));
+                score -= 15;
+            }
+            if !fragment.volumes.is_empty() {
+                issues.push(format!("Host/volume mounts attached ({})", fragment.volumes.len()));
                 score -= 5;
             }
-            if comprehensive && fragment.mode != "Hardened" {
-                issues.push("Consider hardened mode for sensitive workloads".to_string());
+            if comprehensive && profile != "hardened" {
+                issues.push("Consider hardened profile for sensitive workloads".to_string());
                 score -= 10;
             }
 

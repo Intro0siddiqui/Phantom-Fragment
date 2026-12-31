@@ -9,7 +9,6 @@ mod daemon;
 mod device_spec;
 mod engine;
 mod fragment_pool;
-mod fragment_registry;
 #[deny(unsafe_code)]
 mod healthcheck;
 mod io_utils;
@@ -23,7 +22,7 @@ mod ui;
 mod volume_spec;
 
 use commands::CommandContext;
-use fragment_registry::FragmentRegistry;
+use session::FragmentStore;
 
 /// Initialize logging for the application
 fn init_logging() {
@@ -218,13 +217,13 @@ fn block_on<F: std::future::Future>(fut: F) -> anyhow::Result<F::Output> {
     Ok(rt.block_on(fut))
 }
 
-fn load_config_and_registry() -> anyhow::Result<(config::Config, FragmentRegistry)> {
+fn load_config_and_store() -> (config::Config, FragmentStore) {
     let app_config = config::Config::load().unwrap_or_else(|e| {
         eprintln!("Warning: Failed to load config: {}", e);
         config::Config::default()
     });
-    let registry = FragmentRegistry::new()?;
-    Ok((app_config, registry))
+    let store = FragmentStore::new();
+    (app_config, store)
 }
 
 fn main() -> anyhow::Result<()> {
@@ -269,7 +268,7 @@ fn main() -> anyhow::Result<()> {
 fn run_cli() -> anyhow::Result<()> {
     let cli = Cli::parse();
 
-    // Commands that need neither Config nor FragmentRegistry.
+    // Commands that need neither Config nor FragmentStore.
     match cli.command {
         #[cfg(feature = "migrate")]
         Commands::Migrate(args) => return phantom_migrate::run(args),
@@ -287,8 +286,8 @@ fn run_cli() -> anyhow::Result<()> {
         Commands::Load { input, tag } => return commands::images::load(&input, tag.as_deref()),
         Commands::Explain(args) => return commands::explain::exec(args),
         other => {
-            let (app_config, mut registry) = load_config_and_registry()?;
-            let ctx = CommandContext::new(&app_config, &mut registry);
+            let (app_config, store) = load_config_and_store();
+            let ctx = CommandContext::new(&app_config, &store);
 
             match other {
                 Commands::Create(args) => block_on(commands::create::exec(ctx, args))??,

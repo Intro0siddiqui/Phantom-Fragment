@@ -665,7 +665,7 @@ pub(super) fn mother_waiter_loop(
         }
         reap_mother(old_pid);
 
-        let disk_meta = SessionStore::load_meta(&session_name).ok().flatten();
+        let disk_meta = FragmentStore::load_meta(&session_name).ok().flatten();
         let effective_policy = disk_meta
             .as_ref()
             .map(|m| m.restart_policy)
@@ -720,7 +720,7 @@ pub(super) fn mother_waiter_loop(
 
         if !state.running.load(Ordering::SeqCst)
             || stop_flag.load(Ordering::SeqCst)
-            || SessionStore::load_meta(&session_name)
+            || FragmentStore::load_meta(&session_name)
                 .ok()
                 .flatten()
                 .is_none_or(|m| m.stop_requested)
@@ -815,7 +815,7 @@ pub(super) fn mother_waiter_loop(
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
-        let _ = SessionStore::record_restart(&session_name, new_cmd_pid, next_count, now);
+        let _ = FragmentStore::record_restart(&session_name, new_cmd_pid, next_count, now);
 
         let drain_state = Arc::clone(&state);
         let drain_name = session_name.clone();
@@ -858,14 +858,14 @@ pub(super) fn mother_waiter_loop(
         }
     }
 
-    let is_checkpointed = SessionStore::new()
+    let is_checkpointed = FragmentStore::new()
         .load(&session_name)
         .ok()
         .flatten()
         .map(|m| m.state == crate::session::SessionState::Checkpointed)
         .unwrap_or(false);
     if !is_checkpointed {
-        let _ = SessionStore::set_dead(&session_name, final_exit_code);
+        let _ = FragmentStore::set_dead(&session_name, final_exit_code);
     }
 
     // The command is gone, so is the reason to keep its writable layer.
@@ -889,7 +889,7 @@ pub(super) fn run_attached_client_relay(
     let (command_pid, already_exited) = {
         let mut session_guard = state.active_sessions.lock().unwrap();
         let Some(s) = session_guard.get_mut(session_name) else {
-            if let Ok(Some(meta)) = SessionStore::load_meta(session_name)
+            if let Ok(Some(meta)) = FragmentStore::load_meta(session_name)
                 && let Some(code) = meta.exit_code
             {
                 send_response(
@@ -947,7 +947,7 @@ pub(super) fn run_attached_client_relay(
                     session_guard.get(session_name).and_then(|s| s.exit_code)
                 }
                 .or_else(|| {
-                    SessionStore::load_meta(session_name)
+                    FragmentStore::load_meta(session_name)
                         .ok()
                         .flatten()
                         .and_then(|m| m.exit_code)
@@ -1064,7 +1064,7 @@ pub(super) fn run_attached_client_relay(
             session.exit_tx = None;
             session.last_detached = Some(Instant::now());
             if session.exit_code.is_none() {
-                let _ = SessionStore::update_state(session_name, SessionState::Detached);
+                let _ = FragmentStore::update_state(session_name, SessionState::Detached);
             }
         }
     }

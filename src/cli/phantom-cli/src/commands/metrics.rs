@@ -6,7 +6,7 @@ use std::sync::{
 };
 
 use crate::commands::CommandContext;
-use crate::fragment_registry::{FragmentRegistry, FragmentStatus};
+use crate::session::{FragmentStore, SessionState, session_is_alive};
 use crate::ui::{dimmed, print_divider_full, print_header};
 
 #[derive(clap::Args, Debug, Clone, Default)]
@@ -58,12 +58,11 @@ fn format_timestamp_simple(secs: u64) -> String {
 }
 
 /// Print fragment status breakdown
-fn print_status_breakdown(registry: &FragmentRegistry) {
-    let all = registry.list();
-    let running = registry.list_by_status(FragmentStatus::Running);
-    let stopped = registry.list_by_status(FragmentStatus::Stopped);
-    let failed = registry.list_by_status(FragmentStatus::Failed);
-    let stale = registry.get_stale_fragments();
+fn print_status_breakdown(store: &FragmentStore) {
+    let all = store.list_all().unwrap_or_default();
+    let running = all.iter().filter(|f| session_is_alive(f)).count();
+    let frozen = all.iter().filter(|f| f.state == SessionState::Frozen).count();
+    let stopped = all.len().saturating_sub(running);
 
     println!(
         "  {:<15} {}",
@@ -73,28 +72,23 @@ fn print_status_breakdown(registry: &FragmentRegistry) {
     println!(
         "  {:<15} {}",
         "Running:".dimmed(),
-        running.len().to_string().green()
+        running.to_string().green()
+    );
+    println!(
+        "  {:<15} {}",
+        "Frozen:".dimmed(),
+        frozen.to_string().cyan()
     );
     println!(
         "  {:<15} {}",
         "Stopped:".dimmed(),
-        stopped.len().to_string().yellow()
-    );
-    println!(
-        "  {:<15} {}",
-        "Failed:".dimmed(),
-        failed.len().to_string().red()
-    );
-    println!(
-        "  {:<15} {}",
-        "Stale:".dimmed(),
-        stale.len().to_string().red().bold()
+        stopped.to_string().yellow()
     );
 }
 
 /// Print detailed per-fragment metrics
-fn print_detailed_fragment_metrics(registry: &FragmentRegistry) {
-    let fragments = registry.list();
+fn print_detailed_fragment_metrics(store: &FragmentStore) {
+    let fragments = store.list_all().unwrap_or_default();
 
     if fragments.is_empty() {
         dimmed("  No fragments registered");
@@ -106,9 +100,9 @@ fn print_detailed_fragment_metrics(registry: &FragmentRegistry) {
     print_divider_full();
 
     println!(
-        "  {:<20} {:<10} {:<10} {:<12} {:<10} {:<10}",
+        "  {:<20} {:<12} {:<10} {:<12} {:<10} {:<10}",
         "NAME".bold(),
-        "STATUS".bold(),
+        "STATE".bold(),
         "PID".bold(),
         "MEMORY".bold(),
         "AGE".bold(),
@@ -117,23 +111,35 @@ fn print_detailed_fragment_metrics(registry: &FragmentRegistry) {
     print_divider_full();
 
     for fragment in fragments {
-        let status_str = match fragment.status {
-            FragmentStatus::Running => "Running".green(),
-            FragmentStatus::Stopped => "Stopped".yellow(),
-            FragmentStatus::Failed => "Failed".red(),
+        let status_str = match fragment.state {
+            SessionState::Running | SessionState::Detached => fragment.state.to_string().green(),
+            SessionState::Frozen => "frozen".cyan(),
+            SessionState::Checkpointed => "checkpointed".blue(),
+            SessionState::Dead => "stopped".yellow(),
         };
 
-        let pid_str = fragment.pid.map_or("N/A".to_string(), |p| p.to_string());
+        let pid_str = if fragment.command_pid > 0 {
+            fragment.command_pid.to_string()
+        } else {
+            "N/A".to_string()
+        };
+        let mem_kb = fragment
+            .launch_spec
+            .as_ref()
+            .and_then(|s| s.memory_mb)
+            .map(|mb| mb.saturating_mul(1024))
+            .unwrap_or(0);
         let age_str = format_timestamp_simple(fragment.created_at);
+        let profile = fragment.profile.as_deref().unwrap_or("sandbox");
 
         println!(
-            "  {:<20} {:<10} {:<10} {:<12} {:<10} {:<10}",
+            "  {:<20} {:<12} {:<10} {:<12} {:<10} {:<10}",
             fragment.name.cyan(),
             status_str,
             pid_str,
-            format!("{} KB", fragment.memory_kb),
+            format!("{} KB", mem_kb),
             age_str,
-            fragment.profile
+            profile
         );
     }
 }
@@ -163,19 +169,22 @@ fn exec_show(ctx: CommandContext, args: MetricsArgs) -> Result<()> {
     // Create metrics collector and ALWAYS update with actual registry data
     let collector = MetricsCollector::new();
 
-    // Update metrics with actual registry data from context
-    let CommandContext { registry, .. } = ctx;
-    let _running = registry.list_by_status(FragmentStatus::Running);
-    let total_memory_kb: u64 = registry.list().iter().map(|f| f.memory_kb).sum();
+    // Update metrics with actual fragment store data from context
+    let CommandContext { store, .. } = ctx;
+    let all = store.list_all().unwrap_or_default();
+    let running_count = all.iter().filter(|f| session_is_alive(f)).count();
+    let total_memory_kb: u64 = all
+        .iter()
+        .filter_map(|f| f.launch_spec.as_ref().and_then(|s| s.memory_mb))
+        .map(|mb| mb.saturating_mul(1024))
+        .sum();
 
-    collector.set_container_count(_running.len() as f64);
+    collector.set_container_count(running_count as f64);
     collector.set_memory_usage((total_memory_kb * 1024) as f64);
 
-    // If --with-registry flag is set, show detailed registry metrics
+    // If --with-registry flag is set, show detailed store metrics
     if args.with_registry {
-        // Need to create new context since ctx was moved
-        let registry = FragmentRegistry::new()?;
-        return print_registry_metrics_detailed(&registry, &args);
+        return print_registry_metrics_detailed(store, &args);
     }
 
     // Default behavior: show system metrics (with updated container count)
@@ -336,25 +345,20 @@ fn handle_metrics_connection(mut stream: std::net::TcpStream, format: &str) {
     let _ = stream.flush();
 }
 
-/// Print detailed registry metrics (separate function to avoid context move issue)
-fn print_registry_metrics_detailed(registry: &FragmentRegistry, args: &MetricsArgs) -> Result<()> {
-    print_header("Fragment Registry Metrics");
+/// Print detailed fragment store metrics
+fn print_registry_metrics_detailed(store: &FragmentStore, args: &MetricsArgs) -> Result<()> {
+    print_header("Fragment Store Metrics");
     print_divider_full();
 
-    // Get fragment counts by status
-    let all = registry.list();
-    let _running = registry.list_by_status(FragmentStatus::Running);
-    let _stopped = registry.list_by_status(FragmentStatus::Stopped);
-    let _failed = registry.list_by_status(FragmentStatus::Failed);
-    let _stale = registry.get_stale_fragments();
+    let all = store.list_all().unwrap_or_default();
+    let total_memory_kb: u64 = all
+        .iter()
+        .filter_map(|f| f.launch_spec.as_ref().and_then(|s| s.memory_mb))
+        .map(|mb| mb.saturating_mul(1024))
+        .sum();
 
-    // Calculate total memory usage
-    let total_memory_kb: u64 = all.iter().map(|f| f.memory_kb).sum();
+    print_status_breakdown(store);
 
-    // Print status breakdown
-    print_status_breakdown(registry);
-
-    // Print memory usage
     println!();
     println!(
         "  {:<15} {}",
@@ -362,9 +366,8 @@ fn print_registry_metrics_detailed(registry: &FragmentRegistry, args: &MetricsAr
         format_memory_size(total_memory_kb).cyan()
     );
 
-    // Print detailed per-fragment metrics if requested
     if args.detailed {
-        print_detailed_fragment_metrics(registry);
+        print_detailed_fragment_metrics(store);
     }
 
     Ok(())

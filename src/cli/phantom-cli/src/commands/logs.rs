@@ -4,7 +4,7 @@ use tokio_stream::StreamExt;
 
 use crate::commands::CommandContext;
 use crate::io_utils::{follow_file_from, get_log_path, strip_timestamp, tail_file};
-use crate::session::{SessionStore, session_is_alive};
+use crate::session::{FragmentStore, session_is_alive};
 
 #[derive(clap::Args, Clone, Debug)]
 pub struct LogsArgs {
@@ -26,7 +26,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: LogsArgs) -> Result<()> {
     let lines_to_show = args.tail.unwrap_or(50);
 
     if !log_path.exists() {
-        let store = SessionStore::new();
+        let store = FragmentStore::new();
         if let Some(meta) = store.load(&args.name)? {
             if !session_is_alive(&meta) {
                 anyhow::bail!(

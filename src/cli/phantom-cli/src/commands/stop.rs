@@ -1,5 +1,5 @@
 use crate::commands::CommandContext;
-use crate::fragment_registry::FragmentStatus;
+use crate::session::{FragmentStore, SessionState, session_is_alive};
 use crate::ui::print_header;
 use colored::*;
 use nix::errno::Errno;
@@ -97,6 +97,33 @@ pub(crate) fn send_validated_signal(
     }
 }
 
+/// Send a stop signal to a live fragment via its supervisor daemon socket when
+/// reachable, falling back to a PID-validated host signal.
+pub(crate) fn signal_fragment(
+    meta: &crate::session::SessionMeta,
+    force: bool,
+) -> anyhow::Result<()> {
+    let sig_num = if force { libc::SIGKILL } else { libc::SIGTERM };
+    if !meta.socket.as_os_str().is_empty()
+        && let Ok(mut stream) = std::os::unix::net::UnixStream::connect(&meta.socket)
+    {
+        let mut payload = vec![sig_num as u8];
+        payload.extend_from_slice(meta.name.as_bytes());
+        let msg = crate::daemon::Message::new(crate::daemon::MessageType::Signal, payload);
+        if crate::daemon::write_message(&mut stream, &msg).is_ok() {
+            return Ok(());
+        }
+    }
+
+    if meta.command_pid > 0 {
+        let ref_ts = meta.last_started_at.max(meta.created_at);
+        let sig = if force { Signal::SIGKILL } else { Signal::SIGTERM };
+        let _ = send_validated_signal(meta.command_pid, ref_ts, sig)?;
+    }
+
+    Ok(())
+}
+
 #[derive(clap::Args, Debug, Clone)]
 pub struct StopArgs {
     /// Fragment name
@@ -110,34 +137,45 @@ pub struct StopArgs {
 }
 
 pub fn exec(ctx: CommandContext<'_>, args: StopArgs) -> anyhow::Result<()> {
-    let CommandContext { registry, .. } = ctx;
-    let fragment = registry
-        .get(&args.name)
-        .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", args.name))?
-        .clone();
+    let CommandContext { store, .. } = ctx;
+    FragmentStore::validate_name(&args.name)?;
+
+    let fragment = store
+        .load(&args.name)?
+        .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", args.name))?;
 
     print_header(&format!("Stopping fragment: {}", args.name));
 
-    if fragment.status != FragmentStatus::Running {
+    if !session_is_alive(&fragment) {
         println!("  {} Fragment is not running", "Note:".yellow());
         return Ok(());
     }
 
-    if let Some(pid) = fragment.pid {
-        let ref_ts = fragment
-            .last_validated
-            .unwrap_or(fragment.created_at)
-            .max(fragment.created_at);
-        if args.force {
-            println!("  {} Force stop (SIGKILL) PID {}", "→".yellow(), pid);
-            let _ = send_validated_signal(pid, ref_ts, Signal::SIGKILL);
-        } else {
-            println!("  {} Sending SIGTERM to PID {}", "→".yellow(), pid);
-            let _ = send_validated_signal(pid, ref_ts, Signal::SIGTERM);
-        }
+    let _ = store.update(&args.name, |m| {
+        m.stop_requested = true;
+    });
+
+    if args.force {
+        println!(
+            "  {} Force stop (SIGKILL) PID {}",
+            "→".yellow(),
+            fragment.command_pid
+        );
+    } else {
+        println!(
+            "  {} Sending SIGTERM to PID {}",
+            "→".yellow(),
+            fragment.command_pid
+        );
     }
 
-    registry.update_status(&args.name, FragmentStatus::Stopped)?;
+    signal_fragment(&fragment, args.force)?;
+
+    let _ = store.update(&args.name, |m| {
+        m.state = SessionState::Dead;
+        m.stop_requested = true;
+    });
+
     println!(
         "{} Fragment stopped (timeout: {})",
         "✓".green().bold(),

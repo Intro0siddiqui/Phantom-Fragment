@@ -5,9 +5,8 @@ use std::path::PathBuf;
 use tokio_stream::StreamExt;
 
 use crate::commands::CommandContext;
-use crate::fragment_registry::FragmentRegistry;
 use crate::io_utils::{follow_file_from, get_log_path, tail_file};
-use crate::session::{SessionStore, session_is_alive};
+use crate::session::{FragmentStore, session_is_alive};
 use crate::ui::print_header;
 
 #[derive(clap::Args, Debug, Clone)]
@@ -65,113 +64,80 @@ async fn show_or_follow_log_file(log_path: PathBuf, follow: bool) -> Result<()> 
 }
 
 pub async fn exec(ctx: CommandContext<'_>, args: MonitorArgs) -> Result<()> {
-    let CommandContext {
-        registry, paths, ..
-    } = ctx;
+    let CommandContext { store, .. } = ctx;
+    FragmentStore::validate_name(&args.name)?;
 
     let show_metrics = args.metrics || (!args.metrics && !args.logs);
 
-    if let Some(fragment) = registry.get(&args.name).cloned() {
-        print_header(&format!("Monitoring fragment: {}", args.name));
+    let Some(meta) = store.load(&args.name)? else {
+        anyhow::bail!("Fragment '{}' not found", args.name);
+    };
 
-        if show_metrics {
-            let is_alive = fragment
-                .pid
-                .map(FragmentRegistry::validate_pid)
-                .unwrap_or(false);
-            let live_status = if is_alive {
-                "Running".green()
-            } else {
-                format!("{:?} (not running)", fragment.status).yellow()
-            };
+    print_header(&format!("Monitoring fragment: {}", args.name));
+    let alive = session_is_alive(&meta);
 
-            println!("{}:", "Metrics".yellow());
-            println!("  {:<20} {}", "Status:", live_status);
-            println!("  {:<20} {:?}", "PID:", fragment.pid);
-            if let Some(rss_kb) = fragment.pid.filter(|_| is_alive).and_then(read_process_rss_kb) {
-                println!(
-                    "  {:<20} {:.1} MB (limit: {} KB)",
-                    "Memory:",
-                    rss_kb as f64 / 1024.0,
-                    fragment.memory_kb
-                );
-            } else {
-                println!("  {:<20} {} KB (configured)", "Memory:", fragment.memory_kb);
-            }
-            println!("  {:<20} {}", "Mode:", fragment.mode);
-            println!("  {:<20} {}", "Profile:", fragment.profile);
-            println!();
-        }
-
-        if args.logs || args.follow {
-            let log_path = paths.logs().join(format!("{}.log", args.name));
-            if log_path.exists() {
-                show_or_follow_log_file(log_path, args.follow).await?;
-            } else {
-                println!("{} No logs available", "Note:".yellow());
-            }
-        }
-        return Ok(());
-    }
-
-    let store = SessionStore::new();
-    if let Some(meta) = store.load(&args.name)? {
-        print_header(&format!("Monitoring session: {}", args.name));
-        let alive = session_is_alive(&meta);
-
-        if show_metrics {
-            println!("{}:", "Metrics".yellow());
-            println!("  {:<20} Session", "Type:");
+    if show_metrics {
+        println!("{}:", "Metrics".yellow());
+        if !meta.image.is_empty() {
             println!("  {:<20} {}", "Image:", meta.image);
-            println!(
-                "  {:<20} {}",
-                "Profile:",
-                meta.profile.as_deref().unwrap_or("sandbox")
-            );
-            let state_str = if alive {
-                meta.state.to_string().green()
-            } else {
-                format!("{} (stopped)", meta.state).yellow()
-            };
-            println!("  {:<20} {}", "State:", state_str);
+        }
+        println!(
+            "  {:<20} {}",
+            "Profile:",
+            meta.profile.as_deref().unwrap_or("sandbox")
+        );
+        let state_str = if alive {
+            meta.state.to_string().green()
+        } else {
+            format!("{} (stopped)", meta.state).yellow()
+        };
+        println!("  {:<20} {}", "State:", state_str);
+        if meta.command_pid > 0 {
             println!("  {:<20} {}", "Command PID:", meta.command_pid);
+        }
+        if meta.daemon_pid > 0 {
             println!("  {:<20} {}", "Daemon PID:", meta.daemon_pid);
-            if alive && let Some(rss_kb) = read_process_rss_kb(meta.command_pid) {
-                println!("  {:<20} {:.1} MB", "Memory (RSS):", rss_kb as f64 / 1024.0);
-            }
-            if alive && let Ok(dm) = crate::daemon::get_metrics_from_daemon(&meta.socket) {
-                println!("  {:<20} {}s", "Daemon Uptime:", dm.uptime_secs);
-                println!("  {:<20} {}", "Active Children:", dm.active_children);
-                println!("  {:<20} {}", "Total Requests:", dm.total_requests);
-            }
-            println!();
         }
-
-        if args.logs || args.follow {
-            let log_path = get_log_path(&args.name);
-            if log_path.exists() {
-                show_or_follow_log_file(log_path, args.follow).await?;
-            } else if alive {
-                println!("{}:", "Session Logs".yellow());
-                if args.follow {
-                    println!("{} Following session logs (Ctrl+C to exit)...", "→".yellow());
-                }
-                let socket = meta.socket.clone();
-                let name = args.name.clone();
-                let follow = args.follow;
-                tokio::task::spawn_blocking(move || {
-                    crate::commands::services::fetch_daemon_session_logs(
-                        &socket, &name, 10, follow, "",
-                    )
-                })
-                .await
-                .context("session monitor log task panicked")??;
-            } else {
-                println!("{} No logs available (session is not running)", "Note:".yellow());
-            }
+        if alive && let Some(rss_kb) = read_process_rss_kb(meta.command_pid) {
+            println!("  {:<20} {:.1} MB", "Memory (RSS):", rss_kb as f64 / 1024.0);
         }
-        return Ok(());
+        if alive
+            && !meta.socket.as_os_str().is_empty()
+            && let Ok(dm) = crate::daemon::get_metrics_from_daemon(&meta.socket)
+        {
+            println!("  {:<20} {}s", "Daemon Uptime:", dm.uptime_secs);
+            println!("  {:<20} {}", "Active Children:", dm.active_children);
+            println!("  {:<20} {}", "Total Requests:", dm.total_requests);
+        }
+        println!();
     }
 
-    anyhow::bail!("Fragment or session '{}' not found", args.name)
+    if args.logs || args.follow {
+        let log_path = get_log_path(&args.name);
+        if log_path.exists() {
+            show_or_follow_log_file(log_path, args.follow).await?;
+        } else if alive && !meta.socket.as_os_str().is_empty() {
+            println!("{}:", "Fragment Logs".yellow());
+            if args.follow {
+                println!("{} Following fragment logs (Ctrl+C to exit)...", "→".yellow());
+            }
+            let socket = meta.socket.clone();
+            let name = args.name.clone();
+            let follow = args.follow;
+            tokio::task::spawn_blocking(move || {
+                crate::commands::services::fetch_daemon_session_logs(
+                    &socket, &name, 10, follow, "",
+                )
+            })
+            .await
+            .context("fragment monitor log task panicked")??;
+        } else {
+            println!(
+                "{} No logs available (fragment is not running)",
+                "Note:".yellow()
+            );
+        }
+    }
+
+    Ok(())
 }

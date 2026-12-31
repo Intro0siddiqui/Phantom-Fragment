@@ -4,7 +4,7 @@ use std::path::PathBuf;
 
 use crate::commands::CommandContext;
 use crate::commands::restart::{self, RestartArgs};
-use crate::fragment_registry::FragmentRegistry;
+use crate::session::{FragmentStore, SessionLaunchSpec, session_is_alive};
 use crate::ui::print_header;
 
 #[derive(clap::Args, Debug, Clone)]
@@ -90,11 +90,11 @@ fn find_writable_phantom_cgroup(pid: u32) -> Option<PathBuf> {
 }
 
 pub fn exec(ctx: CommandContext<'_>, args: UpdateArgs) -> Result<()> {
+    FragmentStore::validate_name(&args.name)?;
     let fragment = ctx
-        .registry
-        .get(&args.name)
-        .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", args.name))?
-        .clone();
+        .store
+        .load(&args.name)?
+        .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", args.name))?;
 
     if args.cpu.is_none() && args.memory.is_none() && !args.restart {
         print_header(&format!("Updating fragment: {}", args.name));
@@ -126,15 +126,26 @@ pub fn exec(ctx: CommandContext<'_>, args: UpdateArgs) -> Result<()> {
     }
 
     if parsed_memory_kb.is_some() || parsed_cpu_count.is_some() {
-        ctx.registry
-            .update_resources(&args.name, parsed_memory_kb, parsed_cpu_count)?;
-        println!("  {} Persisted updated limits to registry", "✓".green());
+        ctx.store.update(&args.name, |meta| {
+            let spec = meta
+                .launch_spec
+                .get_or_insert_with(SessionLaunchSpec::default);
+            if let Some(mem_kb) = parsed_memory_kb {
+                spec.memory_mb = Some(mem_kb.div_ceil(1024));
+            }
+            if let Some(cpus) = parsed_cpu_count {
+                spec.cpu_count = Some(cpus as u64);
+            }
+        })?;
+        println!("  {} Persisted updated limits to fragment store", "✓".green());
     }
 
     // Apply live cgroup v2 limits if the fragment is running inside a delegated
     // Phantom cgroup; degrade gracefully on rootless hosts without delegation.
-    if let Some(pid) = fragment.pid
-        && FragmentRegistry::validate_pid(pid)
+    let pid = fragment.command_pid;
+    if pid > 0
+        && session_is_alive(&fragment)
+        && health_rs::is_process_alive(pid)
         && (parsed_memory_kb.is_some() || args.cpu.is_some())
     {
         if let Some(cg_path) = find_writable_phantom_cgroup(pid) {
@@ -187,7 +198,7 @@ pub fn exec(ctx: CommandContext<'_>, args: UpdateArgs) -> Result<()> {
             }
         } else {
             println!(
-                "  {} No delegated cgroup for PID {}; limits saved to registry (will apply when cgroup delegation is available)",
+                "  {} No delegated cgroup for PID {}; limits saved to fragment store (will apply when cgroup delegation is available)",
                 "ℹ".cyan(),
                 pid
             );

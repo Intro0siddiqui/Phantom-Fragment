@@ -32,7 +32,7 @@ pub struct CleanArgs {
 }
 
 use crate::commands::CommandContext;
-use crate::fragment_registry::{FragmentRegistry, FragmentStatus};
+use crate::session::{FragmentStore, session_is_alive};
 
 /// Format bytes as human-readable size (KB, MB, GB)
 fn format_size(bytes: u64) -> String {
@@ -98,42 +98,35 @@ fn is_path_mounted(path: &Path) -> Result<bool> {
     Ok(false)
 }
 
-/// Find fragments using a specific image
-fn find_fragments_using_image(
-    image: &str,
-    registry: &FragmentRegistry,
-) -> Vec<(String, FragmentStatus)> {
-    registry
-        .list()
+/// Find fragments using a specific image: `(name, is_alive)`.
+fn find_fragments_using_image(image: &str, store: &FragmentStore) -> Vec<(String, bool)> {
+    store
+        .list_all()
+        .unwrap_or_default()
         .into_iter()
-        .filter(|f| f.image.as_ref().map(|img| img == image).unwrap_or(false))
-        .map(|f| (f.name.clone(), f.status.clone()))
+        .filter(|f| !f.image.is_empty() && f.image == image)
+        .map(|f| {
+            let alive = session_is_alive(&f);
+            (f.name, alive)
+        })
         .collect()
 }
 
 /// Check if an image has dependencies and warn the user
 ///
 /// Returns true if the image can be safely removed, false if there are dependencies
-fn check_and_warn_dependencies(
-    image: &str,
-    registry: &FragmentRegistry,
-    force: bool,
-) -> Result<bool> {
-    let fragments = find_fragments_using_image(image, registry);
+fn check_and_warn_dependencies(image: &str, store: &FragmentStore, force: bool) -> Result<bool> {
+    let fragments = find_fragments_using_image(image, store);
 
     if fragments.is_empty() {
         return Ok(true);
     }
 
-    let running_fragments: Vec<&(String, FragmentStatus)> = fragments
-        .iter()
-        .filter(|(_, status)| *status == FragmentStatus::Running)
-        .collect();
+    let running_fragments: Vec<&(String, bool)> =
+        fragments.iter().filter(|(_, alive)| *alive).collect();
 
-    let stopped_fragments: Vec<&(String, FragmentStatus)> = fragments
-        .iter()
-        .filter(|(_, status)| *status == FragmentStatus::Stopped)
-        .collect();
+    let stopped_fragments: Vec<&(String, bool)> =
+        fragments.iter().filter(|(_, alive)| !*alive).collect();
 
     // Warn about running fragments
     if !running_fragments.is_empty() {
@@ -252,7 +245,7 @@ fn clean_cache(puller: &image_puller::ImagePuller, force: bool, dry_run: bool) -
 /// Clean both images and cache
 fn clean_everything(
     puller: &image_puller::ImagePuller,
-    registry: &FragmentRegistry,
+    store: &FragmentStore,
     force: bool,
     dry_run: bool,
 ) -> Result<()> {
@@ -272,12 +265,12 @@ fn clean_everything(
     let mut dependent_images = Vec::new();
 
     for img in &images {
-        let fragments = find_fragments_using_image(img, registry);
+        let fragments = find_fragments_using_image(img, store);
         if !fragments.is_empty() {
             has_dependencies = true;
             let running_count = fragments
                 .iter()
-                .filter(|(_, s)| *s == FragmentStatus::Running)
+                .filter(|(_, alive)| *alive)
                 .count();
             dependent_images.push((img.clone(), fragments.len(), running_count));
         }
@@ -375,7 +368,7 @@ fn clean_everything(
 pub fn exec(ctx: CommandContext, args: CleanArgs) -> Result<()> {
     use image_puller::ImagePuller;
 
-    let CommandContext { registry, .. } = ctx;
+    let CommandContext { store, .. } = ctx;
     let puller = ImagePuller::new().context("Failed to create ImagePuller")?;
 
     // Handle --cache flag (clear cache only)
@@ -385,7 +378,7 @@ pub fn exec(ctx: CommandContext, args: CleanArgs) -> Result<()> {
 
     // Handle --everything flag (clear both images and cache)
     if args.everything {
-        return clean_everything(&puller, registry, args.force, args.dry_run);
+        return clean_everything(&puller, store, args.force, args.dry_run);
     }
 
     // Handle --all flag (remove all images, legacy behavior)
@@ -397,12 +390,12 @@ pub fn exec(ctx: CommandContext, args: CleanArgs) -> Result<()> {
         let mut dependent_images = Vec::new();
 
         for img in &images {
-            let fragments = find_fragments_using_image(img, registry);
+            let fragments = find_fragments_using_image(img, store);
             if !fragments.is_empty() {
                 has_dependencies = true;
                 let running_count = fragments
                     .iter()
-                    .filter(|(_, s)| *s == FragmentStatus::Running)
+                    .filter(|(_, alive)| *alive)
                     .count();
                 dependent_images.push((img.clone(), fragments.len(), running_count));
             }
@@ -467,7 +460,7 @@ pub fn exec(ctx: CommandContext, args: CleanArgs) -> Result<()> {
     // Handle --image flag (remove specific image)
     if let Some(ref img) = args.image {
         // Check dependencies for this specific image
-        let can_remove = check_and_warn_dependencies(img, registry, args.force)?;
+        let can_remove = check_and_warn_dependencies(img, store, args.force)?;
 
         if !can_remove {
             return Ok(());

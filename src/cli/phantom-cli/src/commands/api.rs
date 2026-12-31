@@ -35,7 +35,7 @@ use crate::commands::CommandContext;
 use crate::commands::images::{remove_cached_image, validate_image_name};
 use crate::commands::session::{self, SessionCreateOptions};
 use crate::io_utils::{get_log_path, strip_timestamp, tail_file};
-use crate::session::{SessionLaunchSpec, SessionMeta, SessionState, SessionStore, session_is_alive};
+use crate::session::{SessionLaunchSpec, SessionMeta, SessionState, FragmentStore, session_is_alive};
 
 const DOCKER_API_VERSION: &str = "1.45";
 const DOCKER_MIN_API_VERSION: &str = "1.41";
@@ -99,7 +99,7 @@ pub struct ExecRecord {
 
 #[derive(Clone)]
 pub struct ApiState {
-    pub store: SessionStore,
+    pub store: FragmentStore,
     pub rootfs_dir: PathBuf,
     pub volumes_dir: PathBuf,
     pub networks_dir: PathBuf,
@@ -114,7 +114,7 @@ impl ApiState {
     pub fn from_context(ctx: &CommandContext<'_>) -> Self {
         let (events_tx, _) = broadcast::channel(MAX_BUFFERED_EVENTS);
         Self {
-            store: SessionStore::new(),
+            store: FragmentStore::new(),
             rootfs_dir: ctx.paths.rootfs(),
             volumes_dir: ctx.paths.volumes(),
             networks_dir: ctx.paths.networks(),
@@ -415,7 +415,7 @@ async fn handle_hyper_request(
             let query = parse_query(uri.query());
             if is_truthy(query.get("follow")) {
                 let id = percent_decode(id);
-                if SessionStore::validate_name(&id).is_err() {
+                if FragmentStore::validate_name(&id).is_err() {
                     return Ok(box_full(json_error(
                         StatusCode::BAD_REQUEST,
                         &format!("invalid container id: {id}"),
@@ -428,7 +428,7 @@ async fn handle_hyper_request(
             && let Some(id) = rest.strip_suffix("/wait")
         {
             let id = percent_decode(id);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return Ok(box_full(json_error(
                     StatusCode::BAD_REQUEST,
                     &format!("invalid container id: {id}"),
@@ -1123,26 +1123,9 @@ fn dir_size_bytes(path: &Path) -> u64 {
     total
 }
 
-/// Read all session metadata records without reaping `Dead` (created/exited) containers.
-fn list_sessions_raw(store: &SessionStore) -> Vec<SessionMeta> {
-    let Ok(entries) = std::fs::read_dir(store.dir()) else {
-        return Vec::new();
-    };
-    let mut out = Vec::new();
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().and_then(|e| e.to_str()) != Some("json") {
-            continue;
-        }
-        let Some(name) = path.file_stem().and_then(|n| n.to_str()) else {
-            continue;
-        };
-        if let Ok(Some(meta)) = store.load(name) {
-            out.push(meta);
-        }
-    }
-    out.sort_by(|a, b| a.name.cmp(&b.name));
-    out
+/// Read all fragment metadata records without reaping `Dead` (created/exited) containers.
+fn list_sessions_raw(store: &FragmentStore) -> Vec<SessionMeta> {
+    store.list_all().unwrap_or_default()
 }
 
 fn list_cached_images(rootfs_dir: &Path) -> Vec<String> {
@@ -1718,7 +1701,7 @@ pub(crate) fn route_request(
             .filter(|n| !n.is_empty())
             .cloned()
             .unwrap_or_else(generate_container_name);
-        if SessionStore::validate_name(&name).is_err() {
+        if FragmentStore::validate_name(&name).is_err() {
             return json_error(
                 StatusCode::BAD_REQUEST,
                 &format!("invalid container name: {name}"),
@@ -1804,7 +1787,7 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/json")
         {
             let id = percent_decode(id);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
             }
             return match state.store.load(&id) {
@@ -1817,7 +1800,7 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/start")
         {
             let id = percent_decode(id);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
             }
             let meta = match state.store.load(&id) {
@@ -1868,7 +1851,7 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/restart")
         {
             let id = percent_decode(id);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
             }
             let meta = match state.store.load(&id) {
@@ -1885,7 +1868,7 @@ pub(crate) fn route_request(
                 );
             };
             if session_is_alive(&meta) {
-                let _ = SessionStore::mark_stop_requested(&id);
+                let _ = FragmentStore::mark_stop_requested(&id);
                 if let Err(e) = session::stop_keep_metadata(&id) {
                     return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}"));
                 }
@@ -1922,7 +1905,7 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/pause")
         {
             let id = percent_decode(id);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
             }
             let meta = match state.store.load(&id) {
@@ -1950,7 +1933,7 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/unpause")
         {
             let id = percent_decode(id);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
             }
             let meta = match state.store.load(&id) {
@@ -1975,13 +1958,13 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/rename")
         {
             let id = percent_decode(id);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
             }
             let Some(new_name) = query.get("name").filter(|n| !n.is_empty()) else {
                 return json_error(StatusCode::BAD_REQUEST, "missing name query parameter");
             };
-            if SessionStore::validate_name(new_name).is_err() {
+            if FragmentStore::validate_name(new_name).is_err() {
                 return json_error(
                     StatusCode::BAD_REQUEST,
                     &format!("invalid container name: {new_name}"),
@@ -2009,7 +1992,7 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/stop")
         {
             let id = percent_decode(id);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
             }
             let meta = match state.store.load(&id) {
@@ -2022,7 +2005,7 @@ pub(crate) fn route_request(
             if !session_is_alive(&meta) {
                 return empty_response(StatusCode::NOT_MODIFIED);
             }
-            let _ = SessionStore::mark_stop_requested(&id);
+            let _ = FragmentStore::mark_stop_requested(&id);
             return match session::stop_keep_metadata(&id) {
                 Ok(()) => {
                     state.record_event("container", "stop", &id);
@@ -2035,7 +2018,7 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/kill")
         {
             let id = percent_decode(id);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
             }
             match state.store.load(&id) {
@@ -2045,7 +2028,7 @@ pub(crate) fn route_request(
                 }
                 Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}")),
             };
-            let _ = SessionStore::mark_stop_requested(&id);
+            let _ = FragmentStore::mark_stop_requested(&id);
             return match session::stop_keep_metadata(&id) {
                 Ok(()) => {
                     state.record_event("container", "kill", &id);
@@ -2058,7 +2041,7 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/logs")
         {
             let id = percent_decode(id);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
             }
             let meta = match state.store.load(&id) {
@@ -2115,7 +2098,7 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/exec")
         {
             let id = percent_decode(id);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
             }
             match state.store.load(&id) {
@@ -2171,7 +2154,7 @@ pub(crate) fn route_request(
             && let Some(id) = rest.strip_suffix("/wait")
         {
             let id = percent_decode(id);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
             }
             let meta = match state.store.load(&id) {
@@ -2191,7 +2174,7 @@ pub(crate) fn route_request(
         }
         if method == Method::DELETE && !rest.contains('/') {
             let id = percent_decode(rest);
-            if SessionStore::validate_name(&id).is_err() {
+            if FragmentStore::validate_name(&id).is_err() {
                 return json_error(StatusCode::BAD_REQUEST, &format!("invalid container id: {id}"));
             }
             let force = is_truthy(query.get("force"));
@@ -2209,7 +2192,7 @@ pub(crate) fn route_request(
                         "cannot remove a running container; stop it first or pass force=1",
                     );
                 }
-                let _ = SessionStore::mark_stop_requested(&id);
+                let _ = FragmentStore::mark_stop_requested(&id);
                 let _ = session::kill(&id);
             }
             return match state.store.remove(&id) {
@@ -2483,7 +2466,7 @@ mod tests {
         std::fs::create_dir_all(&logs).unwrap();
         let (events_tx, _) = broadcast::channel(MAX_BUFFERED_EVENTS);
         let state = ApiState {
-            store: SessionStore::with_dir(sessions),
+            store: FragmentStore::with_dir(sessions),
             rootfs_dir: rootfs,
             volumes_dir: volumes,
             networks_dir: networks,

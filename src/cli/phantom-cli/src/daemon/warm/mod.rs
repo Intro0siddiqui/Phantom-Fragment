@@ -45,7 +45,7 @@ use crate::engine::sandbox::{
     write_proc_file,
 };
 use crate::layer::{ChildLayer, LayerKind};
-use crate::session::{SessionMeta, SessionState, SessionStore};
+use crate::session::{SessionMeta, SessionState, FragmentStore};
 
 // SAFETY: libc is required for signal masking before fork to prevent race conditions
 // where signals are delivered to the child before it can set up signal handlers.

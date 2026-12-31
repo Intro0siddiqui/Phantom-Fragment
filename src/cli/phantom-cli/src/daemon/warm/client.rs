@@ -48,7 +48,7 @@ pub fn exec_session_in_daemon(socket_path: &Path, request: &ExecRequest) -> Resu
             anyhow::bail!("Connection to warm daemon closed before session exited");
         }
         if let Some(ref name) = request.session {
-            let _ = crate::session::SessionStore::delete_session(name);
+            let _ = crate::session::FragmentStore::delete_session(name);
         }
         Ok(ExecResponse {
             exit_code: code,

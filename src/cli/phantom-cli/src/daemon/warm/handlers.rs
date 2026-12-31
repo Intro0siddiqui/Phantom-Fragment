@@ -179,7 +179,7 @@ fn handle_session_exec(
     request: &ExecRequest,
     session_name: &str,
 ) -> Result<()> {
-    SessionStore::validate_name(session_name)?;
+    FragmentStore::validate_name(session_name)?;
 
     struct PendingSessionGuard<'a> {
         pending: &'a Arc<Mutex<std::collections::HashSet<String>>>,
@@ -250,7 +250,7 @@ fn handle_session_exec(
         }
     };
 
-    if let Ok(Some(existing)) = SessionStore::load_meta(session_name)
+    if let Ok(Some(existing)) = FragmentStore::load_meta(session_name)
         && crate::session::session_is_alive(&existing)
     {
         anyhow::bail!("Session '{}' already exists and is active", session_name);
@@ -607,7 +607,7 @@ fn handle_session_exec(
     }
 
     let hc_config = meta.healthcheck.clone();
-    if let Err(e) = SessionStore::create(meta) {
+    if let Err(e) = FragmentStore::create(meta) {
         let removed = state.active_sessions.lock().unwrap().remove(session_name);
         if let Some(mut s) = removed {
             mother_guard.cgroup = s.mother_cgroup.take();
@@ -824,12 +824,12 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
         let session = match session_guard.get_mut(&session_name) {
             Some(s) if s.exit_code.is_none() || s.restarting => s,
             _ => {
-                if let Ok(Some(dead_meta)) = SessionStore::load_meta(&session_name)
+                if let Ok(Some(dead_meta)) = FragmentStore::load_meta(&session_name)
                     && (dead_meta.state == SessionState::Dead || dead_meta.exit_code.is_some())
                 {
                     let exit_code = dead_meta.exit_code.unwrap_or(0);
                     let pid = dead_meta.command_pid;
-                    let _ = SessionStore::delete_session(&session_name);
+                    let _ = FragmentStore::delete_session(&session_name);
                     crate::layer::remove(&crate::layer::session_layer_dir(
                         &state.config.layers_path,
                         &session_name,
@@ -883,7 +883,7 @@ fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
         )
     };
 
-    let _ = SessionStore::new().update(&session_name, |m| {
+    let _ = FragmentStore::new().update(&session_name, |m| {
         m.state = SessionState::Running;
         m.last_attached = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -934,7 +934,7 @@ fn handle_detach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
         session.is_attached = false;
         session.client_relay = None;
         session.last_detached = Some(Instant::now());
-        let _ = SessionStore::update_state(&session.name, SessionState::Detached);
+        let _ = FragmentStore::update_state(&session.name, SessionState::Detached);
     }
     send_response(
         stream,
@@ -982,7 +982,7 @@ fn handle_signal(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
         if let Ok(sig) = Signal::try_from(signo) {
             if matches!(sig, Signal::SIGTERM | Signal::SIGKILL) {
                 session.stop_requested.store(true, Ordering::SeqCst);
-                let _ = SessionStore::mark_stop_requested(&session.name);
+                let _ = FragmentStore::mark_stop_requested(&session.name);
             }
             signal_session_process(
                 session.pidfd.as_ref(),
@@ -1045,7 +1045,7 @@ fn handle_freeze(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u
                     );
                 }
                 session.is_frozen = true;
-                let _ = SessionStore::update_state(&session.name, SessionState::Frozen);
+                let _ = FragmentStore::update_state(&session.name, SessionState::Frozen);
                 send_response(
                     stream,
                     MessageType::ExecResponse,
@@ -1110,7 +1110,7 @@ fn handle_unfreeze(
                 } else {
                     SessionState::Detached
                 };
-                let _ = SessionStore::update_state(&session.name, target_state);
+                let _ = FragmentStore::update_state(&session.name, target_state);
                 send_response(
                     stream,
                     MessageType::ExecResponse,
@@ -1232,7 +1232,7 @@ fn handle_session_sibling_exec(
     let Some(ref session_name) = request.session else {
         return send_error(stream, "SessionExec request requires a target session name");
     };
-    SessionStore::validate_name(session_name)?;
+    FragmentStore::validate_name(session_name)?;
     if !is_safe_command(&request.command) {
         return send_error(stream, "Invalid command: contains unsafe characters");
     }

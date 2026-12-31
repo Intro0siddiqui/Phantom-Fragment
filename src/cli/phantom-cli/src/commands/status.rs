@@ -1,9 +1,10 @@
-use anyhow::{Context, Result};
+use anyhow::Result;
 use colored::*;
 use std::fs;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use crate::commands::CommandContext;
+use crate::session::{FragmentStore, session_is_alive};
 use crate::ui::{print_divider_full, print_header};
 
 #[derive(clap::Args, Clone, Debug)]
@@ -35,20 +36,6 @@ fn format_uptime(secs: u64) -> String {
     }
 }
 
-/// Check if PID is alive
-fn pid_exists(pid: u32) -> bool {
-    use nix::errno::Errno;
-    use nix::sys::signal;
-    use nix::unistd::Pid;
-    if pid == 0 || pid > i32::MAX as u32 {
-        return false;
-    }
-    matches!(
-        signal::kill(Pid::from_raw(pid as i32), None),
-        Ok(()) | Err(Errno::EPERM)
-    )
-}
-
 /// Get process memory from /proc/<pid>/status
 fn get_process_memory(pid: u32) -> Option<u64> {
     let content = fs::read_to_string(format!("/proc/{}/status", pid)).ok()?;
@@ -76,49 +63,58 @@ fn security_layer_state(is_alive: bool, configured: bool) -> &'static str {
 }
 
 pub fn exec(ctx: CommandContext, args: StatusArgs) -> Result<()> {
-    let CommandContext { registry, .. } = ctx;
+    let CommandContext { store, .. } = ctx;
+    FragmentStore::validate_name(&args.name)?;
 
-    // Find fragment
-    let fragment = registry
-        .get(&args.name)
-        .context(format!("Fragment '{}' not found", args.name))?;
+    let fragment = store
+        .load(&args.name)?
+        .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", args.name))?;
 
     print_header(&format!("Fragment: {}", args.name));
     print_divider_full();
 
-    // Process State section
     println!("{}:", "Process State".cyan().bold());
 
-    let is_alive = fragment.pid.map(pid_exists).unwrap_or(false);
+    let is_alive = session_is_alive(&fragment);
+    let profile = fragment.profile.as_deref().unwrap_or("sandbox");
 
-    if let Some(pid) = fragment.pid {
-        let status_str = if is_alive { "Running" } else { "Stopped" };
+    if fragment.command_pid > 0 {
+        let status_str = if is_alive {
+            fragment.state.to_string()
+        } else {
+            "stopped".to_string()
+        };
         let status_colored = if is_alive {
             status_str.green()
         } else {
             status_str.yellow()
         };
 
-        println!("  {} {}", "PID:".dimmed(), pid);
+        println!("  {} {}", "PID:".dimmed(), fragment.command_pid);
+        if fragment.daemon_pid > 0 {
+            println!("  {} {}", "Daemon PID:".dimmed(), fragment.daemon_pid);
+        }
         println!("  {} {}", "Status:".dimmed(), status_colored);
 
         if !is_alive {
             println!("  {} Process no longer exists", "⚠".yellow());
         } else {
-            // Get uptime
-            let uptime = format_uptime(fragment.created_at);
+            let started = fragment.last_started_at.max(fragment.created_at);
+            let uptime = format_uptime(started);
             println!("  {} {}", "Uptime:".dimmed(), uptime);
 
-            // Get memory
-            if let Some(mem_kb) = get_process_memory(pid) {
+            if let Some(mem_kb) = get_process_memory(fragment.command_pid) {
                 let mem_mb = mem_kb as f64 / 1024.0;
-                let limit_mb = fragment.memory_kb as f64 / 1024.0;
-                println!(
-                    "  {} {:.1} MB / {:.0} MB",
-                    "Memory:".dimmed(),
-                    mem_mb,
-                    limit_mb
-                );
+                if let Some(limit_mb) = fragment.launch_spec.as_ref().and_then(|s| s.memory_mb) {
+                    println!(
+                        "  {} {:.1} MB / {} MB",
+                        "Memory:".dimmed(),
+                        mem_mb,
+                        limit_mb
+                    );
+                } else {
+                    println!("  {} {:.1} MB", "Memory:".dimmed(), mem_mb);
+                }
             }
         }
     } else {
@@ -127,15 +123,19 @@ pub fn exec(ctx: CommandContext, args: StatusArgs) -> Result<()> {
 
     println!();
 
-    // Security Layers section
     println!("{}:", "Security Layers".cyan().bold());
 
+    let has_mem_limit = fragment
+        .launch_spec
+        .as_ref()
+        .and_then(|s| s.memory_mb)
+        .is_some_and(|m| m > 0);
     let security_checks = vec![
-        ("Namespace Isolation", fragment.mode != "direct"),
-        ("Seccomp Filter", fragment.profile != "direct"),
-        ("Landlock", fragment.profile != "direct"),
-        ("BPF-LSM", fragment.profile != "direct"),
-        ("Cgroups v2", fragment.memory_kb > 0),
+        ("Namespace Isolation", profile != "direct"),
+        ("Seccomp Filter", profile != "direct"),
+        ("Landlock", profile != "direct"),
+        ("BPF-LSM", profile != "direct"),
+        ("Cgroups v2", has_mem_limit),
     ];
 
     for (name, configured) in security_checks {

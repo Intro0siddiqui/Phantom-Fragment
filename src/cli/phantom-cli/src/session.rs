@@ -192,7 +192,12 @@ pub fn is_valid_session_name(name: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_' || c == '-')
 }
 
-/// Return standard sessions directory path under `<base>/sessions`.
+/// Return standard fragments directory path under `<base>/fragments`.
+pub fn fragments_dir() -> PathBuf {
+    PhantomPaths::new().fragments()
+}
+
+/// Return legacy sessions directory path under `<base>/sessions`.
 pub fn sessions_dir() -> PathBuf {
     PhantomPaths::new().sessions()
 }
@@ -261,23 +266,30 @@ pub fn session_is_alive(meta: &SessionMeta) -> bool {
     true
 }
 
-/// Storage manager for session metadata records.
+/// Unified per-fragment metadata store (`~/.phantom/fragments/<name>.json`).
+///
+/// Reads fall back to the legacy `~/.phantom/sessions/` directory when a record
+/// has not yet been migrated; any write (`save_locked`/`update`) atomically
+/// persists into `fragments/` and removes the superseded legacy file.
 #[derive(Debug, Clone)]
-pub struct SessionStore {
+pub struct FragmentStore {
     dir: PathBuf,
+    legacy_dir: Option<PathBuf>,
 }
 
-impl SessionStore {
-    /// Create a new session store using standard phantom paths.
+impl FragmentStore {
+    /// Create a new fragment store using standard phantom paths
+    /// (`~/.phantom/fragments/` with backward-compatible fallback to `~/.phantom/sessions/`).
     pub fn new() -> Self {
         Self {
-            dir: sessions_dir(),
+            dir: fragments_dir(),
+            legacy_dir: Some(sessions_dir()),
         }
     }
 
     pub fn validate_name(name: &str) -> Result<()> {
         if !is_valid_session_name(name) {
-            anyhow::bail!("Invalid session name: '{}'", name);
+            anyhow::bail!("Invalid fragment name: '{}'", name);
         }
         Ok(())
     }
@@ -328,13 +340,28 @@ impl SessionStore {
         Self::new().remove(name)
     }
 
-    /// Create a session store pointing to an explicit directory (useful for testing).
+    /// Create an isolated fragment store pointing to an explicit directory (useful for testing).
     pub fn with_dir(dir: PathBuf) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            legacy_dir: None,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_dirs(dir: PathBuf, legacy_dir: PathBuf) -> Self {
+        Self {
+            dir,
+            legacy_dir: Some(legacy_dir),
+        }
     }
 
     pub fn dir(&self) -> &Path {
         &self.dir
+    }
+
+    pub fn legacy_dir(&self) -> Option<&Path> {
+        self.legacy_dir.as_deref()
     }
 
     /// Acquire an exclusive lock on `<name>.lock`.
@@ -343,38 +370,51 @@ impl SessionStore {
         SessionLock::acquire(&lock_file(&self.dir, name))
     }
 
-    /// Load a session metadata record from disk without taking a lock.
-    /// Returns Ok(None) if file does not exist or JSON is corrupt.
-    pub fn load(&self, name: &str) -> Result<Option<SessionMeta>> {
-        Self::validate_name(name)?;
-        let path = session_file(&self.dir, name);
+    fn load_from_path(path: &Path) -> Result<Option<SessionMeta>> {
         if !path.exists() {
             return Ok(None);
         }
 
-        let content = match fs::read_to_string(&path) {
+        let content = match fs::read_to_string(path) {
             Ok(c) => c,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-            Err(e) => return Err(e).context("Failed to read session file"),
+            Err(e) => return Err(e).context("Failed to read fragment metadata file"),
         };
 
         match serde_json::from_str::<SessionMeta>(&content) {
             Ok(meta) => Ok(Some(meta)),
             Err(e) => {
-                log::debug!("Ignoring unparseable session file {:?}: {}", path, e);
+                log::debug!("Ignoring unparseable fragment file {:?}: {}", path, e);
                 Ok(None)
             }
         }
     }
 
-    /// Atomically persist session metadata while the session lock is held.
+    /// Load a fragment metadata record from disk without taking a lock.
+    /// Checks `fragments/<name>.json` first, falling back to `sessions/<name>.json`.
+    /// Returns `Ok(None)` if file does not exist or JSON is corrupt.
+    pub fn load(&self, name: &str) -> Result<Option<SessionMeta>> {
+        Self::validate_name(name)?;
+        let primary = session_file(&self.dir, name);
+        if let Some(meta) = Self::load_from_path(&primary)? {
+            return Ok(Some(meta));
+        }
+        if let Some(ref legacy) = self.legacy_dir {
+            let fallback = session_file(legacy, name);
+            return Self::load_from_path(&fallback);
+        }
+        Ok(None)
+    }
+
+    /// Atomically persist fragment metadata while the advisory lock is held.
+    /// Lazily removes any superseded record in the legacy `sessions/` directory.
     pub fn save_locked(&self, meta: &SessionMeta) -> Result<()> {
         if !is_valid_session_name(&meta.name) {
-            anyhow::bail!("Invalid session name: '{}'", meta.name);
+            anyhow::bail!("Invalid fragment name: '{}'", meta.name);
         }
 
         fs::create_dir_all(&self.dir)
-            .with_context(|| format!("Failed to create sessions directory {:?}", self.dir))?;
+            .with_context(|| format!("Failed to create fragments directory {:?}", self.dir))?;
 
         let target_path = session_file(&self.dir, &meta.name);
         let pid = std::process::id();
@@ -392,23 +432,30 @@ impl SessionStore {
             .create(true)
             .truncate(true)
             .open(&temp_path)
-            .with_context(|| format!("Failed to create temp session file {:?}", temp_path))?;
+            .with_context(|| format!("Failed to create temp fragment file {:?}", temp_path))?;
 
         file.write_all(data.as_bytes())
-            .with_context(|| format!("Failed to write session file {:?}", temp_path))?;
+            .with_context(|| format!("Failed to write fragment file {:?}", temp_path))?;
         drop(file);
 
         fs::rename(&temp_path, &target_path).with_context(|| {
             format!(
-                "Failed to atomically rename session file {:?} to {:?}",
+                "Failed to atomically rename fragment file {:?} to {:?}",
                 temp_path, target_path
             )
         })?;
 
+        if let Some(ref legacy) = self.legacy_dir {
+            let legacy_path = session_file(legacy, &meta.name);
+            if legacy_path.exists() {
+                let _ = fs::remove_file(legacy_path);
+            }
+        }
+
         Ok(())
     }
 
-    /// Mutate a session record under an exclusive lock, preserving concurrent changes.
+    /// Mutate a fragment record under an exclusive lock, preserving concurrent changes.
     pub fn update<F>(&self, name: &str, mutate: F) -> Result<SessionMeta>
     where
         F: FnOnce(&mut SessionMeta),
@@ -416,13 +463,13 @@ impl SessionStore {
         let _lock = self.lock(name)?;
         let mut meta = self
             .load(name)?
-            .ok_or_else(|| anyhow::anyhow!("Session '{}' not found", name))?;
+            .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", name))?;
         mutate(&mut meta);
         self.save_locked(&meta)?;
         Ok(meta)
     }
 
-    /// Remove a session metadata file and its lock file.
+    /// Remove a fragment metadata file (both primary and legacy fallback if present).
     pub fn remove(&self, name: &str) -> Result<()> {
         Self::validate_name(name)?;
         let _lock = self.lock(name)?;
@@ -430,19 +477,25 @@ impl SessionStore {
         if path.exists() {
             let _ = fs::remove_file(path);
         }
+        if let Some(ref legacy) = self.legacy_dir {
+            let legacy_path = session_file(legacy, name);
+            if legacy_path.exists() {
+                let _ = fs::remove_file(legacy_path);
+            }
+        }
         // Leave the advisory lock file in place so concurrent waiters never
         // contend on different inodes after unlink.
         Ok(())
     }
 
-    /// Atomically rename a stopped session record under dual ordered locks.
+    /// Atomically rename a stopped fragment record under dual ordered locks.
     pub fn rename(&self, old: &str, new: &str) -> Result<SessionMeta> {
         Self::validate_name(old)?;
         Self::validate_name(new)?;
         if old == new {
             let meta = self
                 .load(old)?
-                .ok_or_else(|| anyhow::anyhow!("Session '{}' not found", old))?;
+                .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", old))?;
             return Ok(meta);
         }
         let (first, second) = if old < new { (old, new) } else { (new, old) };
@@ -451,13 +504,17 @@ impl SessionStore {
 
         let mut meta = self
             .load(old)?
-            .ok_or_else(|| anyhow::anyhow!("Session '{}' not found", old))?;
+            .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", old))?;
         if session_is_alive(&meta) {
-            anyhow::bail!("cannot rename running session '{}'; stop it first", old);
+            anyhow::bail!("cannot rename running fragment '{}'; stop it first", old);
         }
-        let new_path = session_file(&self.dir, new);
-        if new_path.exists() {
-            anyhow::bail!("session name '{}' is already in use", new);
+        let new_exists = session_file(&self.dir, new).exists()
+            || self
+                .legacy_dir
+                .as_ref()
+                .is_some_and(|l| session_file(l, new).exists());
+        if new_exists {
+            anyhow::bail!("fragment name '{}' is already in use", new);
         }
         meta.name = new.to_string();
         self.save_locked(&meta)?;
@@ -465,41 +522,61 @@ impl SessionStore {
         if old_path.exists() {
             fs::remove_file(&old_path).with_context(|| {
                 format!(
-                    "Failed to remove old session file {:?} after renaming '{}' to '{}'",
+                    "Failed to remove old fragment file {:?} after renaming '{}' to '{}'",
                     old_path, old, new
                 )
             })?;
         }
+        if let Some(ref legacy) = self.legacy_dir {
+            let old_legacy = session_file(legacy, old);
+            if old_legacy.exists() {
+                let _ = fs::remove_file(&old_legacy);
+            }
+        }
         Ok(meta)
     }
 
-    /// List all live sessions, reaping dead session records encountered.
-    pub fn list(&self) -> Result<Vec<SessionMeta>> {
-        if !self.dir.exists() {
-            return Ok(Vec::new());
+    fn scan_dir_into(
+        dir: &Path,
+        out: &mut std::collections::BTreeMap<String, SessionMeta>,
+    ) -> Result<()> {
+        if !dir.exists() {
+            return Ok(());
         }
-
-        let mut live = Vec::new();
-        for entry in fs::read_dir(&self.dir)?.flatten() {
+        for entry in fs::read_dir(dir)?.flatten() {
             let path = entry.path();
             if path.extension().and_then(|s| s.to_str()) != Some("json") {
                 continue;
             }
-
-            let name = match path.file_stem().and_then(|s| s.to_str()) {
-                Some(n) => n,
-                None => continue,
+            let Some(name) = path.file_stem().and_then(|s| s.to_str()) else {
+                continue;
             };
-
-            if !is_valid_session_name(name) {
+            if !is_valid_session_name(name) || out.contains_key(name) {
                 continue;
             }
+            if let Ok(Some(meta)) = Self::load_from_path(&path) {
+                out.insert(name.to_string(), meta);
+            }
+        }
+        Ok(())
+    }
 
-            let meta = match self.load(name) {
-                Ok(Some(m)) => m,
-                _ => continue,
-            };
+    /// List all fragment records (including stopped/dead records) without reaping.
+    /// Records in `fragments/` take precedence over any unmigrated record in `sessions/`.
+    pub fn list_all(&self) -> Result<Vec<SessionMeta>> {
+        let mut by_name = std::collections::BTreeMap::new();
+        Self::scan_dir_into(&self.dir, &mut by_name)?;
+        if let Some(ref legacy) = self.legacy_dir {
+            Self::scan_dir_into(legacy, &mut by_name)?;
+        }
+        Ok(by_name.into_values().collect())
+    }
 
+    /// List all live fragments, reaping dead records encountered.
+    pub fn list(&self) -> Result<Vec<SessionMeta>> {
+        let all = self.list_all()?;
+        let mut live = Vec::new();
+        for meta in all {
             let is_checkpointed = meta.state == SessionState::Checkpointed
                 && meta.checkpoint_dir.as_ref().is_some_and(|d| d.exists());
             // A restartable session whose process just exited sits in
@@ -514,17 +591,16 @@ impl SessionStore {
             if is_checkpointed || restart_pending || session_is_alive(&meta) {
                 live.push(meta);
             } else {
-                // Dead record: reap file and lock
-                let _ = self.remove(name);
+                // Dead record: reap file
+                let _ = self.remove(&meta.name);
             }
         }
 
-        live.sort_by(|a, b| a.name.cmp(&b.name));
         Ok(live)
     }
 }
 
-impl Default for SessionStore {
+impl Default for FragmentStore {
     fn default() -> Self {
         Self::new()
     }
@@ -579,7 +655,7 @@ mod tests {
     #[test]
     fn test_save_and_load_roundtrip() {
         let temp = TempDir::new().unwrap();
-        let store = SessionStore::with_dir(temp.path().to_path_buf());
+        let store = FragmentStore::with_dir(temp.path().to_path_buf());
 
         let meta = sample_meta("my-session", 42);
         let _lock = store.lock("my-session").unwrap();
@@ -598,8 +674,8 @@ mod tests {
     #[test]
     fn registry_write_preserves_concurrent_updates() {
         let temp = TempDir::new().unwrap();
-        let store1 = SessionStore::with_dir(temp.path().to_path_buf());
-        let store2 = SessionStore::with_dir(temp.path().to_path_buf());
+        let store1 = FragmentStore::with_dir(temp.path().to_path_buf());
+        let store2 = FragmentStore::with_dir(temp.path().to_path_buf());
 
         let meta = sample_meta("concurrent-sess", 100);
         let _lock = store1.lock("concurrent-sess").unwrap();
@@ -628,7 +704,7 @@ mod tests {
     #[test]
     fn atomic_write_leaves_no_partial_file() {
         let temp = TempDir::new().unwrap();
-        let store = SessionStore::with_dir(temp.path().to_path_buf());
+        let store = FragmentStore::with_dir(temp.path().to_path_buf());
 
         let meta = sample_meta("atomic-read", 500);
         let _lock = store.lock("atomic-read").unwrap();
@@ -692,11 +768,43 @@ mod tests {
     #[test]
     fn test_store_rejects_path_traversal() {
         let temp = TempDir::new().unwrap();
-        let store = SessionStore::with_dir(temp.path().to_path_buf());
+        let store = FragmentStore::with_dir(temp.path().to_path_buf());
         for bad in ["../../foo", "../evil", "dir/sub", ""] {
             assert!(store.load(bad).is_err(), "load should reject '{bad}'");
             assert!(store.remove(bad).is_err(), "remove should reject '{bad}'");
             assert!(store.lock(bad).is_err(), "lock should reject '{bad}'");
         }
+    }
+
+    #[test]
+    fn test_legacy_sessions_dir_fallback_and_lazy_migration() {
+        let primary = TempDir::new().unwrap();
+        let legacy = TempDir::new().unwrap();
+
+        // Seed a legacy record in the old sessions/ dir
+        let legacy_store = FragmentStore::with_dir(legacy.path().to_path_buf());
+        let meta = sample_meta("legacy-frag", 99);
+        let _lk = legacy_store.lock("legacy-frag").unwrap();
+        legacy_store.save_locked(&meta).unwrap();
+        drop(_lk);
+
+        // Unified store reads from legacy fallback
+        let unified = FragmentStore::with_dirs(
+            primary.path().to_path_buf(),
+            legacy.path().to_path_buf(),
+        );
+        let loaded = unified.load("legacy-frag").unwrap().expect("fallback load");
+        assert_eq!(loaded.command_pid, 99);
+        assert_eq!(unified.list_all().unwrap().len(), 1);
+
+        // Updating lazily migrates the record into fragments/ and removes old file
+        unified
+            .update("legacy-frag", |m| m.state = SessionState::Detached)
+            .unwrap();
+        assert!(session_file(primary.path(), "legacy-frag").exists());
+        assert!(!session_file(legacy.path(), "legacy-frag").exists());
+
+        let migrated = unified.load("legacy-frag").unwrap().unwrap();
+        assert_eq!(migrated.state, SessionState::Detached);
     }
 }

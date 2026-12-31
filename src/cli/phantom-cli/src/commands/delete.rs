@@ -5,7 +5,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use crate::commands::CommandContext;
-use crate::fragment_registry::{FragmentInfo, FragmentRegistry, FragmentStatus};
+use crate::session::{FragmentStore, SessionMeta, session_is_alive};
 use crate::ui::{error_with_prefix, success, warn, warn_with_prefix};
 
 #[derive(clap::Args, Clone, Debug)]
@@ -26,14 +26,6 @@ pub struct DeleteArgs {
 /// Find the rootfs directory for a fragment
 ///
 /// Searches in the standard rootfs location: ~/.phantom/rootfs/<fragment_name>
-///
-/// # Arguments
-/// * `name` - The fragment name
-/// * `paths` - PhantomPaths for locating directories
-///
-/// # Returns
-/// * `Some(PathBuf)` - Path to the rootfs directory if found
-/// * `None` - If rootfs doesn't exist
 pub fn find_fragment_rootfs(name: &str, paths: &crate::config::PhantomPaths) -> Option<PathBuf> {
     if name.is_empty()
         || name == "."
@@ -54,44 +46,21 @@ pub fn find_fragment_rootfs(name: &str, paths: &crate::config::PhantomPaths) -> 
 }
 
 /// Check if an image is used by other fragments
-///
-/// # Arguments
-/// * `image` - The image name to check
-/// * `registry` - The fragment registry to search
-///
-/// # Returns
-/// * `Ok(Vec<String>)` - List of fragment names using this image
-/// * `Err` - If there's an error checking dependencies
-pub fn check_image_dependencies(image: &str, registry: &FragmentRegistry) -> Result<Vec<String>> {
+pub fn check_image_dependencies(image: &str, store: &FragmentStore) -> Result<Vec<String>> {
     let mut dependents = Vec::new();
-
-    for fragment in registry.list() {
-        if let Some(fragment_image) = &fragment.image
-            && fragment_image == image
-        {
-            dependents.push(fragment.name.clone());
+    for fragment in store.list_all()? {
+        if !fragment.image.is_empty() && fragment.image == image {
+            dependents.push(fragment.name);
         }
     }
-
     Ok(dependents)
 }
 
 /// Check if a path is currently mounted by any process
-///
-/// Reads /proc/*/mountinfo to check if the path appears as a mount point
-///
-/// # Arguments
-/// * `path` - The path to check
-///
-/// # Returns
-/// * `Ok(true)` - Path is mounted
-/// * `Ok(false)` - Path is not mounted
-/// * `Err` - If there's an error reading mountinfo
 pub fn is_path_mounted(path: &Path) -> Result<bool> {
     let proc_dir = Path::new("/proc");
 
     if !proc_dir.exists() {
-        // If /proc doesn't exist, assume not mounted (e.g., in some containers)
         return Ok(false);
     }
 
@@ -107,7 +76,6 @@ pub fn is_path_mounted(path: &Path) -> Result<bool> {
         let dir_name = entry.file_name();
         let dir_name_str = dir_name.to_string_lossy();
 
-        // Check if this is a PID directory (numeric name)
         if !dir_name_str.chars().all(|c| c.is_ascii_digit()) {
             continue;
         }
@@ -117,11 +85,8 @@ pub fn is_path_mounted(path: &Path) -> Result<bool> {
             continue;
         }
 
-        // Read mountinfo and check for our path
         if let Ok(content) = fs::read_to_string(&mountinfo_path) {
             for line in content.lines() {
-                // mountinfo format: fields are space-separated
-                // Field 5 is the mount point
                 let fields: Vec<&str> = line.split_whitespace().collect();
                 if fields.len() >= 5 {
                     let mount_point = fields[4];
@@ -137,17 +102,12 @@ pub fn is_path_mounted(path: &Path) -> Result<bool> {
 }
 
 /// Get list of running fragments that use a specific image
-fn get_running_fragments_using_image<'a>(
-    image: &'a str,
-    registry: &'a FragmentRegistry,
-) -> Vec<&'a FragmentInfo> {
-    registry
-        .list()
+fn get_running_fragments_using_image(image: &str, store: &FragmentStore) -> Vec<SessionMeta> {
+    store
+        .list_all()
+        .unwrap_or_default()
         .into_iter()
-        .filter(|f| {
-            f.status == FragmentStatus::Running
-                && f.image.as_ref().map(|img| img == image).unwrap_or(false)
-        })
+        .filter(|f| !f.image.is_empty() && f.image == image && session_is_alive(f))
         .collect()
 }
 
@@ -166,9 +126,7 @@ fn confirm_deletion(message: &str, skip_confirm: bool) -> Result<bool> {
 }
 
 pub fn exec(ctx: CommandContext, args: DeleteArgs) -> anyhow::Result<()> {
-    let CommandContext {
-        paths, registry, ..
-    } = ctx;
+    let CommandContext { paths, store, .. } = ctx;
     let DeleteArgs {
         name,
         force,
@@ -176,18 +134,19 @@ pub fn exec(ctx: CommandContext, args: DeleteArgs) -> anyhow::Result<()> {
         yes,
     } = args;
 
+    FragmentStore::validate_name(&name)?;
     println!("{} {}", "Destroying fragment:".red().bold(), name.cyan());
 
-    let fragment = match registry.get(&name) {
-        Some(f) => f.clone(),
+    let fragment = match store.load(&name)? {
+        Some(f) => f,
         None => {
             error_with_prefix("Error:", &format!("Fragment '{}' not found", name));
             std::process::exit(1);
         }
     };
 
-    // Check if fragment is running
-    if fragment.status == FragmentStatus::Running && !force {
+    let alive = session_is_alive(&fragment);
+    if alive && !force {
         error_with_prefix(
             "Error:",
             "Fragment is running. Use --force to destroy anyway",
@@ -195,13 +154,12 @@ pub fn exec(ctx: CommandContext, args: DeleteArgs) -> anyhow::Result<()> {
         std::process::exit(1);
     }
 
-    // Check for rootfs dependencies before deletion
     let rootfs_path = find_fragment_rootfs(&name, &paths);
     let mut should_remove_rootfs = remove_rootfs;
 
-    if let Some(ref image_name) = fragment.image {
-        // Check if other fragments depend on this image
-        let dependents = check_image_dependencies(image_name, registry)?;
+    if !fragment.image.is_empty() {
+        let image_name = &fragment.image;
+        let dependents = check_image_dependencies(image_name, store)?;
         let other_dependents: Vec<&String> = dependents.iter().filter(|d| *d != &name).collect();
 
         if !other_dependents.is_empty() {
@@ -218,8 +176,7 @@ pub fn exec(ctx: CommandContext, args: DeleteArgs) -> anyhow::Result<()> {
                 ),
             );
 
-            // Check if any dependent fragments are running
-            let running_dependents = get_running_fragments_using_image(image_name, registry);
+            let running_dependents = get_running_fragments_using_image(image_name, store);
             if !running_dependents.is_empty() {
                 warn_with_prefix(
                     "WARNING:",
@@ -245,7 +202,6 @@ pub fn exec(ctx: CommandContext, args: DeleteArgs) -> anyhow::Result<()> {
                 }
             }
 
-            // Only remove rootfs if explicitly requested
             if !remove_rootfs {
                 println!(
                     "{} Image '{}' is shared. Use --remove-rootfs to also delete the rootfs",
@@ -257,7 +213,6 @@ pub fn exec(ctx: CommandContext, args: DeleteArgs) -> anyhow::Result<()> {
         }
     }
 
-    // Check if rootfs is mounted before attempting removal
     if should_remove_rootfs
         && let Some(ref rootfs) = rootfs_path
         && is_path_mounted(rootfs)?
@@ -277,41 +232,41 @@ pub fn exec(ctx: CommandContext, args: DeleteArgs) -> anyhow::Result<()> {
         should_remove_rootfs = false;
     }
 
-    // Show PID info and terminate if running
-    if let Some(pid) = fragment.pid
-        && fragment.status == FragmentStatus::Running
-    {
-        let ref_ts = fragment
-            .last_validated
-            .unwrap_or(fragment.created_at)
-            .max(fragment.created_at);
-        println!("  {} Terminating PID {}", "→".yellow(), pid);
-        if let Err(e) =
-            crate::commands::stop::send_validated_signal(pid, ref_ts, nix::sys::signal::Signal::SIGKILL)
-        {
+    if alive {
+        let _ = store.update(&name, |m| {
+            m.stop_requested = true;
+        });
+        println!("  {} Terminating PID {}", "→".yellow(), fragment.command_pid);
+        if let Err(e) = crate::commands::stop::signal_fragment(&fragment, true) {
             warn(&format!("{}", e));
         }
     }
 
-    // Remove from registry
-    registry.remove(&name)?;
-    success("Removed from registry");
+    if !fragment.image.is_empty() {
+        let pool_path = crate::fragment_pool::pool_dir(&fragment.image);
+        if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
+            let _ = pool.release_session_pid(fragment.daemon_pid, &name);
+        }
+    }
 
-    // Clean up storage state file
+    store.remove(&name)?;
+    success("Removed from fragment store");
+
+    crate::layer::remove(&crate::layer::session_layer_dir(&paths.layers(), &name));
+
+    // Clean up any legacy storage state file
     let storage_dir = paths.storage();
     let state_path = storage_dir.join(format!("{}.json", name));
     if state_path.exists() {
         if let Err(e) = fs::remove_file(&state_path) {
             warn(&format!("Failed to delete from storage: {}", e));
         } else {
-            success("Cleaned up storage");
+            success("Cleaned up legacy storage");
         }
     }
 
-    // Remove rootfs if requested
     if should_remove_rootfs {
         if let Some(rootfs) = rootfs_path {
-            // Final confirmation for rootfs deletion if not using --yes
             if !yes && !force {
                 let confirmed = confirm_deletion(
                     &format!(
@@ -324,23 +279,14 @@ pub fn exec(ctx: CommandContext, args: DeleteArgs) -> anyhow::Result<()> {
                     println!("{} Rootfs deletion skipped", "ℹ".blue());
                 } else {
                     match fs::remove_dir_all(&rootfs) {
-                        Ok(_) => {
-                            success(&format!("Removed rootfs: {}", rootfs.display()));
-                        }
-                        Err(e) => {
-                            warn(&format!("Failed to remove rootfs: {}", e));
-                        }
+                        Ok(_) => success(&format!("Removed rootfs: {}", rootfs.display())),
+                        Err(e) => warn(&format!("Failed to remove rootfs: {}", e)),
                     }
                 }
             } else {
-                // --yes or --force was specified, proceed with deletion
                 match fs::remove_dir_all(&rootfs) {
-                    Ok(_) => {
-                        success(&format!("Removed rootfs: {}", rootfs.display()));
-                    }
-                    Err(e) => {
-                        warn(&format!("Failed to remove rootfs: {}", e));
-                    }
+                    Ok(_) => success(&format!("Removed rootfs: {}", rootfs.display())),
+                    Err(e) => warn(&format!("Failed to remove rootfs: {}", e)),
                 }
             }
         } else {
