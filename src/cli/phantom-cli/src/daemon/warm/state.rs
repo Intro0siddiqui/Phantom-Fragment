@@ -143,6 +143,7 @@ pub struct ActiveSession {
     pub last_detached: Option<Instant>,
     pub exit_code: Option<i32>,
     pub image: String,
+    pub rootfs_path: PathBuf,
     pub profile: Option<String>,
     pub is_frozen: bool,
     pub client_relay: Option<UnixStream>,
@@ -279,7 +280,7 @@ pub struct MotherPool {
 
 impl MotherPool {
     pub fn new(target_size: usize, spawner: MotherSpawner) -> Self {
-        let cap = target_size.max(1);
+        let cap = target_size;
         Self {
             target_size: cap,
             next_seq: AtomicU64::new(1),
@@ -436,6 +437,8 @@ impl MotherPool {
     }
 }
 
+pub type WarmPoolMap = HashMap<(String, String), (DaemonConfig, Arc<MotherPool>)>;
+
 pub struct DaemonState {
     pub config: DaemonConfig,
     pub running: Arc<AtomicBool>,
@@ -447,12 +450,67 @@ pub struct DaemonState {
     pub total_response_time_ms: Arc<AtomicU64>,
     pub cgroup_active: Arc<AtomicBool>,
     pub mother_pool: Arc<MotherPool>,
+    /// Multi-image warm pools keyed by `(image, security_profile)` for the unified supervisor.
+    pub warm_pools: Arc<Mutex<WarmPoolMap>>,
+    pub idle_exit: bool,
+    pub idle_grace: Duration,
+    pub last_activity: Arc<Mutex<Instant>>,
     pub active_sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
     pub pending_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
     pub ipam: Arc<Mutex<network_rs::SubnetAllocator>>,
 }
 
 impl DaemonState {
+    pub fn touch_activity(&self) {
+        if let Ok(mut ts) = self.last_activity.lock() {
+            *ts = Instant::now();
+        }
+    }
+
+    pub fn is_completely_idle(&self) -> bool {
+        if !self.idle_exit {
+            return false;
+        }
+        let elapsed = self
+            .last_activity
+            .lock()
+            .map(|t| t.elapsed())
+            .unwrap_or_default();
+        if elapsed < self.idle_grace {
+            return false;
+        }
+        let no_sessions = self
+            .active_sessions
+            .lock()
+            .map(|s| s.is_empty())
+            .unwrap_or(false);
+        let no_pending = self
+            .pending_sessions
+            .lock()
+            .map(|p| p.is_empty())
+            .unwrap_or(false);
+        let no_children = self
+            .children
+            .lock()
+            .map(|c| c.is_empty())
+            .unwrap_or(false);
+        let no_warm_pools = self
+            .warm_pools
+            .lock()
+            .map(|pools| {
+                pools.values().all(|(_, pool)| {
+                    pool.target_size == 0
+                        && pool
+                            .inner
+                            .lock()
+                            .map(|i| i.in_flight == 0 && i.spawning == 0)
+                            .unwrap_or(false)
+                })
+            })
+            .unwrap_or(false);
+        no_sessions && no_pending && no_children && no_warm_pools
+    }
+
     pub fn get_health_status(&self) -> HealthStatus {
         let uptime = self.start_time.elapsed().as_secs();
         let total = self.total_requests.load(Ordering::Relaxed);
@@ -589,6 +647,20 @@ pub struct WarmDaemon {
 
 impl WarmDaemon {
     pub fn new(config: DaemonConfig) -> Result<Self> {
+        Self::new_with_options(config, false, Duration::from_secs(0))
+    }
+
+    /// Create a unified on-demand supervisor that starts with zero warm mothers
+    /// and auto-exits after `idle_grace` when no sessions or warm pools remain.
+    pub fn new_unified(config: DaemonConfig, idle_grace: Duration) -> Result<Self> {
+        Self::new_with_options(config, true, idle_grace)
+    }
+
+    fn new_with_options(
+        config: DaemonConfig,
+        idle_exit: bool,
+        idle_grace: Duration,
+    ) -> Result<Self> {
         if let Some(parent) = config.socket_path.parent() {
             fs::create_dir_all(parent)
                 .with_context(|| format!("Failed to create socket directory: {:?}", parent))?;
@@ -643,19 +715,25 @@ impl WarmDaemon {
             .unwrap_or(0);
 
         let listener_fd = listener.as_raw_fd();
-        let target_size = config.pool_size.max(1);
+        let target_size = if idle_exit {
+            config.pool_size
+        } else {
+            config.pool_size.max(1)
+        };
         let spawner: MotherSpawner =
             Arc::new(|cfg, d_id, seq| spawn_pooled_mother(cfg, d_id, seq, None));
         let mother_pool = Arc::new(MotherPool::new(target_size, spawner));
 
-        // Synchronously warm the first single-use mother so the daemon is
-        // immediately ready to serve upon bind; replenish any remaining slots
-        // asynchronously in the background.
-        let initial_seq = mother_pool.next_seq.fetch_add(1, Ordering::Relaxed);
-        let first_mother = spawn_pooled_mother(&config, daemon_id, initial_seq, Some(listener_fd))?;
-        mother_pool.push_ready(first_mother);
-        if target_size > 1 {
-            mother_pool.schedule_replenish(&config, daemon_id);
+        // Synchronously warm the first single-use mother only when a non-zero
+        // initial pool is requested (legacy per-image warm daemon).
+        if target_size > 0 {
+            let initial_seq = mother_pool.next_seq.fetch_add(1, Ordering::Relaxed);
+            let first_mother =
+                spawn_pooled_mother(&config, daemon_id, initial_seq, Some(listener_fd))?;
+            mother_pool.push_ready(first_mother);
+            if target_size > 1 {
+                mother_pool.schedule_replenish(&config, daemon_id);
+            }
         }
 
         let metrics_port = config.metrics_port;
@@ -671,6 +749,10 @@ impl WarmDaemon {
             total_response_time_ms: Arc::new(AtomicU64::new(0)),
             cgroup_active: Arc::new(AtomicBool::new(false)),
             mother_pool,
+            warm_pools: Arc::new(Mutex::new(HashMap::new())),
+            idle_exit,
+            idle_grace,
+            last_activity: Arc::new(Mutex::new(Instant::now())),
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
             pending_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
             ipam: Arc::new(Mutex::new(
@@ -685,7 +767,9 @@ impl WarmDaemon {
             metrics_server_handle: None,
         };
 
-        daemon.start_metrics_server()?;
+        if metrics_port > 0 {
+            daemon.start_metrics_server()?;
+        }
         Ok(daemon)
     }
 
@@ -918,6 +1002,7 @@ impl WarmDaemon {
                                 if !self.state.running.load(Ordering::SeqCst) {
                                     break;
                                 }
+                                self.state.touch_activity();
 
                                 let std_stream = match stream.into_std() {
                                     Ok(s) => s,
@@ -955,6 +1040,10 @@ impl WarmDaemon {
                             log::debug!("Pruned {} dead children", pruned);
                         }
                         self.state.check_idle_freeze();
+                        if self.state.is_completely_idle() {
+                            log::info!("Unified supervisor idle grace elapsed; shutting down cleanly");
+                            self.state.running.store(false, Ordering::SeqCst);
+                        }
                     }
                 }
                 if !self.state.running.load(Ordering::SeqCst) {
@@ -976,6 +1065,17 @@ impl WarmDaemon {
         let drained = self.state.mother_pool.shutdown();
         for mut mother in drained {
             mother.teardown();
+        }
+        let multi_pools: Vec<Arc<MotherPool>> = self
+            .state
+            .warm_pools
+            .lock()
+            .map(|mut map| map.drain().map(|(_, (_, pool))| pool).collect())
+            .unwrap_or_default();
+        for pool in multi_pools {
+            for mut mother in pool.shutdown() {
+                mother.teardown();
+            }
         }
         if let Some(handle) = self.metrics_server_handle.take() {
             let _ = handle.join();
@@ -1036,10 +1136,12 @@ impl Drop for WarmDaemon {
         // The pool's writable layer lives in this daemon's mount namespace, so
         // it is already unmounted by the time the mother is gone. Only the host
         // directory is left to remove.
-        crate::layer::remove_warm_mother_layers(
-            &self.state.config.layers_path,
-            &self.state.config.image,
-        );
+        if !self.state.config.image.is_empty() {
+            crate::layer::remove_warm_mother_layers(
+                &self.state.config.layers_path,
+                &self.state.config.image,
+            );
+        }
     }
 }
 

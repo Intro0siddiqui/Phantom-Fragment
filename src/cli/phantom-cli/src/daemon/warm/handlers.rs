@@ -68,6 +68,18 @@ pub(super) fn handle_client(state: &Arc<DaemonState>, stream: &mut UnixStream) -
             close_fds(&fds);
             res
         }
+        MessageType::PoolEnsure => {
+            close_fds(&fds);
+            handle_pool_ensure(state, stream, &msg.payload)
+        }
+        MessageType::PoolRemove => {
+            close_fds(&fds);
+            handle_pool_remove(state, stream, &msg.payload)
+        }
+        MessageType::PoolList => {
+            close_fds(&fds);
+            handle_pool_list(state, stream)
+        }
         MessageType::Shutdown => {
             close_fds(&fds);
             state.running.store(false, Ordering::SeqCst);
@@ -87,6 +99,34 @@ pub(super) fn handle_client(state: &Arc<DaemonState>, stream: &mut UnixStream) -
             send_error(stream, &error)
         }
     }
+}
+
+fn resolve_request_config(state: &DaemonState, request: &ExecRequest) -> Result<DaemonConfig> {
+    let mut cfg = state.config.clone();
+    if let Some(image) = request.env.get(IMAGE_ENV)
+        && !image.is_empty()
+    {
+        cfg.image = image.clone();
+    }
+    if let Some(rootfs) = request.env.get(ROOTFS_ENV)
+        && !rootfs.is_empty()
+    {
+        let rootfs_pb = PathBuf::from(rootfs);
+        if !rootfs_pb.is_dir() {
+            anyhow::bail!(
+                "Requested rootfs '{}' does not exist or is not a directory",
+                rootfs_pb.display()
+            );
+        }
+        cfg.rootfs_path = rootfs_pb;
+    }
+    if let Some(profile) = request.env.get(PROFILE_ENV)
+        && !profile.is_empty()
+    {
+        cfg.security_profile = profile.clone();
+        cfg.mother_name = profile.clone();
+    }
+    Ok(cfg)
 }
 
 fn handle_exec(
@@ -310,8 +350,9 @@ fn handle_session_exec(
         let _ = nix::fcntl::fcntl(&pty_master, nix::fcntl::FcntlArg::F_SETFL(oflags));
     }
 
-    let chroot_cwd = validate_and_translate_cwd(&state.config, request.cwd.as_deref())?;
-    validate_command_in_rootfs(&state.config, &request.command)?;
+    let req_cfg = resolve_request_config(state, request)?;
+    let chroot_cwd = validate_and_translate_cwd(&req_cfg, request.cwd.as_deref())?;
+    validate_command_in_rootfs(&req_cfg, &request.command)?;
 
     let restart_policy = match request.env.get(RESTART_POLICY_ENV) {
         Some(raw) => crate::healthcheck::RestartPolicy::parse_str(raw)?,
@@ -410,13 +451,15 @@ fn handle_session_exec(
     mother_request.env.remove(CAP_ADD_ENV);
     mother_request.env.remove(PORTS_ENV);
     mother_request.env.remove(TTY_ENV);
+    mother_request.env.remove(IMAGE_ENV);
+    mother_request.env.remove(ROOTFS_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());
     mother_request
         .env
         .insert("PHANTOM_DAEMON_ID".to_string(), state.daemon_id.to_string());
-    let rootfs_str = state.config.rootfs_path.to_string_lossy();
+    let rootfs_str = req_cfg.rootfs_path.to_string_lossy();
     if !rootfs_str.is_empty() && rootfs_str != "/" {
         mother_request
             .env
@@ -432,7 +475,7 @@ fn handle_session_exec(
     // the store says the session is dead, so its layer is garbage.
     crate::layer::remove(&session_layer);
     let (mother_pid, mother_stream, mother_cgroup) = spawn_mother_process_with_volumes(
-        &state.config,
+        &req_cfg,
         &session_cgroup_name,
         None,
         Some((session_layer.clone(), LayerKind::Disk)),
@@ -501,8 +544,8 @@ fn handle_session_exec(
 
     let meta = SessionMeta {
         name: session_name.to_string(),
-        image: state.config.image.clone(),
-        profile: Some(state.config.security_profile.clone()),
+        image: req_cfg.image.clone(),
+        profile: Some(req_cfg.security_profile.clone()),
         daemon_pid: std::process::id(),
         command_pid,
         socket: state.config.socket_path.clone(),
@@ -555,8 +598,9 @@ fn handle_session_exec(
             None
         },
         exit_code: None,
-        image: state.config.image.clone(),
-        profile: Some(state.config.security_profile.clone()),
+        image: req_cfg.image.clone(),
+        rootfs_path: req_cfg.rootfs_path.clone(),
+        profile: Some(req_cfg.security_profile.clone()),
         is_frozen: false,
         client_relay: client_relay_daemon,
         exit_tx: None,
@@ -698,60 +742,117 @@ fn execute_command(
         anyhow::bail!("Invalid command: contains unsafe characters");
     }
 
-    let profile_name = request
-        .env
-        .get(PROFILE_ENV)
-        .map(String::as_str)
-        .unwrap_or(state.config.security_profile.as_str());
-    if profile_name != state.config.security_profile {
-        anyhow::bail!(
-            "{} warm pool '{}' is bound to profile '{}' but request asked for '{}'",
-            PROFILE_MISMATCH_MARKER,
-            state.config.mother_name,
-            state.config.security_profile,
-            profile_name
-        );
+    let is_unified = state.idle_exit || state.config.image.is_empty();
+    let req_cfg = if is_unified {
+        resolve_request_config(state, request)?
+    } else {
+        let profile_name = request
+            .env
+            .get(PROFILE_ENV)
+            .map(String::as_str)
+            .unwrap_or(state.config.security_profile.as_str());
+        if profile_name != state.config.security_profile {
+            anyhow::bail!(
+                "{} warm pool '{}' is bound to profile '{}' but request asked for '{}'",
+                PROFILE_MISMATCH_MARKER,
+                state.config.mother_name,
+                state.config.security_profile,
+                profile_name
+            );
+        }
+        state.config.clone()
+    };
+
+    let chroot_cwd = validate_and_translate_cwd(&req_cfg, request.cwd.as_deref())?;
+    validate_command_in_rootfs(&req_cfg, &request.command)?;
+
+    enum ExecMother<'a> {
+        Pooled(CheckedOutMother<'a>),
+        MultiPooled {
+            pool: Arc<MotherPool>,
+            handle: Option<MotherHandle>,
+        },
+        Owned(MotherHandle),
+    }
+    impl ExecMother<'_> {
+        fn handle_ref(&self) -> &MotherHandle {
+            match self {
+                ExecMother::Pooled(g) => g.handle.as_ref().unwrap(),
+                ExecMother::MultiPooled { handle, .. } => handle.as_ref().unwrap(),
+                ExecMother::Owned(h) => h,
+            }
+        }
+    }
+    impl Drop for ExecMother<'_> {
+        fn drop(&mut self) {
+            match self {
+                ExecMother::MultiPooled { pool, handle } => {
+                    if let Some(h) = handle.take() {
+                        pool.release_used(h);
+                    }
+                }
+                ExecMother::Owned(h) => h.teardown(),
+                ExecMother::Pooled(_) => {}
+            }
+        }
     }
 
-    let chroot_cwd = validate_and_translate_cwd(&state.config, request.cwd.as_deref())?;
-    validate_command_in_rootfs(&state.config, &request.command)?;
+    let selected_pool: Option<(DaemonConfig, Arc<MotherPool>)> = if is_unified {
+        state
+            .warm_pools
+            .lock()
+            .unwrap()
+            .get(&(req_cfg.image.clone(), req_cfg.security_profile.clone()))
+            .cloned()
+    } else {
+        None
+    };
 
-    // Checkout is normally O(1) and non-blocking, but a replenishing
-    // mother is only milliseconds away during bursts. Wait briefly
-    // (driving replenishment) before signalling busy, so concurrent
-    // clients queue on the pool instead of failing instantly; genuine
-    // overload still falls through to the cold-start marker below.
-    let mother = {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
-        loop {
-            if let Some(m) = state.mother_pool.checkout() {
-                break m;
+    let guard = if !is_unified {
+        let mother = {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+            loop {
+                if let Some(m) = state.mother_pool.checkout() {
+                    break m;
+                }
+                if std::time::Instant::now() >= deadline
+                    || !state.running.load(std::sync::atomic::Ordering::SeqCst)
+                {
+                    anyhow::bail!(
+                        "{} no ready mother in pool '{}' (target={})",
+                        POOL_BUSY_MARKER,
+                        state.config.mother_name,
+                        state.mother_pool.target_size
+                    );
+                }
+                state
+                    .mother_pool
+                    .schedule_replenish(&state.config, state.daemon_id);
+                std::thread::sleep(std::time::Duration::from_millis(5));
             }
-            if std::time::Instant::now() >= deadline
-                || !state.running.load(std::sync::atomic::Ordering::SeqCst)
-            {
-                anyhow::bail!(
-                    "{} no ready mother in pool '{}' (target={})",
-                    POOL_BUSY_MARKER,
-                    state.config.mother_name,
-                    state.mother_pool.target_size
-                );
+        };
+        state
+            .mother_pool
+            .schedule_replenish(&state.config, state.daemon_id);
+        ExecMother::Pooled(CheckedOutMother {
+            pool: &state.mother_pool,
+            handle: Some(mother),
+        })
+    } else if let Some((ref pool_cfg, ref pool)) = selected_pool {
+        if let Some(m) = pool.checkout() {
+            pool.schedule_replenish(pool_cfg, state.daemon_id);
+            ExecMother::MultiPooled {
+                pool: Arc::clone(pool),
+                handle: Some(m),
             }
-            state
-                .mother_pool
-                .schedule_replenish(&state.config, state.daemon_id);
-            std::thread::sleep(std::time::Duration::from_millis(5));
+        } else {
+            let seq = state.mother_pool.next_seq.fetch_add(1, Ordering::Relaxed);
+            ExecMother::Owned(spawn_pooled_mother(&req_cfg, state.daemon_id, seq, None)?)
         }
+    } else {
+        let seq = state.mother_pool.next_seq.fetch_add(1, Ordering::Relaxed);
+        ExecMother::Owned(spawn_pooled_mother(&req_cfg, state.daemon_id, seq, None)?)
     };
-    let guard = CheckedOutMother {
-        pool: &state.mother_pool,
-        handle: Some(mother),
-    };
-
-    // Immediately trigger background replenishment to keep pool warm.
-    state
-        .mother_pool
-        .schedule_replenish(&state.config, state.daemon_id);
 
     if request.env.contains_key(VOLUMES_ENV)
         || request.env.contains_key(CAP_ADD_ENV)
@@ -770,13 +871,15 @@ fn execute_command(
     mother_request.env.remove(CAP_ADD_ENV);
     mother_request.env.remove(PORTS_ENV);
     mother_request.env.remove(TTY_ENV);
+    mother_request.env.remove(IMAGE_ENV);
+    mother_request.env.remove(ROOTFS_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());
     mother_request
         .env
         .insert("PHANTOM_DAEMON_ID".to_string(), state.daemon_id.to_string());
-    let rootfs_str = state.config.rootfs_path.to_string_lossy();
+    let rootfs_str = req_cfg.rootfs_path.to_string_lossy();
     if !rootfs_str.is_empty() && rootfs_str != "/" {
         mother_request
             .env
@@ -786,9 +889,9 @@ fn execute_command(
 
     let payload = serialize_exec_request(&mother_request)?;
     let mother_stream = guard
-        .handle
+        .handle_ref()
+        .stream
         .as_ref()
-        .and_then(|m| m.stream.as_ref())
         .context("checked-out warm mother has no socket")?;
 
     write_message_with_fds(
@@ -1310,6 +1413,137 @@ pub(super) fn parse_ports_env(raw: Option<&str>) -> Result<Vec<network_rs::PortF
     network_rs::validate_port_specs(&parsed)
         .map_err(|e| anyhow::anyhow!("invalid PHANTOM_PORTS entry: {e}"))?;
     Ok(parsed)
+}
+
+fn handle_pool_ensure(
+    state: &Arc<DaemonState>,
+    stream: &mut UnixStream,
+    payload: &[u8],
+) -> Result<()> {
+    let req: PoolEnsureRequest =
+        serde_json::from_slice(payload).context("Invalid PoolEnsureRequest payload")?;
+    if req.image.is_empty() {
+        return send_error(stream, "PoolEnsure requires a non-empty image name");
+    }
+    if !req.rootfs_path.is_dir() {
+        return send_error(
+            stream,
+            &format!(
+                "PoolEnsure rootfs '{}' does not exist",
+                req.rootfs_path.display()
+            ),
+        );
+    }
+
+    let key = (req.image.clone(), req.security_profile.clone());
+    let mut pool_cfg = state.config.clone();
+    pool_cfg.image = req.image;
+    pool_cfg.rootfs_path = req.rootfs_path;
+    pool_cfg.security_profile = req.security_profile.clone();
+    pool_cfg.mother_name = req.security_profile;
+    pool_cfg.pool_size = req.size;
+
+    let spawner: MotherSpawner =
+        Arc::new(|cfg, d_id, seq| spawn_pooled_mother(cfg, d_id, seq, None));
+    let new_pool = Arc::new(MotherPool::new(req.size, spawner));
+
+    let old_pool = {
+        let mut map = state.warm_pools.lock().unwrap();
+        if req.size == 0 {
+            map.remove(&key).map(|(_, p)| p)
+        } else {
+            map.insert(key, (pool_cfg.clone(), Arc::clone(&new_pool)))
+                .map(|(_, p)| p)
+        }
+    };
+    if let Some(old) = old_pool {
+        for mut mother in old.shutdown() {
+            mother.teardown();
+        }
+    }
+    if req.size > 0 {
+        new_pool.schedule_replenish(&pool_cfg, state.daemon_id);
+    }
+
+    send_response(
+        stream,
+        MessageType::ExecResponse,
+        &ExecResponse {
+            exit_code: 0,
+            pid: std::process::id(),
+            error: None,
+        },
+    )
+}
+
+fn handle_pool_remove(
+    state: &Arc<DaemonState>,
+    stream: &mut UnixStream,
+    payload: &[u8],
+) -> Result<()> {
+    let req: PoolRemoveRequest =
+        serde_json::from_slice(payload).context("Invalid PoolRemoveRequest payload")?;
+    let removed: Vec<(String, Arc<MotherPool>)> = {
+        let mut map = state.warm_pools.lock().unwrap();
+        let keys: Vec<(String, String)> = map
+            .keys()
+            .filter(|(img, prof)| {
+                img == &req.image
+                    && req
+                        .security_profile
+                        .as_ref()
+                        .is_none_or(|target| target == prof)
+            })
+            .cloned()
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| map.remove(&k).map(|(cfg, p)| (cfg.image, p)))
+            .collect()
+    };
+
+    for (image, pool) in removed {
+        for mut mother in pool.shutdown() {
+            mother.teardown();
+        }
+        crate::layer::remove_warm_mother_layers(&state.config.layers_path, &image);
+    }
+
+    send_response(
+        stream,
+        MessageType::ExecResponse,
+        &ExecResponse {
+            exit_code: 0,
+            pid: std::process::id(),
+            error: None,
+        },
+    )
+}
+
+fn handle_pool_list(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()> {
+    let entries: Vec<PoolStatusEntry> = {
+        let map = state.warm_pools.lock().unwrap();
+        let mut list: Vec<PoolStatusEntry> = map
+            .iter()
+            .map(|((image, profile), (_, pool))| {
+                let inner = pool.inner.lock().unwrap();
+                PoolStatusEntry {
+                    image: image.clone(),
+                    security_profile: profile.clone(),
+                    target_size: pool.target_size,
+                    ready: inner.ready.len(),
+                    in_flight: inner.in_flight,
+                }
+            })
+            .collect();
+        list.sort_by(|a, b| {
+            a.image
+                .cmp(&b.image)
+                .then(a.security_profile.cmp(&b.security_profile))
+        });
+        list
+    };
+    let payload = serde_json::to_vec(&entries)?;
+    write_message(stream, &Message::new(MessageType::PoolListResponse, payload))
 }
 
 #[cfg(test)]

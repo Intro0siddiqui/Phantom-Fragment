@@ -252,4 +252,61 @@ mod tests {
         }
         assert_eq!(pool.schedule_replenish(&cfg, 7), 0);
     }
+
+    #[test]
+    fn test_pool_rpc_message_types_roundtrip() {
+        for mt in [
+            MessageType::PoolEnsure,
+            MessageType::PoolRemove,
+            MessageType::PoolList,
+            MessageType::PoolListResponse,
+        ] {
+            let msg = Message::new(mt, b"{}".to_vec());
+            let bytes = msg.serialize().unwrap();
+            let decoded = Message::deserialize(&bytes).unwrap();
+            assert_eq!(decoded.msg_type, mt);
+            assert_eq!(decoded.payload, b"{}");
+        }
+    }
+
+    #[test]
+    fn test_unified_supervisor_pool_zero_and_idle_exit() {
+        let temp = tempfile::TempDir::new().unwrap();
+        let sock = temp.path().join("supervisor.sock");
+        let layers = temp.path().join("layers");
+        let cfg = DaemonConfig {
+            socket_path: sock.clone(),
+            rootfs_path: PathBuf::new(),
+            hardware_profile: None,
+            metrics_port: 0,
+            mother_name: "sandbox".to_string(),
+            security_profile: "sandbox".to_string(),
+            image: String::new(),
+            max_sessions: 16,
+            layers_path: layers,
+            pool_size: 0,
+        };
+
+        let mut daemon = WarmDaemon::new_unified(cfg, Duration::from_millis(250)).unwrap();
+        let handle = std::thread::spawn(move || daemon.run_test_loop());
+
+        // Wait until responsive
+        let mut ready = false;
+        for _ in 0..30 {
+            if ping_daemon(&sock).unwrap_or(false) {
+                ready = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert!(ready, "unified supervisor failed to respond to ping");
+
+        // Pool list should be empty
+        let pools = pool_list(&sock).unwrap();
+        assert!(pools.is_empty());
+
+        // Without active sessions or warm pools, supervisor must auto-exit after idle_grace
+        handle.join().unwrap().unwrap();
+        assert!(!sock.exists(), "supervisor socket should be cleaned up on idle exit");
+    }
 }

@@ -41,6 +41,10 @@ pub const CAP_ADD_ENV: &str = "PHANTOM_CAP_ADD";
 pub const PORTS_ENV: &str = "PHANTOM_PORTS";
 /// Reserved wire-carrier env key for whether the session requested a TTY.
 pub const TTY_ENV: &str = "PHANTOM_TTY";
+/// Reserved wire-carrier env key for target image name on the unified supervisor.
+pub const IMAGE_ENV: &str = "PHANTOM_IMAGE";
+/// Reserved wire-carrier env key for target rootfs path on the unified supervisor.
+pub const ROOTFS_ENV: &str = "PHANTOM_ROOTFS";
 
 /// Marker prefix for a pool/profile mismatch in an error response.
 ///
@@ -84,6 +88,10 @@ pub enum MessageType {
     Freeze = 0x0E,
     Unfreeze = 0x0F,
     SessionExec = 0x10,
+    PoolEnsure = 0x11,
+    PoolRemove = 0x12,
+    PoolList = 0x13,
+    PoolListResponse = 0x14,
     Error = 0xFF,
 }
 
@@ -106,6 +114,10 @@ impl From<u8> for MessageType {
             0x0E => MessageType::Freeze,
             0x0F => MessageType::Unfreeze,
             0x10 => MessageType::SessionExec,
+            0x11 => MessageType::PoolEnsure,
+            0x12 => MessageType::PoolRemove,
+            0x13 => MessageType::PoolList,
+            0x14 => MessageType::PoolListResponse,
             0xFF => MessageType::Error,
             _ => MessageType::Error,
         }
@@ -820,4 +832,31 @@ pub(super) fn parse_exec_response_with_id(payload: &[u8]) -> Result<(ExecRespons
         },
         req_id,
     ))
+}
+
+/// Request payload for `MessageType::PoolEnsure` (JSON-encoded).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PoolEnsureRequest {
+    pub image: String,
+    pub rootfs_path: PathBuf,
+    pub security_profile: String,
+    pub size: usize,
+}
+
+/// Request payload for `MessageType::PoolRemove` (JSON-encoded).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PoolRemoveRequest {
+    pub image: String,
+    #[serde(default)]
+    pub security_profile: Option<String>,
+}
+
+/// Status entry returned by `MessageType::PoolListResponse` (JSON-encoded `Vec<PoolStatusEntry>`).
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PoolStatusEntry {
+    pub image: String,
+    pub security_profile: String,
+    pub target_size: usize,
+    pub ready: usize,
+    pub in_flight: usize,
 }

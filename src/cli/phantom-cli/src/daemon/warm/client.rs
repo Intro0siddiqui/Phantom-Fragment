@@ -903,3 +903,189 @@ fn daemon_main(args: &[String]) -> anyhow::Result<()> {
 
     Ok(())
 }
+
+/// Ensure the single unified on-demand supervisor (`<runtime_dir>/supervisor.sock`)
+/// is running and responsive, auto-starting it under an advisory lock if needed.
+pub fn ensure_supervisor() -> Result<PathBuf> {
+    use std::process::Stdio;
+
+    let paths = crate::config::PhantomPaths::new();
+    let socket_path = paths.supervisor_socket();
+
+    if socket_path.exists() && ping_daemon(&socket_path).unwrap_or(false) {
+        return Ok(socket_path);
+    }
+
+    if let Some(parent) = socket_path.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Failed to create supervisor dir {:?}", parent))?;
+    }
+
+    let lock_path = paths.supervisor_lock();
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("Failed to open supervisor lock {:?}", lock_path))?;
+    lock_file
+        .lock()
+        .with_context(|| format!("Failed to acquire supervisor lock {:?}", lock_path))?;
+
+    // Double-check after acquiring lock in case another process just started it.
+    if socket_path.exists() && ping_daemon(&socket_path).unwrap_or(false) {
+        return Ok(socket_path);
+    }
+
+    let mut cmd = Command::new(std::env::current_exe()?);
+    cmd.arg("--internal-supervisor");
+    cmd.arg("--socket");
+    cmd.arg(&socket_path);
+    cmd.arg("--max-sessions");
+    cmd.arg("64");
+    cmd.arg("--idle-grace-secs");
+    cmd.arg("5");
+    cmd.stdin(Stdio::null());
+
+    let log_dir = paths.logs();
+    let _ = fs::create_dir_all(&log_dir);
+    let log_path = log_dir.join("supervisor.log");
+    let (stdout, stderr) = match fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&log_path)
+    {
+        Ok(file) => {
+            let stderr = file.try_clone().map(Stdio::from).unwrap_or(Stdio::null());
+            (Stdio::from(file), stderr)
+        }
+        Err(_) => (Stdio::null(), Stdio::null()),
+    };
+    cmd.stdout(stdout);
+    cmd.stderr(stderr);
+
+    let mut child = cmd.spawn().context("Failed to spawn unified supervisor")?;
+
+    for _ in 0..50 {
+        std::thread::sleep(Duration::from_millis(20));
+        if let Ok(Some(status)) = child.try_wait() {
+            anyhow::bail!("Unified supervisor exited during startup with status: {}", status);
+        }
+        if socket_path.exists() && ping_daemon(&socket_path).unwrap_or(false) {
+            return Ok(socket_path);
+        }
+    }
+
+    let _ = child.kill();
+    let _ = child.wait();
+    anyhow::bail!("Unified supervisor failed to start (socket not ready)")
+}
+
+/// Ask the unified supervisor to ensure a warm mother pool of `size` for `(image, security_profile)`.
+#[allow(dead_code)]
+pub fn pool_ensure(socket_path: &Path, req: &PoolEnsureRequest) -> Result<()> {
+    let mut stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("Failed to connect to supervisor at {:?}", socket_path))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    let payload = serde_json::to_vec(req)?;
+    write_message(&mut stream, &Message::new(MessageType::PoolEnsure, payload))?;
+    let resp = read_message(&mut stream)?;
+    if resp.msg_type == MessageType::Error {
+        let parsed = parse_exec_response(&resp.payload).ok();
+        anyhow::bail!(
+            "{}",
+            parsed
+                .and_then(|r| r.error)
+                .unwrap_or_else(|| "PoolEnsure failed".to_string())
+        );
+    }
+    Ok(())
+}
+
+/// Ask the unified supervisor to remove a warm mother pool for `image` (optionally scoped to a profile).
+#[allow(dead_code)]
+pub fn pool_remove(socket_path: &Path, req: &PoolRemoveRequest) -> Result<()> {
+    let mut stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("Failed to connect to supervisor at {:?}", socket_path))?;
+    stream.set_read_timeout(Some(Duration::from_secs(10))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    let payload = serde_json::to_vec(req)?;
+    write_message(&mut stream, &Message::new(MessageType::PoolRemove, payload))?;
+    let resp = read_message(&mut stream)?;
+    if resp.msg_type == MessageType::Error {
+        let parsed = parse_exec_response(&resp.payload).ok();
+        anyhow::bail!(
+            "{}",
+            parsed
+                .and_then(|r| r.error)
+                .unwrap_or_else(|| "PoolRemove failed".to_string())
+        );
+    }
+    Ok(())
+}
+
+/// List active warm pools managed by the unified supervisor.
+#[allow(dead_code)]
+pub fn pool_list(socket_path: &Path) -> Result<Vec<PoolStatusEntry>> {
+    let mut stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("Failed to connect to supervisor at {:?}", socket_path))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(5))).ok();
+    write_message(&mut stream, &Message::new(MessageType::PoolList, vec![]))?;
+    let resp = read_message(&mut stream)?;
+    if resp.msg_type != MessageType::PoolListResponse {
+        anyhow::bail!("Unexpected response type for PoolList: {:?}", resp.msg_type);
+    }
+    let entries: Vec<PoolStatusEntry> = serde_json::from_slice(&resp.payload)?;
+    Ok(entries)
+}
+
+/// Entry point for running as the unified on-demand supervisor (`--internal-supervisor`).
+pub fn run_supervisor_mode(args: &[String]) -> anyhow::Result<()> {
+    let args = args.to_vec();
+    std::thread::Builder::new()
+        .name("phantom-supervisor".to_string())
+        .spawn(move || supervisor_main(&args))
+        .context("Failed to spawn supervisor thread")?
+        .join()
+        .map_err(|_| anyhow::anyhow!("Unified supervisor thread panicked"))?
+}
+
+fn supervisor_main(args: &[String]) -> anyhow::Result<()> {
+    use clap::Parser;
+
+    #[derive(Parser)]
+    struct SupervisorArgs {
+        #[arg(long, hide = true)]
+        internal_supervisor: bool,
+
+        #[arg(long)]
+        socket: String,
+
+        #[arg(long, default_value_t = 64)]
+        max_sessions: usize,
+
+        #[arg(long, default_value_t = 5)]
+        idle_grace_secs: u64,
+    }
+
+    let args = SupervisorArgs::parse_from(args);
+    let config = DaemonConfig {
+        socket_path: PathBuf::from(args.socket),
+        rootfs_path: PathBuf::new(),
+        hardware_profile: None,
+        metrics_port: 0,
+        mother_name: "sandbox".to_string(),
+        security_profile: "sandbox".to_string(),
+        image: String::new(),
+        max_sessions: args.max_sessions,
+        layers_path: crate::config::PhantomPaths::new().layers(),
+        pool_size: 0,
+    };
+
+    let mut daemon = WarmDaemon::new_unified(config, Duration::from_secs(args.idle_grace_secs))?;
+    daemon.run()?;
+    Ok(())
+}

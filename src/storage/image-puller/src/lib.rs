@@ -615,6 +615,17 @@ impl ImagePuller {
     }
 
     /// Get path to a rootfs for an image (manual or automatic)
+    /// Synchronously resolve a usable cached rootfs directory for `image_ref`, if present.
+    pub fn cached_rootfs_path(&self, image_ref: &str) -> Result<Option<PathBuf>> {
+        let simple_name = image_dir_name(image_ref)?;
+        let rootfs_path = self.rootfs_base.join(&simple_name);
+        if rootfs_path.exists() && self.usable_cached_rootfs(&rootfs_path, &simple_name) {
+            Ok(Some(rootfs_path))
+        } else {
+            Ok(None)
+        }
+    }
+
     pub async fn get_rootfs(&self, image_ref: &str, auto_pull: bool) -> Result<PathBuf> {
         let simple_name = image_dir_name(image_ref)?;
         let rootfs_path = self.rootfs_base.join(&simple_name);

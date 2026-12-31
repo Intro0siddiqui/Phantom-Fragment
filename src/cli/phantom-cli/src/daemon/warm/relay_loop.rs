@@ -241,6 +241,7 @@ struct RespawnedSession {
 
 fn spawn_session_instance(
     state: &Arc<DaemonState>,
+    session_cfg: &DaemonConfig,
     session_name: &str,
     launch_spec: &crate::session::SessionLaunchSpec,
     volumes: &[crate::volume_spec::VolumeMount],
@@ -305,9 +306,11 @@ fn spawn_session_instance(
     env.remove(CAP_ADD_ENV);
     env.remove(PORTS_ENV);
     env.remove(TTY_ENV);
+    env.remove(IMAGE_ENV);
+    env.remove(ROOTFS_ENV);
     env.insert("PHANTOM_WARM".to_string(), "1".to_string());
     env.insert("PHANTOM_DAEMON_ID".to_string(), state.daemon_id.to_string());
-    let rootfs_str = state.config.rootfs_path.to_string_lossy();
+    let rootfs_str = session_cfg.rootfs_path.to_string_lossy();
     if !rootfs_str.is_empty() && rootfs_str != "/" {
         env.insert("PHANTOM_ROOTFS".to_string(), rootfs_str.into_owned());
     }
@@ -317,7 +320,7 @@ fn spawn_session_instance(
         args: launch_spec.args.clone(),
         env,
         cwd: launch_spec.cwd.clone(),
-        hardware_profile: state.config.hardware_profile.clone(),
+        hardware_profile: session_cfg.hardware_profile.clone(),
         session: Some(session_name.to_string()),
         freeze_after: None,
         detach: true,
@@ -328,9 +331,9 @@ fn spawn_session_instance(
         "phantom_warm_mother_{}_{}_g{}",
         state.daemon_id, session_name, generation
     );
-    let session_layer = crate::layer::session_layer_dir(&state.config.layers_path, session_name);
+    let session_layer = crate::layer::session_layer_dir(&session_cfg.layers_path, session_name);
     let (mother_pid, mother_stream, mother_cgroup) = spawn_mother_process_with_volumes(
-        &state.config,
+        session_cfg,
         &session_cgroup_name,
         None,
         Some((session_layer, LayerKind::Disk)),
@@ -742,8 +745,26 @@ pub(super) fn mother_waiter_loop(
                 break exit_code;
             }
         };
+        let session_cfg = {
+            let sessions = state.active_sessions.lock().unwrap();
+            let mut cfg = state.config.clone();
+            if let Some(s) = sessions.get(&session_name) {
+                if !s.image.is_empty() {
+                    cfg.image = s.image.clone();
+                }
+                if !s.rootfs_path.as_os_str().is_empty() {
+                    cfg.rootfs_path = s.rootfs_path.clone();
+                }
+                if let Some(ref prof) = s.profile {
+                    cfg.security_profile = prof.clone();
+                    cfg.mother_name = prof.clone();
+                }
+            }
+            cfg
+        };
         let mut respawned = match spawn_session_instance(
             &state,
+            &session_cfg,
             &session_name,
             &spec,
             &session_volumes,
@@ -874,9 +895,11 @@ pub(super) fn mother_waiter_loop(
         &session_name,
     ));
 
-    let pool_path = crate::fragment_pool::pool_dir(&state.config.image);
-    if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
-        let _ = pool.release_session_pid(std::process::id(), &session_name);
+    if !state.config.image.is_empty() {
+        let pool_path = crate::fragment_pool::pool_dir(&state.config.image);
+        if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
+            let _ = pool.release_session_pid(std::process::id(), &session_name);
+        }
     }
 }
 

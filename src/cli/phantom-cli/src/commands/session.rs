@@ -247,37 +247,51 @@ pub fn create_with_options_and_cwd(opts: &SessionCreateOptions<'_>, cwd: Option<
         }
     }
 
-    let mut pool = FragmentPool::load(image).with_context(|| {
-        format!(
-            "warm pool for '{}' not found; create one with `phantom warm create {}`",
-            image, image
-        )
-    })?;
+    // Prefer an existing per-image warm pool if one was explicitly created;
+    // otherwise auto-start and reuse the single unified on-demand supervisor.
+    let mut warm_lease: Option<(FragmentPool, u32)> = None;
+    let mut unified_rootfs: Option<std::path::PathBuf> = None;
 
-    let mut acquired = pool.acquire_session_pid(name);
-    if acquired.is_err() {
-        let mut refilled = false;
-        while let Some(slot) = pool.missing_slots().first().copied() {
-            if let Ok(pid) = crate::commands::warm::refill_slot(&pool, slot) {
-                let _ = pool.register_pid(pid);
-                refilled = true;
-            } else {
-                break;
+    let socket_path = if let Ok(mut pool) = FragmentPool::load(image) {
+        let mut acquired = pool.acquire_session_pid(name);
+        if acquired.is_err() {
+            let mut refilled = false;
+            while let Some(slot) = pool.missing_slots().first().copied() {
+                if let Ok(pid) = crate::commands::warm::refill_slot(&pool, slot) {
+                    let _ = pool.register_pid(pid);
+                    refilled = true;
+                } else {
+                    break;
+                }
+            }
+            if refilled {
+                acquired = pool.acquire_session_pid(name);
             }
         }
-        if refilled {
-            acquired = pool.acquire_session_pid(name);
-        }
-    }
-
-    let pid = acquired?;
-
-    let socket_path = match pool.socket_path_for_pid(pid) {
-        Some(s) => s,
-        None => {
-            let _ = pool.release_session_pid(pid, name);
-            anyhow::bail!("No socket found for warm daemon PID {}", pid);
-        }
+        let pid = acquired?;
+        let sock = match pool.socket_path_for_pid(pid) {
+            Some(s) => s,
+            None => {
+                let _ = pool.release_session_pid(pid, name);
+                anyhow::bail!("No socket found for warm daemon PID {}", pid);
+            }
+        };
+        warm_lease = Some((pool, pid));
+        sock
+    } else {
+        let puller = image_puller::ImagePuller::new()
+            .context("Failed to initialize ImagePuller for on-demand session")?;
+        let rootfs = puller
+            .cached_rootfs_path(image)?
+            .ok_or_else(|| {
+                anyhow::anyhow!(
+                    "image '{}' is not cached locally; pull it first with `phantom pull {}`",
+                    image,
+                    image
+                )
+            })?;
+        unified_rootfs = Some(rootfs);
+        crate::daemon::ensure_supervisor()?
     };
 
     let command_name = cmd
@@ -312,7 +326,16 @@ pub fn create_with_options_and_cwd(opts: &SessionCreateOptions<'_>, cwd: Option<
     env.remove(CAP_ADD_ENV);
     env.remove(PORTS_ENV);
     env.remove(TTY_ENV);
+    env.remove(crate::daemon::IMAGE_ENV);
+    env.remove(crate::daemon::ROOTFS_ENV);
     env.insert(PROFILE_ENV.to_string(), profile.to_string());
+    if let Some(ref rootfs) = unified_rootfs {
+        env.insert(crate::daemon::IMAGE_ENV.to_string(), image.to_string());
+        env.insert(
+            crate::daemon::ROOTFS_ENV.to_string(),
+            rootfs.to_string_lossy().into_owned(),
+        );
+    }
     if restart != crate::healthcheck::RestartPolicy::No {
         env.insert(RESTART_POLICY_ENV.to_string(), restart.as_str().to_string());
     }
@@ -354,7 +377,9 @@ pub fn create_with_options_and_cwd(opts: &SessionCreateOptions<'_>, cwd: Option<
     let resp = match exec_session_in_daemon(&socket_path, &request) {
         Ok(r) => r,
         Err(e) => {
-            let _ = pool.release_session_pid(pid, name);
+            if let Some((mut pool, pid)) = warm_lease {
+                let _ = pool.release_session_pid(pid, name);
+            }
             return Err(e);
         }
     };

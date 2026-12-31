@@ -30,6 +30,16 @@ impl PhantomPaths {
         self.runtime.clone()
     }
 
+    /// Unified on-demand supervisor Unix socket (`<runtime_dir>/supervisor.sock`).
+    pub fn supervisor_socket(&self) -> PathBuf {
+        self.runtime.join("supervisor.sock")
+    }
+
+    /// Advisory lock file serializing unified supervisor auto-start (`<runtime_dir>/supervisor.lock`).
+    pub fn supervisor_lock(&self) -> PathBuf {
+        self.runtime.join("supervisor.lock")
+    }
+
     pub fn logs(&self) -> PathBuf {
         self.base.join("logs")
     }
