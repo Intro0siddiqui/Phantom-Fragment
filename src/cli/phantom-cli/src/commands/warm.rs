@@ -142,7 +142,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             size,
             supervise: _,
             profile,
-            max_sessions,
+            max_sessions: _,
         } => {
             if size == 0 {
                 anyhow::bail!("Pool size must be at least 1");
@@ -162,51 +162,33 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             println!("{}", "Done".green());
             info("Rootfs:", &rootfs_path.display().to_string());
 
-            let pid_file_dir = pool_dir(&image);
-            std::fs::create_dir_all(&pid_file_dir).ok();
-
-            let killed = kill_existing_daemons(&pid_file_dir)?;
+            // Retire any legacy per-image warm daemon processes for this image so
+            // they do not compete with the unified supervisor.
+            let legacy_dir = pool_dir(&image);
+            let killed = kill_existing_daemons(&legacy_dir).unwrap_or(0);
             if killed > 0 {
-                println!("{} Killed {} existing daemon(s)", "✓".green(), killed);
+                println!("{} Stopped {} legacy per-image daemon(s)", "✓".green(), killed);
+            }
+            if legacy_dir.exists() {
+                let _ = FragmentPool::remove(&image);
             }
 
-            print!("\n{} Starting daemon processes... ", "→".yellow());
-
-            let mut registered_pids: Vec<u32> = Vec::new();
-
-            for i in 0..size {
-                let pid_file = pid_file_dir.join(format!("daemon_{}.pid", i));
-
-                match start_daemon_in_rootfs(&rootfs_path, &pid_file, &profile, max_sessions) {
-                    Ok(pid) => {
-                        println!("  {} Daemon {} started (PID: {})", "✓".green(), i, pid);
-                        registered_pids.push(pid);
-                    }
-                    Err(e) => {
-                        println!("  {} Failed to start daemon {}: {:?}", "⚠".yellow(), i, e);
-                    }
-                }
-            }
-
-            if registered_pids.is_empty() {
-                println!("{}", "Failed".red());
-                anyhow::bail!("Failed to start any daemon processes");
-            }
-            println!("{} {} fragments ready", "✓".green(), registered_pids.len());
-
-            let rootfs_str = rootfs_path.display().to_string();
-            let _pool = FragmentPool::new_with_pids(
-                image.clone(),
-                rootfs_str,
-                registered_pids.clone(),
-                profile.clone(),
-                max_sessions,
+            print!("\n{} Registering pool with unified supervisor... ", "→".yellow());
+            let sup_sock = crate::daemon::ensure_supervisor()?;
+            crate::daemon::pool_ensure(
+                &sup_sock,
+                &crate::daemon::PoolEnsureRequest {
+                    image: image.clone(),
+                    rootfs_path: rootfs_path.clone(),
+                    security_profile: profile.clone(),
+                    size,
+                },
             )?;
+            println!("{}", "Done".green());
 
             success(&format!(
-                "Fragment pool created for '{}' with {} fragments",
-                image,
-                registered_pids.len()
+                "Fragment pool created for '{}' (profile '{}', size {})",
+                image, profile, size
             ));
             println!(
                 "{} Use 'phantom run --warm {} <command>' to run commands",
@@ -218,13 +200,33 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
         WarmCommands::List => {
             print_header("Fragment Pools");
             print_divider_full();
-            let pools = FragmentPool::list()?;
-            if pools.is_empty() {
+            let sup_sock = crate::config::PhantomPaths::new().supervisor_socket();
+            let sup_pools = if sup_sock.exists()
+                && crate::daemon::ping_daemon(&sup_sock).unwrap_or(false)
+            {
+                crate::daemon::pool_list(&sup_sock).unwrap_or_default()
+            } else {
+                Vec::new()
+            };
+            let legacy_pools = FragmentPool::list().unwrap_or_default();
+
+            if sup_pools.is_empty() && legacy_pools.is_empty() {
                 println!("\n{} No fragment pools found.", "ℹ".cyan());
             } else {
                 println!();
-                for pool in pools {
-                    println!("  Image: {}", pool.image.yellow());
+                for entry in sup_pools {
+                    println!("  Image: {}", entry.image.yellow());
+                    println!("  Profile: {}", entry.security_profile);
+                    println!(
+                        "  Target: {} | Ready: {} | Warming: {}",
+                        entry.target_size,
+                        entry.ready.to_string().green(),
+                        entry.in_flight.to_string().yellow()
+                    );
+                    println!();
+                }
+                for pool in legacy_pools {
+                    println!("  Image: {} (legacy)", pool.image.yellow());
                     println!("  Rootfs: {}", pool.rootfs_path);
                     println!("  Pool Size: {}", pool.pool_size);
                     println!(
@@ -245,22 +247,29 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             print_header("Remove Fragment Pool");
             print_divider_full();
             println!("\n{} Removing fragment pool for: {}", "→".yellow(), image);
-            // Kill the daemons before deleting the directory: otherwise the
-            // PID files vanish with it and the daemons (now setsid'd and
-            // reparented to init) leak as orphans listening on unlinked
-            // sockets. See D12 in warm-exec-v2.md.
+            let sup_sock = crate::config::PhantomPaths::new().supervisor_socket();
+            if sup_sock.exists() && crate::daemon::ping_daemon(&sup_sock).unwrap_or(false) {
+                crate::daemon::pool_remove(
+                    &sup_sock,
+                    &crate::daemon::PoolRemoveRequest {
+                        image: image.clone(),
+                        security_profile: None,
+                    },
+                )?;
+            }
+            // Also clean up any legacy per-image pool daemons and directories.
             let dir = pool_dir(&image);
             let killed = kill_existing_daemons(&dir).unwrap_or(0);
             if killed > 0 {
-                println!("{} Stopped {} daemon(s).", "→".yellow(), killed);
+                println!("{} Stopped {} legacy daemon(s).", "→".yellow(), killed);
             }
-            // The daemons are SIGKILLed, so `Drop` never removes the pool
-            // layer; do it here instead.
             crate::layer::remove_warm_mother_layers(
                 &crate::config::PhantomPaths::new().layers(),
                 &image,
             );
-            FragmentPool::remove(&image)?;
+            if dir.exists() {
+                FragmentPool::remove(&image)?;
+            }
             println!("{} Fragment pool removed.", "✓".green().bold());
             Ok(())
         }
@@ -268,7 +277,22 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             print_header("Remove All Fragment Pools");
             print_divider_full();
             println!("\n{} Removing all fragment pools...", "→".yellow());
-            // Stop every daemon first, same reason as Remove.
+            let sup_sock = crate::config::PhantomPaths::new().supervisor_socket();
+            if sup_sock.exists()
+                && crate::daemon::ping_daemon(&sup_sock).unwrap_or(false)
+                && let Ok(entries) = crate::daemon::pool_list(&sup_sock)
+            {
+                for entry in entries {
+                    let _ = crate::daemon::pool_remove(
+                        &sup_sock,
+                        &crate::daemon::PoolRemoveRequest {
+                            image: entry.image,
+                            security_profile: Some(entry.security_profile),
+                        },
+                    );
+                }
+            }
+            // Also stop and remove any legacy per-image daemons.
             let pools_dir = crate::config::PhantomPaths::new().fragment_pools();
             if pools_dir.exists()
                 && let Ok(entries) = std::fs::read_dir(&pools_dir)
@@ -386,6 +410,34 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             print_header("Daemon Status");
             print_divider_full();
             println!("\n{} Checking status for: {}", "→".yellow(), image);
+
+            let sup_sock = crate::config::PhantomPaths::new().supervisor_socket();
+            if sup_sock.exists()
+                && crate::daemon::ping_daemon(&sup_sock).unwrap_or(false)
+                && let Ok(entries) = crate::daemon::pool_list(&sup_sock)
+            {
+                let matching: Vec<_> = entries.into_iter().filter(|e| e.image == image).collect();
+                if !matching.is_empty() {
+                    println!("{} Unified supervisor is running and responsive", "✓".green());
+                    println!("{} Socket: {:?}", "→".cyan(), sup_sock);
+                    for entry in &matching {
+                        println!(
+                            "  Pool '{}' (profile '{}'): {} ready / {} target ({} warming)",
+                            entry.image, entry.security_profile, entry.ready, entry.target_size, entry.in_flight
+                        );
+                    }
+                    if let Ok(metrics) = crate::daemon::get_metrics_from_daemon(&sup_sock) {
+                        println!("\n{} Metrics:", "→".yellow());
+                        println!("  Uptime: {} seconds", metrics.uptime_secs);
+                        println!("  Total requests: {}", metrics.total_requests);
+                        println!("  Failed requests: {}", metrics.failed_requests);
+                        println!("  Active children: {}", metrics.active_children);
+                        println!("  Avg response time: {:.2}ms", metrics.avg_response_time_ms);
+                        println!("  Cgroup active: {}", metrics.cgroup_active);
+                    }
+                    return Ok(());
+                }
+            }
 
             let pool_path = pool_dir(&image);
 
@@ -557,39 +609,63 @@ async fn run_benchmark(iterations: usize, _size: usize, image: Option<&str>) -> 
     let cold_avg = cold_total / iterations as f64;
     println!("Host /bin/true average: {:.2}ms", cold_avg);
 
-    let pools = FragmentPool::list().unwrap_or_default();
-    let Some((pool_meta, socket_path)) = find_live_pool_socket(&pools, image) else {
-        if let Some(img) = image {
-            println!(
-                "
-{} No live warm daemon responding for image '{}'. Create one with `phantom warm create {} [size]`.",
-                "⚠".yellow(),
-                img,
-                img
-            );
-        } else if pools.is_empty() {
-            println!(
-                "
-{} No active warm pools found. Create one with `phantom warm create <image> [size]`.",
-                "ℹ".cyan()
-            );
-        } else {
-            println!(
-                "
-{} Found {} registered pool(s), but none have a live responding daemon. Recreate one with `phantom warm create <image> [size]`.",
-                "⚠".yellow(),
-                pools.len()
-            );
-        }
-        return Ok(());
+    let sup_sock = crate::config::PhantomPaths::new().supervisor_socket();
+    let sup_match = if sup_sock.exists()
+        && crate::daemon::ping_daemon(&sup_sock).unwrap_or(false)
+        && let Ok(entries) = crate::daemon::pool_list(&sup_sock)
+    {
+        entries
+            .into_iter()
+            .find(|e| image.is_none_or(|img| e.image == img))
+    } else {
+        None
+    };
+
+    let (bench_image, bench_slots, socket_path, bench_env) = if let Some(entry) = sup_match {
+        let mut env = std::collections::HashMap::new();
+        env.insert(crate::daemon::IMAGE_ENV.to_string(), entry.image.clone());
+        env.insert(
+            crate::daemon::PROFILE_ENV.to_string(),
+            entry.security_profile.clone(),
+        );
+        (entry.image, entry.target_size, sup_sock, env)
+    } else {
+        let pools = FragmentPool::list().unwrap_or_default();
+        let Some((pool_meta, socket_path)) = find_live_pool_socket(&pools, image) else {
+            if let Some(img) = image {
+                println!(
+                    "\n{} No live warm daemon responding for image '{}'. Create one with `phantom warm create {} [size]`.",
+                    "⚠".yellow(),
+                    img,
+                    img
+                );
+            } else if pools.is_empty() {
+                println!(
+                    "\n{} No active warm pools found. Create one with `phantom warm create <image> [size]`.",
+                    "ℹ".cyan()
+                );
+            } else {
+                println!(
+                    "\n{} Found {} registered pool(s), but none have a live responding daemon. Recreate one with `phantom warm create <image> [size]`.",
+                    "⚠".yellow(),
+                    pools.len()
+                );
+            }
+            return Ok(());
+        };
+        (
+            pool_meta.image,
+            pool_meta.pool_size,
+            socket_path,
+            std::collections::HashMap::new(),
+        )
     };
 
     println!(
-        "
-{} Benchmarking live warm pool '{}' ({} slots, socket {:?}) for {} iterations...",
+        "\n{} Benchmarking live warm pool '{}' ({} slots, socket {:?}) for {} iterations...",
         "→".yellow(),
-        pool_meta.image,
-        pool_meta.pool_size,
+        bench_image,
+        bench_slots,
         socket_path,
         iterations
     );
@@ -597,7 +673,7 @@ async fn run_benchmark(iterations: usize, _size: usize, image: Option<&str>) -> 
     let request = crate::daemon::ExecRequest {
         command: "/bin/true".to_string(),
         args: Vec::new(),
-        env: std::collections::HashMap::new(),
+        env: bench_env,
         cwd: None,
         hardware_profile: None,
         session: None,
@@ -645,7 +721,7 @@ async fn run_benchmark(iterations: usize, _size: usize, image: Option<&str>) -> 
         println!(
             "{} Warm '{}' /bin/true: avg {:.2}ms (min {:.2}ms, max {:.2}ms, {}/{} ok)",
             "✓".green(),
-            pool_meta.image,
+            bench_image,
             warm_avg,
             warm_min,
             warm_max,

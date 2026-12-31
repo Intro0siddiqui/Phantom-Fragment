@@ -113,6 +113,7 @@ pub struct FragmentPool {
 }
 
 impl FragmentPool {
+    #[cfg(test)]
     pub fn new_with_pids(
         image: String,
         rootfs_path: String,
@@ -625,6 +626,7 @@ impl FragmentPool {
         }
     }
 
+    #[cfg(test)]
     pub fn save(&self) -> Result<()> {
         let lock_path = pool_lock_path(&self.pool_path);
         let _lock = PoolLock::acquire(&lock_path)?;

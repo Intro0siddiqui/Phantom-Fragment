@@ -539,7 +539,7 @@ async fn handle_exec_start(state: Arc<ApiState>, exec_id: String, body: &[u8]) -
             Some(rec.working_dir.clone())
         },
         hardware_profile: None,
-        session: None,
+        session: Some(rec.container_id.clone()),
         freeze_after: None,
         detach: req.detach,
     };

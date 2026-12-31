@@ -219,12 +219,12 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i
     Ok((0, false))
 }
 
-/// Execute a one-shot command on a running warm daemon with captured stdout and
-/// stderr streams (`stream_id = 1` for stdout, `2` for stderr).
+/// Execute a headless command on a running warm daemon or unified supervisor
+/// with captured stdout and stderr streams (`stream_id = 1` for stdout, `2` for stderr).
 ///
-/// Unlike `exec_session_headless`, this sends `request.session = None` so the
-/// daemon routes to `execute_command` instead of trying to create a new named
-/// session (which would collide with an already-running container session).
+/// When `request.session` is `Some(name)`, routes via `MessageType::SessionExec`
+/// so the command runs inside that live session's mother, namespaces, and writable
+/// overlay layer. When `request.session` is `None`, routes via `MessageType::Exec`.
 #[cfg(feature = "docker-api")]
 pub fn exec_oneshot_headless<F>(
     socket_path: &Path,
@@ -237,8 +237,12 @@ where
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use std::os::unix::io::AsFd;
 
-    let mut req = request.clone();
-    req.session = None;
+    let req = request.clone();
+    let msg_type = if req.session.is_some() {
+        MessageType::SessionExec
+    } else {
+        MessageType::Exec
+    };
     let payload = serialize_exec_request(&req)?;
 
     let mut stream = UnixStream::connect(socket_path)
@@ -261,7 +265,7 @@ where
         nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NONBLOCK)
             .context("create stderr pipe for headless exec")?;
 
-    let msg = Message::new(MessageType::Exec, payload);
+    let msg = Message::new(msg_type, payload);
     let stdio = [
         devnull.as_raw_fd(),
         stdout_w.as_raw_fd(),
@@ -983,7 +987,6 @@ pub fn ensure_supervisor() -> Result<PathBuf> {
 }
 
 /// Ask the unified supervisor to ensure a warm mother pool of `size` for `(image, security_profile)`.
-#[allow(dead_code)]
 pub fn pool_ensure(socket_path: &Path, req: &PoolEnsureRequest) -> Result<()> {
     let mut stream = UnixStream::connect(socket_path)
         .with_context(|| format!("Failed to connect to supervisor at {:?}", socket_path))?;
@@ -1005,7 +1008,6 @@ pub fn pool_ensure(socket_path: &Path, req: &PoolEnsureRequest) -> Result<()> {
 }
 
 /// Ask the unified supervisor to remove a warm mother pool for `image` (optionally scoped to a profile).
-#[allow(dead_code)]
 pub fn pool_remove(socket_path: &Path, req: &PoolRemoveRequest) -> Result<()> {
     let mut stream = UnixStream::connect(socket_path)
         .with_context(|| format!("Failed to connect to supervisor at {:?}", socket_path))?;
@@ -1027,7 +1029,6 @@ pub fn pool_remove(socket_path: &Path, req: &PoolRemoveRequest) -> Result<()> {
 }
 
 /// List active warm pools managed by the unified supervisor.
-#[allow(dead_code)]
 pub fn pool_list(socket_path: &Path) -> Result<Vec<PoolStatusEntry>> {
     let mut stream = UnixStream::connect(socket_path)
         .with_context(|| format!("Failed to connect to supervisor at {:?}", socket_path))?;

@@ -126,6 +126,12 @@ fn resolve_request_config(state: &DaemonState, request: &ExecRequest) -> Result<
         cfg.security_profile = profile.clone();
         cfg.mother_name = profile.clone();
     }
+    if cfg.rootfs_path.as_os_str().is_empty() && !cfg.image.is_empty() {
+        let map = state.warm_pools.lock().unwrap();
+        if let Some((pool_cfg, _)) = map.get(&(cfg.image.clone(), cfg.security_profile.clone())) {
+            cfg.rootfs_path = pool_cfg.rootfs_path.clone();
+        }
+    }
     Ok(cfg)
 }
 

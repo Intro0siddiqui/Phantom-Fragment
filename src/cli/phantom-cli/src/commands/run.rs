@@ -535,6 +535,58 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
         // would be pure latency. The cold path below does that work only when a
         // warm fragment cannot serve the request.
         if warm {
+            let sup_sock = crate::config::PhantomPaths::new().supervisor_socket();
+            if sup_sock.exists()
+                && crate::daemon::ping_daemon(&sup_sock).unwrap_or(false)
+                && let Ok(sup_pools) = crate::daemon::pool_list(&sup_sock)
+            {
+                let target_profile = requested_profile.as_deref().unwrap_or("sandbox");
+                if let Some(entry) = sup_pools
+                    .iter()
+                    .find(|p| p.image == *image_ref && p.security_profile == target_profile)
+                {
+                    ui::info(
+                        "Using warm pool:",
+                        &format!(
+                            "{} ready / {} target (profile '{}')",
+                            entry.ready, entry.target_size, entry.security_profile
+                        ),
+                    );
+                    let mut warm_env = HashMap::new();
+                    for (k, v) in env_file_entries.iter().chain(cli_env_entries.iter()) {
+                        if !is_reserved_wire_key(k) {
+                            warm_env.insert(k.clone(), v.clone());
+                        }
+                    }
+                    warm_env.insert(crate::daemon::IMAGE_ENV.to_string(), image_ref.clone());
+                    match fork_from_daemon(
+                        0,
+                        &final_command,
+                        &sup_sock,
+                        hardware_profile.as_ref(),
+                        Some(target_profile),
+                        warm_env,
+                    ) {
+                        Ok(exit_code) => {
+                            if exit_code != 0 {
+                                ui::error_with_prefix(
+                                    "✗",
+                                    &format!("Command exited with code: {}", exit_code),
+                                );
+                                std::process::exit(exit_code);
+                            }
+                            return Ok(());
+                        }
+                        Err(e) => {
+                            ui::warn(&format!(
+                                "Warm pool execution failed: {:?}, falling back to cold",
+                                e
+                            ));
+                        }
+                    }
+                }
+            }
+
             use crate::fragment_pool::FragmentPool;
             if let Ok(pools) = FragmentPool::list() {
                 if let Some(pool_meta) = pools.iter().find(|p| p.image == *image_ref) {

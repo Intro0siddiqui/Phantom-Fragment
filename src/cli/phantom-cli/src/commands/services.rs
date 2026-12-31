@@ -7,7 +7,6 @@ use tokio_stream::StreamExt;
 
 use crate::commands::CommandContext;
 use crate::commands::session::{self, SessionCreateOptions};
-use crate::commands::warm::{self, WarmCommands};
 use crate::config::{Config, ServiceConfig};
 use crate::fragment_pool::FragmentPool;
 use crate::healthcheck::RestartPolicy;
@@ -725,34 +724,29 @@ async fn up(
             svc.restart
         };
 
+        // Sessions auto-use the unified on-demand supervisor when no legacy
+        // per-image pool exists; only ensure the image rootfs is pulled locally.
         if FragmentPool::load(&svc.image).is_err() {
-            ui::info(
-                "Warm pool",
-                &format!(
-                    "Creating pool for '{}' (profile '{}')...",
-                    svc.image, profile
-                ),
-            );
-            let warm_ctx = CommandContext::new(ctx.config, ctx.store);
-            if let Err(e) = warm::exec(
-                warm_ctx,
-                WarmCommands::Create {
-                    image: svc.image.clone(),
-                    size: 1,
-                    supervise: true,
-                    profile: profile.to_string(),
-                    max_sessions: 16,
-                },
-            )
-            .await
-            {
-                rollback_started(&started);
-                return Err(e).with_context(|| {
-                    format!(
-                        "failed to prepare warm pool '{}' for service '{}'",
-                        svc.image, svc_name
-                    )
-                });
+            let puller = image_puller::ImagePuller::new()
+                .context("failed to initialize ImagePuller for service")?;
+            let is_cached = puller
+                .cached_rootfs_path(&svc.image)
+                .map(|p| p.is_some())
+                .unwrap_or(false);
+            if !is_cached {
+                ui::info(
+                    "Image",
+                    &format!("Pulling '{}' for service '{}'...", svc.image, svc_name),
+                );
+                if let Err(e) = puller.get_rootfs(&svc.image, true).await {
+                    rollback_started(&started);
+                    return Err(e).with_context(|| {
+                        format!(
+                            "failed to pull image '{}' for service '{}'",
+                            svc.image, svc_name
+                        )
+                    });
+                }
             }
         }
 
