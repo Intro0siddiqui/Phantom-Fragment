@@ -165,34 +165,30 @@ impl FragmentRegistry {
             .collect()
     }
 
+    /// Execute a transactional read-modify-write on a single fragment while holding
+    /// the exclusive registry lock (reloading from disk first and saving atomically
+    /// before releasing the lock).
+    pub fn with_locked_fragment<T, F>(&mut self, name: &str, f: F) -> Result<T>
+    where
+        F: FnOnce(&mut FragmentInfo) -> Result<T>,
+    {
+        let _lock = RegistryLock::acquire(&self.lock_path())?;
+        self.reload_locked()?;
+        let fragment = self
+            .fragments
+            .get_mut(name)
+            .ok_or_else(|| anyhow::anyhow!("Fragment '{}' not found", name))?;
+        let res = f(fragment);
+        self.save_locked()?;
+        res
+    }
+
     /// Update fragment status
     pub fn update_status(&mut self, name: &str, status: FragmentStatus) -> Result<()> {
         let _lock = RegistryLock::acquire(&self.lock_path())?;
         self.reload_locked()?;
         if let Some(fragment) = self.fragments.get_mut(name) {
             fragment.status = status;
-            self.save_locked()
-        } else {
-            anyhow::bail!("Fragment not found: {}", name)
-        }
-    }
-
-    pub fn update_pid(&mut self, name: &str, pid: u32) -> Result<()> {
-        let _lock = RegistryLock::acquire(&self.lock_path())?;
-        self.reload_locked()?;
-        if let Some(fragment) = self.fragments.get_mut(name) {
-            fragment.pid = Some(pid);
-            self.save_locked()
-        } else {
-            anyhow::bail!("Fragment not found: {}", name)
-        }
-    }
-
-    pub fn update_validated(&mut self, name: &str, timestamp: u64) -> Result<()> {
-        let _lock = RegistryLock::acquire(&self.lock_path())?;
-        self.reload_locked()?;
-        if let Some(fragment) = self.fragments.get_mut(name) {
-            fragment.last_validated = Some(timestamp);
             self.save_locked()
         } else {
             anyhow::bail!("Fragment not found: {}", name)

@@ -121,7 +121,27 @@ impl AdaptiveEngine {
 
         match mode {
             ExecutionMode::Sandbox | ExecutionMode::Hardened => {
-                self.spawn_sandboxed(command, mode, hardware, security_policy)
+                self.spawn_sandboxed(command, mode, hardware, security_policy, false)
+            }
+            ExecutionMode::Wasm => self.spawn_wasm(command, hardware, security_policy),
+        }
+    }
+
+    /// Spawn a background/detached child process in its own session with stdin/stdout/stderr
+    /// redirected to `/dev/null` so callers (and parent shell pipelines) do not hang waiting
+    /// for inherited pipe FDs to close.
+    pub fn spawn_detached(
+        &self,
+        mode: ExecutionMode,
+        command: &str,
+        hardware: Option<&HardwareProfile>,
+        security_policy: Option<&SecurityPolicy>,
+    ) -> Result<SpawnOutcome, PhantomError> {
+        log::info!("Spawning detached command '{}' in {:?} mode", command, mode);
+
+        match mode {
+            ExecutionMode::Sandbox | ExecutionMode::Hardened => {
+                self.spawn_sandboxed(command, mode, hardware, security_policy, true)
             }
             ExecutionMode::Wasm => self.spawn_wasm(command, hardware, security_policy),
         }
@@ -178,6 +198,7 @@ impl AdaptiveEngine {
         mode: ExecutionMode,
         hardware: Option<&HardwareProfile>,
         security_policy: Option<&SecurityPolicy>,
+        detached: bool,
     ) -> Result<SpawnOutcome, PhantomError> {
         // For sandboxed/hardened modes, we need security policies applied before exec.
         // Zygote can be used but security must be applied post-spawn where possible.
@@ -212,6 +233,24 @@ impl AdaptiveEngine {
         // heap allocations and filesystem canonicalization inside the child.
         let mut security_manager = security_policy.map(|_| SecurityManager::new());
         let prebuilt_landlock = self.prepare_landlock(mode)?;
+        // Open /dev/null before fork so detached children can redirect stdio even
+        // after Landlock/seccomp are installed, without heap allocation post-fork.
+        let devnull_fd: i32 = if detached {
+            let fd = unsafe {
+                libc::open(
+                    c"/dev/null".as_ptr(),
+                    libc::O_RDWR | libc::O_CLOEXEC,
+                )
+            };
+            if fd < 0 {
+                return Err(PhantomError::Internal(
+                    "Failed to open /dev/null for detached child".to_string(),
+                ));
+            }
+            fd
+        } else {
+            -1
+        };
 
         // Fallback to fork-exec for full security policy application
         use nix::sys::signal::{SigSet, SigmaskHow, pthread_sigmask};
@@ -247,6 +286,9 @@ impl AdaptiveEngine {
         unsafe {
             match fork_result {
                 Ok(ForkResult::Parent { child }) => {
+                    if devnull_fd >= 0 {
+                        let _ = libc::close(devnull_fd);
+                    }
                     let child_pid = child.as_raw() as u32;
                     log::info!(
                         "Spawned sandboxed child via fork-exec: {} (pid={})",
@@ -313,9 +355,26 @@ impl AdaptiveEngine {
                         libc::_exit(1);
                     }
 
+                    if detached {
+                        let _ = libc::setsid();
+                        if devnull_fd >= 0 {
+                            let _ = libc::dup2(devnull_fd, libc::STDIN_FILENO);
+                            let _ = libc::dup2(devnull_fd, libc::STDOUT_FILENO);
+                            let _ = libc::dup2(devnull_fd, libc::STDERR_FILENO);
+                            if devnull_fd > libc::STDERR_FILENO {
+                                let _ = libc::close(devnull_fd);
+                            }
+                        }
+                    }
+
                     self.exec_command(&program, &args);
                 }
-                Err(e) => Err(PhantomError::Internal(format!("Fork failed: {}", e))),
+                Err(e) => {
+                    if devnull_fd >= 0 {
+                        let _ = libc::close(devnull_fd);
+                    }
+                    Err(PhantomError::Internal(format!("Fork failed: {}", e)))
+                }
             }
         }
     }

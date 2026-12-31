@@ -221,6 +221,43 @@ pub(crate) fn remove_volume(volume_dir: &std::path::Path, name: &str) -> Result<
     Ok(true)
 }
 
+const VOLUME_LEASE_FILE: &str = ".in-use.lock";
+
+/// Acquire a shared advisory lock on a named volume for the duration of an active
+/// cold run so `phantom volume prune` never deletes a mounted volume.
+/// The kernel automatically releases the lock on process exit or SIGKILL.
+pub fn acquire_volume_lease(volumes_dir: &std::path::Path, volume_name: &str) -> Result<std::fs::File> {
+    validate_volume_name(volume_name)?;
+    let vol_path = volumes_dir.join(volume_name);
+    let lock_path = vol_path.join(VOLUME_LEASE_FILE);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)?;
+    file.lock_shared()?;
+    Ok(file)
+}
+
+/// Attempt a non-blocking exclusive lock on a volume's lease file.
+/// Returns `None` if an active cold run currently holds a shared lease.
+fn try_lock_volume_exclusive(vol_path: &std::path::Path) -> Option<std::fs::File> {
+    let lock_path = vol_path.join(VOLUME_LEASE_FILE);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .ok()?;
+    match file.try_lock() {
+        Ok(()) => Some(file),
+        Err(std::fs::TryLockError::WouldBlock) => None,
+        Err(_) => None,
+    }
+}
+
 pub fn validate_volume_name(name: &str) -> Result<()> {
     if name.is_empty()
         || name.len() > 255
@@ -328,14 +365,6 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
             let mut active_names: std::collections::HashSet<String> =
                 std::collections::HashSet::new();
 
-            if let Ok(registry) = crate::fragment_registry::FragmentRegistry::new() {
-                for f in registry.list() {
-                    if f.status == crate::fragment_registry::FragmentStatus::Running {
-                        active_names.insert(f.name.clone());
-                    }
-                }
-            }
-
             let store = crate::session::SessionStore::new();
             let sessions = store.list()?;
             for meta in sessions {
@@ -364,6 +393,10 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
                     skipped += 1;
                     continue;
                 }
+                let Some(_exclusive_lease) = try_lock_volume_exclusive(&path) else {
+                    skipped += 1;
+                    continue;
+                };
                 if !force {
                     println!("Would remove: {}", vol_name);
                 } else {
@@ -389,6 +422,18 @@ pub async fn exec(ctx: CommandContext<'_>, command: VolumeCommands) -> Result<()
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_lease_blocks_exclusive_prune_lock_until_dropped() {
+        let dir = tempfile::tempdir().unwrap();
+        let vol_dir = dir.path().join("coldvol");
+        std::fs::create_dir_all(&vol_dir).unwrap();
+
+        let lease = acquire_volume_lease(dir.path(), "coldvol").unwrap();
+        assert!(try_lock_volume_exclusive(&vol_dir).is_none());
+        drop(lease);
+        assert!(try_lock_volume_exclusive(&vol_dir).is_some());
+    }
 
     #[test]
     fn format_utc_iso8601_epoch_zero() {

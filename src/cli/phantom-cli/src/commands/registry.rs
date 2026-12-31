@@ -575,6 +575,25 @@ fn read_secret_from_stdin() -> Result<String> {
     Ok(input.trim_end_matches(&['\r', '\n'][..]).to_string())
 }
 
+fn acquire_registry_file_lock(path: &std::path::Path) -> Result<std::fs::File> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut lock_os = path.as_os_str().to_os_string();
+    lock_os.push(".lock");
+    let lock_path = PathBuf::from(lock_os);
+    let file = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .with_context(|| format!("Failed to open lock file {}", lock_path.display()))?;
+    file.lock()
+        .with_context(|| format!("Failed to acquire lock {}", lock_path.display()))?;
+    Ok(file)
+}
+
 fn write_secure_file_atomic(path: &std::path::Path, content: &str) -> Result<()> {
     use std::io::Write;
 
@@ -685,32 +704,36 @@ async fn save_registry_config(
     // Create directory if needed
     std::fs::create_dir_all(&config_dir)?;
 
-    // Read existing config or create new (fail on corrupt JSON instead of wiping)
-    let mut config: serde_json::Value = match std::fs::read_to_string(&config_path) {
-        Ok(content) if content.trim().is_empty() => serde_json::json!({}),
-        Ok(content) => serde_json::from_str(&content).with_context(|| {
-            format!(
-                "Failed to parse existing config at {}",
-                config_path.display()
-            )
-        })?,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
-        Err(e) => return Err(e.into()),
-    };
+    {
+        let _lock = acquire_registry_file_lock(&config_path)?;
 
-    // Ensure auths object exists
-    if config.get("auths").is_none() {
-        config["auths"] = serde_json::json!({});
+        // Read existing config or create new (fail on corrupt JSON instead of wiping)
+        let mut config: serde_json::Value = match std::fs::read_to_string(&config_path) {
+            Ok(content) if content.trim().is_empty() => serde_json::json!({}),
+            Ok(content) => serde_json::from_str(&content).with_context(|| {
+                format!(
+                    "Failed to parse existing config at {}",
+                    config_path.display()
+                )
+            })?,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => serde_json::json!({}),
+            Err(e) => return Err(e.into()),
+        };
+
+        // Ensure auths object exists
+        if config.get("auths").is_none() {
+            config["auths"] = serde_json::json!({});
+        }
+
+        // Add registry entry
+        config["auths"][name] = serde_json::json!({
+            "url": url,
+            "insecure": insecure,
+        });
+
+        // Write config atomically while holding the lock
+        write_secure_file_atomic(&config_path, &serde_json::to_string_pretty(&config)?)?;
     }
-
-    // Add registry entry
-    config["auths"][name] = serde_json::json!({
-        "url": url,
-        "insecure": insecure,
-    });
-
-    // Write config
-    std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
 
     // Persist credentials securely when any auth field is non-empty
     let user = username.as_deref().unwrap_or("");
@@ -746,6 +769,8 @@ async fn save_registry_credentials(name: &str, username: &str, password: &str) -
         use std::os::unix::fs::PermissionsExt;
         std::fs::set_permissions(&config_dir, std::fs::Permissions::from_mode(0o700))?;
     }
+
+    let _lock = acquire_registry_file_lock(&config_path)?;
 
     let master_key = get_or_create_master_key(name, &config_dir)?;
 
@@ -800,7 +825,7 @@ async fn save_registry_credentials(name: &str, username: &str, password: &str) -
         "version": 1,
     });
 
-    // Write config atomically with 0o600 permissions
+    // Write config atomically with 0o600 permissions while holding lock
     write_secure_file_atomic(&config_path, &serde_json::to_string_pretty(&config)?)?;
 
     Ok(())
@@ -817,13 +842,18 @@ fn remove_registry_config(name: &str) -> Result<bool> {
         return Ok(false);
     }
 
+    let _lock = acquire_registry_file_lock(&config_path)?;
+    if !config_path.exists() {
+        return Ok(false);
+    }
+
     let content = std::fs::read_to_string(&config_path)?;
     let mut config: serde_json::Value = serde_json::from_str(&content)?;
 
     if let Some(auths) = config.get_mut("auths").and_then(|v| v.as_object_mut())
         && auths.remove(name).is_some()
     {
-        std::fs::write(&config_path, serde_json::to_string_pretty(&config)?)?;
+        write_secure_file_atomic(&config_path, &serde_json::to_string_pretty(&config)?)?;
         return Ok(true);
     }
 
@@ -831,6 +861,11 @@ fn remove_registry_config(name: &str) -> Result<bool> {
 }
 
 fn remove_credentials_entry_at(creds_path: &std::path::Path, name: &str) -> Result<bool> {
+    if !creds_path.exists() {
+        return Ok(false);
+    }
+
+    let _lock = acquire_registry_file_lock(creds_path)?;
     if !creds_path.exists() {
         return Ok(false);
     }

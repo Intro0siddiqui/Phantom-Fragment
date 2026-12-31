@@ -808,6 +808,19 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
                 }
             }
         }
+        let volumes_dir = paths.volumes();
+        let mut _volume_leases = Vec::new();
+        for vol in &parsed_volumes {
+            if let Some(ref vol_name) = vol.volume_name {
+                _volume_leases.push(
+                    crate::commands::volume::acquire_volume_lease(&volumes_dir, vol_name)
+                        .with_context(|| {
+                            format!("Failed to lock named volume '{}' for active run", vol_name)
+                        })?,
+                );
+            }
+        }
+
         let _port_forward_guard = if !parsed_ports.is_empty() {
             let guest_ip = std::net::IpAddr::V4(std::net::Ipv4Addr::LOCALHOST);
             Some(
@@ -855,7 +868,10 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
             use_subid: subuid || inside_uid != 0 || inside_gid != 0,
         };
         ui::info("Engine:", "native");
-        let exit_code = match crate::engine::native::execute(&spec) {
+        let native_res = tokio::task::spawn_blocking(move || crate::engine::native::execute(&spec))
+            .await
+            .context("native engine task panicked")?;
+        let exit_code = match native_res {
             Ok(code) => code,
             Err(crate::engine::native::NativeFailure::Unsupported(reason)) => {
                 anyhow::bail!(

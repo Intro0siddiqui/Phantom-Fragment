@@ -218,6 +218,7 @@ fn handle_session_exec(
     struct MotherGuard {
         pid: Option<Pid>,
         cgroup: Option<CgroupManager>,
+        session_layer: Option<PathBuf>,
     }
     impl Drop for MotherGuard {
         fn drop(&mut self) {
@@ -227,6 +228,9 @@ fn handle_session_exec(
             }
             if let Some(cgroup) = self.cgroup.take() {
                 let _ = cgroup.destroy();
+            }
+            if let Some(layer) = self.session_layer.take() {
+                crate::layer::remove(&layer);
             }
         }
     }
@@ -376,13 +380,14 @@ fn handle_session_exec(
         &state.config,
         &session_cgroup_name,
         None,
-        Some((session_layer, LayerKind::Disk)),
+        Some((session_layer.clone(), LayerKind::Disk)),
         &volumes,
         cap_add_mask,
     )?;
     let mut mother_guard = MotherGuard {
         pid: Some(mother_pid),
         cgroup: mother_cgroup,
+        session_layer: Some(session_layer),
     };
 
     write_message_with_fds(
@@ -562,6 +567,7 @@ fn handle_session_exec(
     // pty_master is ref-counted via Arc<OwnedFd> and closes only after all
     // holders (active_sessions, drainer, attached relay) drop their clones.
     mother_guard.pid = None;
+    mother_guard.session_layer = None;
     ipam_guard.name = None;
 
     let state_drain = Arc::clone(state);

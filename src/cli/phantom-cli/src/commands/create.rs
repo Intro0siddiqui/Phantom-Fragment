@@ -198,7 +198,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: CreateArgs) -> anyhow::Result<(
     println!("  {} {} KB", "Memory:".yellow(), mem_estimate / 1024);
 
     let init_command = "sleep 999999999";
-    match engine.spawn(mode, init_command, hardware.as_ref(), None) {
+    match engine.spawn_detached(mode, init_command, hardware.as_ref(), None) {
         Ok(execution_rs::SpawnOutcome::Completed(code)) => {
             ui::error_with_prefix(
                 "✗ Error:",
