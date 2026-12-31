@@ -39,6 +39,8 @@ pub const VOLUMES_ENV: &str = "PHANTOM_VOLUMES";
 pub const CAP_ADD_ENV: &str = "PHANTOM_CAP_ADD";
 /// Reserved wire-carrier env key for session/service port forwards.
 pub const PORTS_ENV: &str = "PHANTOM_PORTS";
+/// Reserved wire-carrier env key for whether the session requested a TTY.
+pub const TTY_ENV: &str = "PHANTOM_TTY";
 
 /// Marker prefix for a pool/profile mismatch in an error response.
 ///

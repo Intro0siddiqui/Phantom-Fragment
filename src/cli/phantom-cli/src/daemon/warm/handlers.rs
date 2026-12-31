@@ -299,6 +299,11 @@ fn handle_session_exec(
     }
 
     let ports = parse_ports_env(request.env.get(PORTS_ENV).map(String::as_str))?;
+    let session_pty = request
+        .env
+        .get(TTY_ENV)
+        .map(|v| !matches!(v.as_str(), "0" | "false" | "FALSE"))
+        .unwrap_or(true);
 
     let service_ip = state
         .ipam
@@ -318,6 +323,7 @@ fn handle_session_exec(
     clean_env.remove(VOLUMES_ENV);
     clean_env.remove(CAP_ADD_ENV);
     clean_env.remove(PORTS_ENV);
+    clean_env.remove(TTY_ENV);
 
     let launch_spec = crate::session::SessionLaunchSpec {
         command: request.command.clone(),
@@ -343,6 +349,7 @@ fn handle_session_exec(
     mother_request.env.remove(VOLUMES_ENV);
     mother_request.env.remove(CAP_ADD_ENV);
     mother_request.env.remove(PORTS_ENV);
+    mother_request.env.remove(TTY_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());
@@ -439,7 +446,7 @@ fn handle_session_exec(
         daemon_pid: std::process::id(),
         command_pid,
         socket: state.config.socket_path.clone(),
-        pty: true,
+        pty: session_pty,
         state: if request.detach {
             SessionState::Detached
         } else {
@@ -702,6 +709,7 @@ fn execute_command(
     mother_request.env.remove(VOLUMES_ENV);
     mother_request.env.remove(CAP_ADD_ENV);
     mother_request.env.remove(PORTS_ENV);
+    mother_request.env.remove(TTY_ENV);
     mother_request
         .env
         .insert("PHANTOM_WARM".to_string(), "1".to_string());

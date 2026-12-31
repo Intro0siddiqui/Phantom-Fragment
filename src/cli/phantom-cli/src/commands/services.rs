@@ -770,6 +770,7 @@ async fn up(
             volumes: &svc.volumes,
             cap_add: &svc.cap_add,
             ports: &svc.ports,
+            tty: true,
         };
 
         if let Err(e) = session::create_with_options(&opts) {

@@ -2,6 +2,112 @@
 
 use super::*;
 
+/// Maximum buffered bytes for a single unterminated log line before forcing a flush.
+const MAX_PENDING_LOG_LINE: usize = 64 * 1024;
+
+/// Appends timestamped lines from a warm session's PTY stream into the session's
+/// persistent log file (`$HOME/.phantom/logs/<session>.log`) so both `phantom logs`
+/// and the Docker API `/containers/{id}/logs` endpoint work during and after exit.
+struct SessionLogWriter {
+    file: Option<std::fs::File>,
+    pending: Vec<u8>,
+}
+
+impl SessionLogWriter {
+    fn open(path: &Path) -> Self {
+        use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+        let file = (|| -> std::io::Result<std::fs::File> {
+            if let Some(parent) = path.parent() {
+                std::fs::DirBuilder::new()
+                    .recursive(true)
+                    .mode(0o700)
+                    .create(parent)?;
+            }
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .mode(0o600)
+                .open(path)
+        })()
+        .ok();
+        Self {
+            file,
+            pending: Vec::new(),
+        }
+    }
+
+    fn write_chunk(&mut self, data: &[u8]) {
+        if self.file.is_none() || data.is_empty() {
+            return;
+        }
+        self.pending.extend_from_slice(data);
+        while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
+            let mut line: Vec<u8> = self.pending.drain(..=nl).collect();
+            line.pop(); // drop '\n'
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            self.write_line(&line);
+        }
+        if self.pending.len() >= MAX_PENDING_LOG_LINE {
+            let chunk = std::mem::take(&mut self.pending);
+            self.write_line(&chunk);
+        }
+    }
+
+    fn flush_remaining(&mut self) {
+        if self.file.is_none() || self.pending.is_empty() {
+            return;
+        }
+        let mut line = std::mem::take(&mut self.pending);
+        if line.last() == Some(&b'\r') {
+            line.pop();
+        }
+        self.write_line(&line);
+    }
+
+    fn write_line(&mut self, line: &[u8]) {
+        if let Some(ref mut f) = self.file {
+            let ts = crate::io_utils::chrono_lite_timestamp();
+            let text = String::from_utf8_lossy(line);
+            let _ = writeln!(f, "{ts} │ {text}");
+            let _ = f.flush();
+        }
+    }
+}
+
+fn drain_pty_nonblocking(
+    pty_master: &OwnedFd,
+    buf: &mut [u8],
+    ring_buffer: &Arc<Mutex<RingBuffer>>,
+    state: &Arc<DaemonState>,
+    session_name: &str,
+    log_writer: &mut SessionLogWriter,
+) -> bool {
+    loop {
+        match nix::unistd::read(pty_master, buf) {
+            Ok(0) => return true,
+            Ok(n) => {
+                let data = &buf[..n];
+                ring_buffer.lock().unwrap().push(data);
+                log_writer.write_chunk(data);
+
+                let mut session_guard = state.active_sessions.lock().unwrap();
+                if let Some(session) = session_guard.get_mut(session_name)
+                    && let Some(ref mut relay) = session.client_relay
+                {
+                    let _ = relay.write_all(data);
+                }
+            }
+            Err(nix::errno::Errno::EAGAIN) => return false,
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(nix::errno::Errno::EIO) => return true,
+            Err(_) => return true,
+        }
+    }
+}
+
 pub(super) fn pty_drainer_loop(
     state: Arc<DaemonState>,
     session_name: String,
@@ -11,7 +117,10 @@ pub(super) fn pty_drainer_loop(
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use std::os::unix::io::AsFd;
 
+    let log_path = crate::io_utils::get_log_path(&session_name);
+    let mut log_writer = SessionLogWriter::open(&log_path);
     let mut buf = [0u8; 4096];
+
     loop {
         if !state.running.load(Ordering::SeqCst) {
             break;
@@ -23,48 +132,22 @@ pub(super) fn pty_drainer_loop(
             Err(_) => break,
         };
 
-        {
-            let session_guard = state.active_sessions.lock().unwrap();
-            if !session_guard.contains_key(&session_name) {
-                break;
-            }
-        }
-
+        // Drain any buffered PTY bytes before checking session membership so
+        // fast-exiting commands never lose tail output.
         if ret > 0
             && pfds[0]
                 .revents()
                 .is_some_and(|r| r.contains(PollFlags::POLLIN))
+            && drain_pty_nonblocking(
+                pty_master.as_ref(),
+                &mut buf,
+                &ring_buffer,
+                &state,
+                &session_name,
+                &mut log_writer,
+            )
         {
-            let mut eof = false;
-            loop {
-                match nix::unistd::read(pty_master.as_ref(), &mut buf) {
-                    Ok(0) => {
-                        eof = true;
-                        break;
-                    }
-                    Ok(n) => {
-                        let data = &buf[..n];
-                        ring_buffer.lock().unwrap().push(data);
-
-                        let mut session_guard = state.active_sessions.lock().unwrap();
-                        if let Some(session) = session_guard.get_mut(&session_name)
-                            && let Some(ref mut relay) = session.client_relay
-                        {
-                            let _ = relay.write_all(data);
-                        }
-                    }
-                    Err(nix::errno::Errno::EAGAIN) => break,
-                    Err(nix::errno::Errno::EINTR) => continue,
-                    Err(nix::errno::Errno::EIO) => {
-                        eof = true;
-                        break;
-                    }
-                    Err(_) => break,
-                }
-            }
-            if eof {
-                break;
-            }
+            break;
         }
 
         if ret > 0
@@ -72,9 +155,36 @@ pub(super) fn pty_drainer_loop(
                 .revents()
                 .is_some_and(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
         {
+            let _ = drain_pty_nonblocking(
+                pty_master.as_ref(),
+                &mut buf,
+                &ring_buffer,
+                &state,
+                &session_name,
+                &mut log_writer,
+            );
+            break;
+        }
+
+        let still_active = state
+            .active_sessions
+            .lock()
+            .unwrap()
+            .contains_key(&session_name);
+        if !still_active {
+            let _ = drain_pty_nonblocking(
+                pty_master.as_ref(),
+                &mut buf,
+                &ring_buffer,
+                &state,
+                &session_name,
+                &mut log_writer,
+            );
             break;
         }
     }
+
+    log_writer.flush_remaining();
 }
 
 /// Reap a session mother, killing it only if it ignores the closed channel.
@@ -194,6 +304,7 @@ fn spawn_session_instance(
     env.remove(VOLUMES_ENV);
     env.remove(CAP_ADD_ENV);
     env.remove(PORTS_ENV);
+    env.remove(TTY_ENV);
     env.insert("PHANTOM_WARM".to_string(), "1".to_string());
     env.insert("PHANTOM_DAEMON_ID".to_string(), state.daemon_id.to_string());
     let rootfs_str = state.config.rootfs_path.to_string_lossy();
@@ -1064,5 +1175,22 @@ mod tests {
             ),
             Some((Duration::from_secs(1), 1))
         );
+    }
+
+    #[test]
+    fn session_log_writer_formats_crlf_chunks_and_trailing_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("logs").join("exp-log.log");
+        let mut writer = SessionLogWriter::open(&path);
+        writer.write_chunk(b"out-line\r\nerr-");
+        writer.write_chunk(b"line\r\nEND");
+        writer.flush_remaining();
+
+        let content = std::fs::read_to_string(&path).unwrap();
+        let stripped: Vec<String> = content
+            .lines()
+            .map(crate::io_utils::strip_timestamp)
+            .collect();
+        assert_eq!(stripped, vec!["out-line", "err-line", "END"]);
     }
 }

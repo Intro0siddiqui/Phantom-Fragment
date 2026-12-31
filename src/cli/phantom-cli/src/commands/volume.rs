@@ -223,13 +223,15 @@ pub(crate) fn remove_volume(volume_dir: &std::path::Path, name: &str) -> Result<
 
 pub fn validate_volume_name(name: &str) -> Result<()> {
     if name.is_empty()
+        || name.len() > 255
         || name.starts_with('.')
         || name.contains('/')
         || name.contains('\\')
+        || name.contains('\0')
         || name.contains("..")
     {
         anyhow::bail!(
-            "Invalid volume name '{}': must not contain path separators, '..', or start with '.'",
+            "Invalid volume name '{}': must be 1..=255 bytes and not contain path separators, NUL, '..', or start with '.'",
             name
         );
     }

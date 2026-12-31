@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use crate::commands::CommandContext;
 use crate::daemon::{
     CAP_ADD_ENV, ExecRequest, HEALTHCHECK_ENV, PORTS_ENV, PROFILE_ENV, RESTART_POLICY_ENV,
-    VOLUMES_ENV, attach_session, exec_session_in_daemon,
+    TTY_ENV, VOLUMES_ENV, attach_session, exec_session_in_daemon,
 };
 use crate::fragment_pool::{FragmentPool, pool_dir};
 use crate::session::{SessionState, SessionStore, session_is_alive};
@@ -145,6 +145,7 @@ pub fn exec(_ctx: CommandContext<'_>, cmd: SessionCommands) -> Result<()> {
                 volumes: &volumes,
                 cap_add: &cap_add,
                 ports: &publish,
+                tty: true,
             })
         }
         SessionCommands::List => list(),
@@ -181,6 +182,7 @@ pub struct SessionCreateOptions<'a> {
     pub volumes: &'a [String],
     pub cap_add: &'a [String],
     pub ports: &'a [String],
+    pub tty: bool,
 }
 
 #[cfg(test)]
@@ -207,6 +209,7 @@ pub fn create(
         volumes: &[],
         cap_add: &[],
         ports: &[],
+        tty: true,
     })
 }
 
@@ -308,6 +311,7 @@ pub fn create_with_options_and_cwd(opts: &SessionCreateOptions<'_>, cwd: Option<
     env.remove(VOLUMES_ENV);
     env.remove(CAP_ADD_ENV);
     env.remove(PORTS_ENV);
+    env.remove(TTY_ENV);
     env.insert(PROFILE_ENV.to_string(), profile.to_string());
     if restart != crate::healthcheck::RestartPolicy::No {
         env.insert(RESTART_POLICY_ENV.to_string(), restart.as_str().to_string());
@@ -331,6 +335,9 @@ pub fn create_with_options_and_cwd(opts: &SessionCreateOptions<'_>, cwd: Option<
         let serialized =
             serde_json::to_string(&parsed_ports).context("failed to serialize port forwards")?;
         env.insert(PORTS_ENV.to_string(), serialized);
+    }
+    if !opts.tty {
+        env.insert(TTY_ENV.to_string(), "false".to_string());
     }
 
     let request = ExecRequest {

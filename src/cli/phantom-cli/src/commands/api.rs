@@ -849,6 +849,7 @@ async fn handle_logs_follow(
                         break;
                     }
                     final_flush_done = true;
+                    tokio::time::sleep(Duration::from_millis(50)).await;
                     continue;
                 }
                 tokio::time::sleep(Duration::from_millis(200)).await;
@@ -1789,6 +1790,7 @@ pub(crate) fn route_request(
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, &format!("{e}"));
         }
         drop(lock);
+        let _ = std::fs::remove_file(state.log_path_for(&name));
 
         state.record_event("container", "create", &name);
         return json_response(
@@ -1852,6 +1854,7 @@ pub(crate) fn route_request(
                 volumes: &volume_specs,
                 cap_add: &meta.cap_add,
                 ports: &port_specs,
+                tty: meta.pty,
             };
             return match session::create_with_options_and_cwd(&opts, spec.cwd.as_deref()) {
                 Ok(()) => {
@@ -1905,6 +1908,7 @@ pub(crate) fn route_request(
                 volumes: &volume_specs,
                 cap_add: &meta.cap_add,
                 ports: &port_specs,
+                tty: meta.pty,
             };
             return match session::create_with_options_and_cwd(&opts, spec.cwd.as_deref()) {
                 Ok(()) => {
@@ -2210,6 +2214,7 @@ pub(crate) fn route_request(
             }
             return match state.store.remove(&id) {
                 Ok(()) => {
+                    let _ = std::fs::remove_file(state.log_path_for(&id));
                     state.record_event("container", "destroy", &id);
                     empty_response(StatusCode::NO_CONTENT)
                 }
@@ -3383,5 +3388,14 @@ mod tests {
         assert_eq!(events[0]["Action"], "create");
         assert_eq!(events[1]["Action"], "start");
         assert!(events[0].get("seq").is_none());
+    }
+
+    #[test]
+    fn volume_create_rejects_overlong_name_with_400() {
+        let (_dir, state) = test_state();
+        let long_name = "v".repeat(300);
+        let body = serde_json::json!({ "Name": long_name }).to_string();
+        let resp = route_request(&state, &Method::POST, "/volumes/create", None, body.as_bytes());
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     }
 }
