@@ -448,6 +448,7 @@ pub struct DaemonState {
     pub cgroup_active: Arc<AtomicBool>,
     pub mother_pool: Arc<MotherPool>,
     pub active_sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
+    pub pending_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
     pub ipam: Arc<Mutex<network_rs::SubnetAllocator>>,
 }
 
@@ -671,6 +672,7 @@ impl WarmDaemon {
             cgroup_active: Arc::new(AtomicBool::new(false)),
             mother_pool,
             active_sessions: Arc::new(Mutex::new(HashMap::new())),
+            pending_sessions: Arc::new(Mutex::new(std::collections::HashSet::new())),
             ipam: Arc::new(Mutex::new(
                 network_rs::SubnetAllocator::default_stack_subnet(),
             )),
@@ -1051,7 +1053,7 @@ pub(super) fn validate_and_translate_cwd(
     if cwd.is_empty() || cwd == "/" {
         return Ok("/".to_string());
     }
-    if cwd.contains(' ') {
+    if cwd.contains('\0') {
         anyhow::bail!("cwd contains NUL byte");
     }
 
@@ -1210,6 +1212,6 @@ mod cwd_tests {
         assert!(validate_and_translate_cwd(&cfg, Some("/../etc")).is_err());
         assert!(validate_and_translate_cwd(&cfg, Some("app/../../etc")).is_err());
         assert!(validate_and_translate_cwd(&cfg, Some("/escape")).is_err());
-        assert!(validate_and_translate_cwd(&cfg, Some("/tmp bad")).is_err());
+        assert!(validate_and_translate_cwd(&cfg, Some("/tmp\0bad")).is_err());
     }
 }

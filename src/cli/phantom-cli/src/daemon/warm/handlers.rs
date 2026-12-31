@@ -181,18 +181,74 @@ fn handle_session_exec(
 ) -> Result<()> {
     SessionStore::validate_name(session_name)?;
 
+    struct PendingSessionGuard<'a> {
+        pending: &'a Arc<Mutex<std::collections::HashSet<String>>>,
+        name: Option<String>,
+    }
+    impl Drop for PendingSessionGuard<'_> {
+        fn drop(&mut self) {
+            if let Some(name) = self.name.take() {
+                self.pending.lock().unwrap().remove(&name);
+            }
+        }
+    }
+
     {
         let sessions = state.active_sessions.lock().unwrap();
-        if sessions.len() >= state.config.max_sessions {
+        let mut pending = state.pending_sessions.lock().unwrap();
+        if sessions.len() + pending.len() >= state.config.max_sessions {
             anyhow::bail!(
                 "Daemon active session capacity reached (max {})",
                 state.config.max_sessions
             );
         }
-        if sessions.contains_key(session_name) {
+        if sessions.contains_key(session_name) || pending.contains(session_name) {
             anyhow::bail!("Session '{}' already exists and is active", session_name);
         }
+        pending.insert(session_name.to_string());
     }
+    let mut pending_guard = PendingSessionGuard {
+        pending: &state.pending_sessions,
+        name: Some(session_name.to_string()),
+    };
+
+    // Cross-daemon non-blocking advisory lock on the session layer creation path so
+    // concurrent `services up` / `session create` calls targeting different warm pool
+    // daemons cannot race on removing/mounting the same `session-<name>` layer.
+    let session_layer = crate::layer::session_layer_dir(&state.config.layers_path, session_name);
+    if let Some(parent) = session_layer.parent() {
+        let _ = fs::create_dir_all(parent);
+    }
+    let mut create_lock_os = session_layer.as_os_str().to_os_string();
+    create_lock_os.push(".create.lock");
+    let create_lock_path = PathBuf::from(create_lock_os);
+    let _layer_create_lock = {
+        let f = fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&create_lock_path)
+            .with_context(|| {
+                format!(
+                    "Failed to open session creation lock: {}",
+                    create_lock_path.display()
+                )
+            })?;
+        match f.try_lock() {
+            Ok(()) => f,
+            Err(fs::TryLockError::WouldBlock) => {
+                anyhow::bail!("Session '{}' already exists and is active", session_name);
+            }
+            Err(e) => {
+                anyhow::bail!(
+                    "Failed to lock session creation for '{}': {}",
+                    session_name,
+                    e
+                );
+            }
+        }
+    };
 
     if let Ok(Some(existing)) = SessionStore::load_meta(session_name)
         && crate::session::session_is_alive(&existing)
@@ -374,7 +430,6 @@ fn handle_session_exec(
     // A session keeps its writable layer on disk so files survive detach,
     // attach and pause. Anything left by a crashed session is discarded first:
     // the store says the session is dead, so its layer is garbage.
-    let session_layer = crate::layer::session_layer_dir(&state.config.layers_path, session_name);
     crate::layer::remove(&session_layer);
     let (mother_pid, mother_stream, mother_cgroup) = spawn_mother_process_with_volumes(
         &state.config,
@@ -527,14 +582,12 @@ fn handle_session_exec(
 
     {
         let mut sessions = state.active_sessions.lock().unwrap();
+        let mut pending = state.pending_sessions.lock().unwrap();
         if sessions.len() >= state.config.max_sessions {
             mother_guard.cgroup = active.mother_cgroup.take();
+            drop(pending);
             drop(sessions);
             drop(mother_guard);
-            crate::layer::remove(&crate::layer::session_layer_dir(
-                &state.config.layers_path,
-                session_name,
-            ));
             anyhow::bail!(
                 "Daemon active session capacity reached (max {})",
                 state.config.max_sessions
@@ -542,11 +595,15 @@ fn handle_session_exec(
         }
         if sessions.contains_key(session_name) {
             mother_guard.cgroup = active.mother_cgroup.take();
+            drop(pending);
             drop(sessions);
             drop(mother_guard);
             anyhow::bail!("Session '{}' already exists and is active", session_name);
         }
         sessions.insert(session_name.to_string(), active);
+        if let Some(name) = pending_guard.name.take() {
+            pending.remove(&name);
+        }
     }
 
     let hc_config = meta.healthcheck.clone();
@@ -556,12 +613,9 @@ fn handle_session_exec(
             mother_guard.cgroup = s.mother_cgroup.take();
         }
         drop(mother_guard);
-        crate::layer::remove(&crate::layer::session_layer_dir(
-            &state.config.layers_path,
-            session_name,
-        ));
         return Err(e);
     }
+    drop(_layer_create_lock);
 
     // Ownership of mother_pid, mother_cgroup, and service_ip has moved into active_sessions.
     // pty_master is ref-counted via Arc<OwnedFd> and closes only after all
