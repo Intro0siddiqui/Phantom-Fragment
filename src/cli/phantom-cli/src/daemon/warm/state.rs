@@ -1045,24 +1045,74 @@ pub(super) fn validate_and_translate_cwd(
     config: &DaemonConfig,
     cwd: Option<&str>,
 ) -> Result<String> {
-    if let Some(cwd) = cwd {
-        let cwd_path = PathBuf::from(cwd);
-        let canonical_cwd = cwd_path
-            .canonicalize()
-            .with_context(|| format!("Failed to canonicalize cwd: {}", cwd))?;
-        if !canonical_cwd.starts_with(&config.rootfs_path) {
-            anyhow::bail!("cwd escapes rootfs boundary: {}", cwd);
-        }
-        let relative = canonical_cwd
-            .strip_prefix(&config.rootfs_path)
-            .expect("cwd boundary checked above");
-        if relative.as_os_str().is_empty() {
-            Ok("/".to_string())
-        } else {
-            Ok(format!("/{}", relative.display()))
-        }
+    let Some(cwd) = cwd else {
+        return Ok("/".to_string());
+    };
+    if cwd.is_empty() || cwd == "/" {
+        return Ok("/".to_string());
+    }
+    if cwd.contains(' ') {
+        anyhow::bail!("cwd contains NUL byte");
+    }
+
+    let cwd_path = PathBuf::from(cwd);
+    if cwd_path
+        .components()
+        .any(|c| matches!(c, std::path::Component::ParentDir))
+    {
+        anyhow::bail!("cwd contains path traversal: {}", cwd);
+    }
+
+    let canonical_rootfs = config
+        .rootfs_path
+        .canonicalize()
+        .unwrap_or_else(|_| config.rootfs_path.clone());
+
+    // Accept either a host path already rooted under `config.rootfs_path` (CLI/tests)
+    // or a container-relative path such as `/tmp` or `/app` (Docker API WorkingDir).
+    let candidate = if cwd_path.starts_with(&config.rootfs_path)
+        || cwd_path.starts_with(&canonical_rootfs)
+    {
+        cwd_path
     } else {
-        Ok("/".to_string())
+        canonical_rootfs.join(cwd.trim_start_matches('/'))
+    };
+
+    match candidate.canonicalize() {
+        Ok(canonical_cwd) => {
+            if !canonical_cwd.starts_with(&canonical_rootfs) {
+                anyhow::bail!("cwd escapes rootfs boundary: {}", cwd);
+            }
+            let relative = canonical_cwd
+                .strip_prefix(&canonical_rootfs)
+                .expect("cwd boundary checked above");
+            if relative.as_os_str().is_empty() {
+                Ok("/".to_string())
+            } else {
+                Ok(format!("/{}", relative.display()))
+            }
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            // Allow container-relative paths for mount points created at runtime
+            // (e.g. tmpfs `/tmp` or `/run`) as long as the nearest existing
+            // ancestor stays inside `canonical_rootfs`.
+            let mut ancestor = candidate.as_path();
+            while let Some(parent) = ancestor.parent() {
+                if parent.exists() {
+                    let canonical_parent = parent
+                        .canonicalize()
+                        .with_context(|| format!("Failed to canonicalize cwd ancestor: {}", cwd))?;
+                    if !canonical_parent.starts_with(&canonical_rootfs) {
+                        anyhow::bail!("cwd escapes rootfs boundary: {}", cwd);
+                    }
+                    break;
+                }
+                ancestor = parent;
+            }
+            let rel = cwd.trim_start_matches('/');
+            Ok(format!("/{rel}"))
+        }
+        Err(e) => Err(e).with_context(|| format!("Failed to canonicalize cwd: {}", cwd)),
     }
 }
 
@@ -1101,4 +1151,65 @@ pub(super) fn validate_command_in_rootfs(config: &DaemonConfig, command: &str) -
         );
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod cwd_tests {
+    use super::*;
+
+    fn test_config(rootfs: PathBuf) -> DaemonConfig {
+        DaemonConfig {
+            socket_path: rootfs.join("daemon.sock"),
+            rootfs_path: rootfs,
+            hardware_profile: None,
+            metrics_port: 0,
+            security_profile: "default".to_string(),
+            mother_name: "default".to_string(),
+            image: "alpine".to_string(),
+            max_sessions: 4,
+            layers_path: PathBuf::from("/tmp"),
+            pool_size: 1,
+        }
+    }
+
+    #[test]
+    fn validate_cwd_accepts_host_and_container_relative_paths() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rootfs = tmp.path().join("rootfs");
+        std::fs::create_dir_all(rootfs.join("tmp")).expect("create tmp");
+        std::fs::create_dir_all(rootfs.join("app/sub")).expect("create app/sub");
+        let cfg = test_config(rootfs.clone());
+
+        assert_eq!(validate_and_translate_cwd(&cfg, None).unwrap(), "/");
+        assert_eq!(validate_and_translate_cwd(&cfg, Some("/")).unwrap(), "/");
+        assert_eq!(validate_and_translate_cwd(&cfg, Some("/tmp")).unwrap(), "/tmp");
+        assert_eq!(
+            validate_and_translate_cwd(&cfg, Some("/app/sub")).unwrap(),
+            "/app/sub"
+        );
+        // Host path already rooted under rootfs (CLI / existing daemon tests)
+        let host_sub = rootfs.join("app/sub").to_string_lossy().to_string();
+        assert_eq!(
+            validate_and_translate_cwd(&cfg, Some(&host_sub)).unwrap(),
+            "/app/sub"
+        );
+        // Runtime tmpfs mount point not yet on disk inside rootfs
+        assert_eq!(validate_and_translate_cwd(&cfg, Some("/run")).unwrap(), "/run");
+    }
+
+    #[test]
+    fn validate_cwd_rejects_traversal_and_symlink_escape() {
+        let tmp = tempfile::tempdir().expect("tempdir");
+        let rootfs = tmp.path().join("rootfs");
+        let outside = tmp.path().join("outside");
+        std::fs::create_dir_all(&rootfs).expect("create rootfs");
+        std::fs::create_dir_all(&outside).expect("create outside");
+        std::os::unix::fs::symlink(&outside, rootfs.join("escape")).expect("symlink");
+        let cfg = test_config(rootfs);
+
+        assert!(validate_and_translate_cwd(&cfg, Some("/../etc")).is_err());
+        assert!(validate_and_translate_cwd(&cfg, Some("app/../../etc")).is_err());
+        assert!(validate_and_translate_cwd(&cfg, Some("/escape")).is_err());
+        assert!(validate_and_translate_cwd(&cfg, Some("/tmp bad")).is_err());
+    }
 }

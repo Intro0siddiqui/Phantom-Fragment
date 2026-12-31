@@ -219,166 +219,199 @@ fn proxy_attached_session(control: &UnixStream, relay: &UnixStream) -> Result<(i
     Ok((0, false))
 }
 
-/// Headless variant of [`exec_session_in_daemon`] for non-TTY API callers.
-/// Never modifies terminal state or installs process signal handlers.
+/// Execute a one-shot command on a running warm daemon with captured stdout and
+/// stderr streams (`stream_id = 1` for stdout, `2` for stderr).
+///
+/// Unlike `exec_session_headless`, this sends `request.session = None` so the
+/// daemon routes to `execute_command` instead of trying to create a new named
+/// session (which would collide with an already-running container session).
 #[cfg(feature = "docker-api")]
-pub fn exec_session_headless<F>(
+pub fn exec_oneshot_headless<F>(
     socket_path: &Path,
     request: &ExecRequest,
     mut on_output: F,
 ) -> Result<ExecResponse>
 where
-    F: FnMut(&[u8]) -> bool,
+    F: FnMut(u8, &[u8]) -> bool,
 {
-    let payload = serialize_exec_request(request)?;
-    let mut stream = UnixStream::connect(socket_path)
-        .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
-
-    let msg = Message::new(MessageType::Exec, payload);
-    write_message(&mut stream, &msg)?;
-
-    let mut fds = Vec::new();
-    let response = read_message_with_fds(&stream, &mut fds)?;
-
-    if response.msg_type == MessageType::Error {
-        close_fds(&fds);
-        let err_msg = parse_exec_response(&response.payload)
-            .ok()
-            .and_then(|r| r.error)
-            .unwrap_or_else(|| String::from_utf8_lossy(&response.payload).to_string());
-        anyhow::bail!("{}", err_msg);
-    }
-
-    if request.detach {
-        close_fds(&fds);
-        if response.msg_type == MessageType::ExecResponse {
-            let resp = parse_exec_response(&response.payload)?;
-            if let Some(err) = resp.error {
-                anyhow::bail!("{}", err);
-            }
-            return Ok(resp);
-        }
-        anyhow::bail!("Unexpected response from daemon: {:?}", response.msg_type);
-    }
-
-    if response.msg_type != MessageType::Attach || fds.is_empty() {
-        close_fds(&fds);
-        anyhow::bail!("Invalid attach response from daemon");
-    }
-    let relay_fd = fds[0];
-    if fds.len() > 1 {
-        close_fds(&fds[1..]);
-    }
-    let relay = unsafe { UnixStream::from_raw_fd(relay_fd) };
-
     use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
     use std::os::unix::io::AsFd;
 
-    const MAX_DRAIN_ITERS: usize = 256;
-    const POST_RELAY_EOF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
+    let mut req = request.clone();
+    req.session = None;
+    let payload = serialize_exec_request(&req)?;
 
-    let mut buf = [0u8; 4096];
-    let mut exit_code = 0i32;
-    let mut exited = false;
-    let mut relay_open = true;
-    let mut relay_closed_at: Option<std::time::Instant> = None;
+    let mut stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("Failed to connect to daemon at {:?}", socket_path))?;
+    stream.set_read_timeout(None).ok();
+    stream
+        .set_write_timeout(Some(std::time::Duration::from_secs(5)))
+        .ok();
 
-    loop {
-        if let Some(closed_at) = relay_closed_at
-            && closed_at.elapsed() >= POST_RELAY_EOF_TIMEOUT
-        {
-            break;
+    let devnull = nix::fcntl::open(
+        c"/dev/null",
+        nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_CLOEXEC,
+        nix::sys::stat::Mode::empty(),
+    )
+    .context("open /dev/null for headless exec stdin")?;
+    let (stdout_r, stdout_w) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NONBLOCK)
+            .context("create stdout pipe for headless exec")?;
+    let (stderr_r, stderr_w) =
+        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NONBLOCK)
+            .context("create stderr pipe for headless exec")?;
+
+    let msg = Message::new(MessageType::Exec, payload);
+    let stdio = [
+        devnull.as_raw_fd(),
+        stdout_w.as_raw_fd(),
+        stderr_w.as_raw_fd(),
+    ];
+    write_message_with_fds(&stream, &msg, &stdio)
+        .context("Failed to send headless exec request to daemon")?;
+
+    // Close write ends in the client so read ends hit EOF when the child exits.
+    drop(devnull);
+    drop(stdout_w);
+    drop(stderr_w);
+
+    if req.detach {
+        drop(stdout_r);
+        drop(stderr_r);
+        let response = read_message(&mut stream)
+            .context("Failed to read detached exec response from daemon")?;
+        if !matches!(
+            response.msg_type,
+            MessageType::ExecResponse | MessageType::Error
+        ) {
+            anyhow::bail!("Unexpected response type from daemon: {:?}", response.msg_type);
         }
+        let parsed = parse_exec_response(&response.payload)?;
+        if let Some(err) = parsed.error {
+            anyhow::bail!("{}", err);
+        }
+        return Ok(parsed);
+    }
 
-        let (r0, r1) = if relay_open {
-            let mut pfds = [
-                PollFd::new(stream.as_fd(), PollFlags::POLLIN),
-                PollFd::new(relay.as_fd(), PollFlags::POLLIN),
-            ];
-            match poll(&mut pfds, PollTimeout::from(100u16)) {
-                Ok(_) => (
-                    pfds[0].revents().unwrap_or(PollFlags::empty()),
-                    pfds[1].revents().unwrap_or(PollFlags::empty()),
-                ),
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(_) => break,
-            }
-        } else {
-            let mut pfds = [PollFd::new(stream.as_fd(), PollFlags::POLLIN)];
-            match poll(&mut pfds, PollTimeout::from(100u16)) {
-                Ok(_) => (
-                    pfds[0].revents().unwrap_or(PollFlags::empty()),
-                    PollFlags::empty(),
-                ),
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(_) => break,
-            }
-        };
+    const MAX_DRAIN_ITERS: usize = 512;
+    const POST_EOF_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(5);
 
-        if relay_open && r1.contains(PollFlags::POLLIN) {
-            match nix::unistd::read(&relay, &mut buf) {
+    let mut buf = [0u8; 8192];
+    let mut stdout_open = true;
+    let mut stderr_open = true;
+    let mut pipes_closed_at: Option<std::time::Instant> = None;
+    let mut final_resp: Option<ExecResponse> = None;
+
+    let drain_pipe = |fd: &std::os::unix::io::OwnedFd,
+                      stream_id: u8,
+                      open: &mut bool,
+                      buf: &mut [u8],
+                      cb: &mut F| {
+        for _ in 0..MAX_DRAIN_ITERS {
+            match nix::unistd::read(fd, buf) {
                 Ok(n) if n > 0 => {
-                    if !on_output(&buf[..n]) {
+                    if !cb(stream_id, &buf[..n]) {
+                        *open = false;
                         break;
                     }
                 }
                 Ok(_) => {
-                    relay_open = false;
-                    relay_closed_at = Some(std::time::Instant::now());
+                    *open = false;
+                    break;
                 }
-                Err(nix::errno::Errno::EINTR | nix::errno::Errno::EAGAIN) => {}
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(nix::errno::Errno::EAGAIN) => break,
                 Err(_) => {
-                    relay_open = false;
-                    relay_closed_at = Some(std::time::Instant::now());
-                }
-            }
-        } else if relay_open && r1.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
-            relay_open = false;
-            relay_closed_at = Some(std::time::Instant::now());
-        }
-
-        if r0.contains(PollFlags::POLLIN) {
-            let mut rfds = Vec::new();
-            if let Ok(msg) = read_message_with_fds(&stream, &mut rfds) {
-                close_fds(&rfds);
-                if msg.msg_type == MessageType::ExecResponse
-                    && let Ok(resp) = parse_exec_response(&msg.payload)
-                {
-                    if relay_open {
-                        let _ = relay.set_nonblocking(true);
-                        for _ in 0..MAX_DRAIN_ITERS {
-                            match nix::unistd::read(&relay, &mut buf) {
-                                Ok(n) if n > 0 => {
-                                    if !on_output(&buf[..n]) {
-                                        break;
-                                    }
-                                }
-                                Err(nix::errno::Errno::EINTR) => continue,
-                                Ok(_) | Err(nix::errno::Errno::EAGAIN) | Err(_) => break,
-                            }
-                        }
-                    }
-                    exit_code = resp.exit_code;
-                    exited = true;
+                    *open = false;
                     break;
                 }
             }
-            break;
+        }
+    };
+
+    loop {
+        if !stdout_open && !stderr_open {
+            let closed_at = *pipes_closed_at.get_or_insert_with(std::time::Instant::now);
+            if closed_at.elapsed() >= POST_EOF_TIMEOUT {
+                break;
+            }
         }
 
-        if r0.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+        let mut pfds = Vec::with_capacity(3);
+        pfds.push(PollFd::new(stream.as_fd(), PollFlags::POLLIN));
+        let out_idx = if stdout_open {
+            let i = pfds.len();
+            pfds.push(PollFd::new(stdout_r.as_fd(), PollFlags::POLLIN));
+            Some(i)
+        } else {
+            None
+        };
+        let err_idx = if stderr_open {
+            let i = pfds.len();
+            pfds.push(PollFd::new(stderr_r.as_fd(), PollFlags::POLLIN));
+            Some(i)
+        } else {
+            None
+        };
+
+        match poll(&mut pfds, PollTimeout::from(100u16)) {
+            Ok(_) => {}
+            Err(nix::errno::Errno::EINTR) => continue,
+            Err(_) => break,
+        }
+
+        if let Some(i) = out_idx {
+            let rev = pfds[i].revents().unwrap_or(PollFlags::empty());
+            if rev.contains(PollFlags::POLLIN) {
+                drain_pipe(&stdout_r, 1, &mut stdout_open, &mut buf, &mut on_output);
+            } else if rev.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+                stdout_open = false;
+            }
+        }
+        if let Some(i) = err_idx {
+            let rev = pfds[i].revents().unwrap_or(PollFlags::empty());
+            if rev.contains(PollFlags::POLLIN) {
+                drain_pipe(&stderr_r, 2, &mut stderr_open, &mut buf, &mut on_output);
+            } else if rev.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+                stderr_open = false;
+            }
+        }
+
+        let r0 = pfds[0].revents().unwrap_or(PollFlags::empty());
+        if r0.contains(PollFlags::POLLIN) {
+            let msg = read_message(&mut stream)
+                .context("Failed to read exec response from daemon")?;
+            if matches!(msg.msg_type, MessageType::ExecResponse | MessageType::Error) {
+                let parsed = parse_exec_response(&msg.payload)?;
+                if stdout_open {
+                    drain_pipe(&stdout_r, 1, &mut stdout_open, &mut buf, &mut on_output);
+                }
+                if stderr_open {
+                    drain_pipe(&stderr_r, 2, &mut stderr_open, &mut buf, &mut on_output);
+                }
+                final_resp = Some(parsed);
+                break;
+            }
+        } else if r0.intersects(PollFlags::POLLHUP | PollFlags::POLLERR) {
+            if stdout_open {
+                drain_pipe(&stdout_r, 1, &mut stdout_open, &mut buf, &mut on_output);
+            }
+            if stderr_open {
+                drain_pipe(&stderr_r, 2, &mut stderr_open, &mut buf, &mut on_output);
+            }
             break;
         }
     }
 
-    if !exited {
-        anyhow::bail!("Connection to warm daemon closed before exec finished");
+    match final_resp {
+        Some(resp) => {
+            if let Some(err) = resp.error {
+                anyhow::bail!("{}", err);
+            }
+            Ok(resp)
+        }
+        None => anyhow::bail!("Warm daemon closed connection before returning exec status"),
     }
-    Ok(ExecResponse {
-        exit_code,
-        pid: 0,
-        error: None,
-    })
 }
 
 /// Set up Ctrl+C handler

@@ -539,7 +539,7 @@ async fn handle_exec_start(state: Arc<ApiState>, exec_id: String, body: &[u8]) -
             Some(rec.working_dir.clone())
         },
         hardware_profile: None,
-        session: Some(rec.container_id.clone()),
+        session: None,
         freeze_after: None,
         detach: req.detach,
     };
@@ -554,7 +554,7 @@ async fn handle_exec_start(state: Arc<ApiState>, exec_id: String, body: &[u8]) -
     let socket_path = meta.socket.clone();
     if req.detach {
         let res = tokio::task::spawn_blocking(move || {
-            crate::daemon::exec_session_headless(&socket_path, &exec_req, |_| true)
+            crate::daemon::exec_oneshot_headless(&socket_path, &exec_req, |_, _| true)
         })
         .await;
         return match res {
@@ -591,17 +591,27 @@ async fn handle_exec_start(state: Arc<ApiState>, exec_id: String, body: &[u8]) -
     let state_clone = Arc::clone(&state);
     let eid = exec_id.clone();
     tokio::task::spawn_blocking(move || {
-        let outcome = crate::daemon::exec_session_headless(&socket_path, &exec_req, |chunk| {
-            let data = if pty {
-                Bytes::copy_from_slice(chunk)
-            } else {
-                Bytes::from(encode_docker_frame(1, chunk))
-            };
-            tx.blocking_send(Ok(Frame::data(data))).is_ok()
-        });
+        let outcome =
+            crate::daemon::exec_oneshot_headless(&socket_path, &exec_req, |stream_id, chunk| {
+                let data = if pty {
+                    Bytes::copy_from_slice(chunk)
+                } else {
+                    Bytes::from(encode_docker_frame(stream_id, chunk))
+                };
+                tx.blocking_send(Ok(Frame::data(data))).is_ok()
+            });
         let code = match outcome {
             Ok(resp) => resp.exit_code,
-            Err(_) => 1,
+            Err(e) => {
+                let msg = format!("{e}\n");
+                let data = if pty {
+                    Bytes::from(msg.into_bytes())
+                } else {
+                    Bytes::from(encode_docker_frame(2, msg.as_bytes()))
+                };
+                let _ = tx.blocking_send(Ok(Frame::data(data)));
+                1
+            }
         };
         if let Ok(mut map) = state_clone.execs.lock()
             && let Some(entry) = map.get_mut(&eid)

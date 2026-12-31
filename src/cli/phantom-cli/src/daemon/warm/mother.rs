@@ -1,6 +1,7 @@
 //! Mother process sandboxing, namespace setup, and fork/exec loop.
 
 use super::*;
+#[cfg(not(test))]
 use std::os::unix::ffi::OsStringExt;
 
 /// `prctl(2)` options that `libc` does not export for linux-gnu.
@@ -27,6 +28,7 @@ const MOTHER_BOOT_FD: RawFd = 5;
 const MOTHER_SUBID_READY_FD: RawFd = 6;
 const MOTHER_SUBID_DONE_FD: RawFd = 7;
 
+#[cfg(not(test))]
 const FIRST_TEMP_FD: RawFd = 8;
 
 /// Serializable bootstrap payload passed across `execve` to eliminate
@@ -48,6 +50,7 @@ struct WarmMotherBoot {
 }
 
 impl WarmMotherBoot {
+    #[cfg(not(test))]
     fn from_setup(config: &DaemonConfig, setup: &MotherSetup) -> Self {
         Self {
             rootfs_path: config.rootfs_path.clone(),
@@ -1276,161 +1279,225 @@ pub(super) fn spawn_mother_process_with_volumes(
             None
         };
 
-    let boot_payload = match serde_json::to_vec(&WarmMotherBoot::from_setup(config, &mother_setup)) {
-        Ok(bytes) => bytes,
-        Err(e) => {
-            if let Some(cgroup) = mother_cgroup {
-                let _ = cgroup.destroy();
+    // Under `cargo test`, `current_exe()` is the libtest harness binary, which
+    // rejects `--internal-warm-mother`. Keep self-re-exec in production builds
+    // and fall back to direct `sandbox_mother` inside unit tests.
+    #[cfg(not(test))]
+    let (boot_fd, exe_c, _argv_storage, argv_ptrs, _envp_storage, envp_ptrs) = {
+        let boot_payload = match serde_json::to_vec(&WarmMotherBoot::from_setup(config, &mother_setup)) {
+            Ok(bytes) => bytes,
+            Err(e) => {
+                if let Some(cgroup) = mother_cgroup {
+                    let _ = cgroup.destroy();
+                }
+                return Err(e).context("Failed to serialize warm mother boot payload");
             }
-            return Err(e).context("Failed to serialize warm mother boot payload");
-        }
-    };
-    let boot_fd = unsafe { libc::memfd_create(c"phantom-warm-mother".as_ptr(), libc::MFD_CLOEXEC) };
-    if boot_fd < 0 {
-        let e = std::io::Error::last_os_error();
-        if let Some(cgroup) = mother_cgroup {
-            let _ = cgroup.destroy();
-        }
-        return Err(e).context("Failed to create warm mother boot memfd");
-    }
-    let mut written = 0usize;
-    while written < boot_payload.len() {
-        let n = unsafe {
-            libc::write(
-                boot_fd,
-                boot_payload[written..].as_ptr().cast(),
-                boot_payload.len() - written,
-            )
         };
-        if n < 0 {
+        let boot_fd = unsafe { libc::memfd_create(c"phantom-warm-mother".as_ptr(), libc::MFD_CLOEXEC) };
+        if boot_fd < 0 {
             let e = std::io::Error::last_os_error();
-            if e.kind() == std::io::ErrorKind::Interrupted {
-                continue;
+            if let Some(cgroup) = mother_cgroup {
+                let _ = cgroup.destroy();
             }
+            return Err(e).context("Failed to create warm mother boot memfd");
+        }
+        let mut written = 0usize;
+        while written < boot_payload.len() {
+            let n = unsafe {
+                libc::write(
+                    boot_fd,
+                    boot_payload[written..].as_ptr().cast(),
+                    boot_payload.len() - written,
+                )
+            };
+            if n < 0 {
+                let e = std::io::Error::last_os_error();
+                if e.kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                #[cfg(not(test))]
+            let _ = nix::unistd::close(boot_fd);
+                if let Some(cgroup) = mother_cgroup {
+                    let _ = cgroup.destroy();
+                }
+                return Err(e).context("Failed to write warm mother boot memfd");
+            }
+            written += n as usize;
+        }
+        if unsafe { libc::lseek(boot_fd, 0, libc::SEEK_SET) } < 0 {
+            let e = std::io::Error::last_os_error();
+            #[cfg(not(test))]
             let _ = nix::unistd::close(boot_fd);
             if let Some(cgroup) = mother_cgroup {
                 let _ = cgroup.destroy();
             }
-            return Err(e).context("Failed to write warm mother boot memfd");
+            return Err(e).context("Failed to rewind warm mother boot memfd");
         }
-        written += n as usize;
-    }
-    if unsafe { libc::lseek(boot_fd, 0, libc::SEEK_SET) } < 0 {
-        let e = std::io::Error::last_os_error();
-        let _ = nix::unistd::close(boot_fd);
-        if let Some(cgroup) = mother_cgroup {
-            let _ = cgroup.destroy();
-        }
-        return Err(e).context("Failed to rewind warm mother boot memfd");
-    }
 
-    let exe_path = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) => {
+        let exe_path = match std::env::current_exe() {
+            Ok(p) => p,
+            Err(e) => {
+                #[cfg(not(test))]
             let _ = nix::unistd::close(boot_fd);
-            if let Some(cgroup) = mother_cgroup {
-                let _ = cgroup.destroy();
+                if let Some(cgroup) = mother_cgroup {
+                    let _ = cgroup.destroy();
+                }
+                return Err(e).context("Failed to resolve current executable for warm mother");
             }
-            return Err(e).context("Failed to resolve current executable for warm mother");
-        }
-    };
-    let exe_c = match CString::new(exe_path.into_os_string().into_vec()) {
-        Ok(c) => c,
-        Err(e) => {
+        };
+        let exe_c = match CString::new(exe_path.into_os_string().into_vec()) {
+            Ok(c) => c,
+            Err(e) => {
+                #[cfg(not(test))]
             let _ = nix::unistd::close(boot_fd);
-            if let Some(cgroup) = mother_cgroup {
-                let _ = cgroup.destroy();
+                if let Some(cgroup) = mother_cgroup {
+                    let _ = cgroup.destroy();
+                }
+                return Err(e).context("Warm mother executable path contains NUL byte");
             }
-            return Err(e).context("Warm mother executable path contains NUL byte");
+        };
+        let has_subid = subid_sync_pipes.is_some();
+        let mut argv_storage: Vec<CString> = vec![
+            exe_c.clone(),
+            CString::new("--internal-warm-mother").expect("static arg"),
+        ];
+        if has_subid {
+            argv_storage.push(CString::new("--subid-sync").expect("static arg"));
         }
-    };
-    let has_subid = subid_sync_pipes.is_some();
-    let mut argv_storage: Vec<CString> = vec![
-        exe_c.clone(),
-        CString::new("--internal-warm-mother").expect("static arg"),
-    ];
-    if has_subid {
-        argv_storage.push(CString::new("--subid-sync").expect("static arg"));
-    }
-    let mut argv_ptrs: Vec<*const libc::c_char> = argv_storage.iter().map(|s| s.as_ptr()).collect();
-    argv_ptrs.push(std::ptr::null());
+        let mut argv_ptrs: Vec<*const libc::c_char> = argv_storage.iter().map(|s| s.as_ptr()).collect();
+        argv_ptrs.push(std::ptr::null());
 
-    let envp_storage: Vec<CString> = std::env::vars_os()
-        .filter_map(|(k, v)| {
-            let mut kv = k.into_vec();
-            kv.push(b'=');
-            kv.extend_from_slice(v.as_encoded_bytes());
-            CString::new(kv).ok()
-        })
-        .collect();
-    let mut envp_ptrs: Vec<*const libc::c_char> = envp_storage.iter().map(|s| s.as_ptr()).collect();
-    envp_ptrs.push(std::ptr::null());
+        let envp_storage: Vec<CString> = std::env::vars_os()
+            .filter_map(|(k, v)| {
+                let mut kv = k.into_vec();
+                kv.push(b'=');
+                kv.extend_from_slice(v.as_encoded_bytes());
+                CString::new(kv).ok()
+            })
+            .collect();
+        let mut envp_ptrs: Vec<*const libc::c_char> = envp_storage.iter().map(|s| s.as_ptr()).collect();
+        envp_ptrs.push(std::ptr::null());
+        (boot_fd, exe_c, argv_storage, argv_ptrs, envp_storage, envp_ptrs)
+    };
 
     let daemon_fd = daemon_sock.into_raw_fd();
     let mother_fd = mother_sock.into_raw_fd();
 
     let mother_pid = match unsafe { fork() } {
         Ok(ForkResult::Child) => {
-            // STRICTLY ASYNC-SIGNAL-SAFE: relocate target fds and execve()
-            // immediately so the warm mother runs in a fresh single-threaded
-            // process with zero inherited Tokio/allocator locks.
-            let _ = nix::unistd::close(daemon_fd);
-            if let Some(lfd) = listener_fd
-                && lfd != mother_fd
-                && lfd != boot_fd
+            #[cfg(not(test))]
             {
-                let _ = nix::unistd::close(lfd);
-            }
+                // STRICTLY ASYNC-SIGNAL-SAFE: relocate target fds and execve()
+                // immediately so the warm mother runs in a fresh single-threaded
+                // process with zero inherited Tokio/allocator locks.
+                let _ = nix::unistd::close(daemon_fd);
+                if let Some(lfd) = listener_fd
+                    && lfd != mother_fd
+                    && lfd != boot_fd
+                {
+                    let _ = nix::unistd::close(lfd);
+                }
 
-            let stage_high = |fd: RawFd| -> RawFd {
-                // SAFETY: F_DUPFD_CLOEXEC is async-signal-safe.
-                let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, FIRST_TEMP_FD) };
-                if new_fd < 0 {
+                let stage_high = |fd: RawFd| -> RawFd {
+                    // SAFETY: F_DUPFD_CLOEXEC is async-signal-safe.
+                    let new_fd = unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, FIRST_TEMP_FD) };
+                    if new_fd < 0 {
+                        kernel_rs::exit_raw(127);
+                    }
+                    let _ = nix::unistd::close(fd);
+                    new_fd
+                };
+                let place_inheritable = |src: RawFd, dst: RawFd| {
+                    // dup2 clears O_CLOEXEC on dst, so dst survives execve().
+                    if unsafe { libc::dup2(src, dst) } < 0 {
+                        kernel_rs::exit_raw(127);
+                    }
+                    let _ = nix::unistd::close(src);
+                };
+
+                let staged_mother = stage_high(mother_fd);
+                let staged_boot = stage_high(boot_fd);
+                let staged_subid = subid_sync_pipes.map(|(ready_r, ready_w, done_r, done_w, _, _)| {
+                    let ready_r_fd = ready_r.into_raw_fd();
+                    let ready_w_fd = ready_w.into_raw_fd();
+                    let done_r_fd = done_r.into_raw_fd();
+                    let done_w_fd = done_w.into_raw_fd();
+                    let _ = nix::unistd::close(ready_r_fd);
+                    let _ = nix::unistd::close(done_w_fd);
+                    (stage_high(ready_w_fd), stage_high(done_r_fd))
+                });
+
+                place_inheritable(staged_mother, MOTHER_SOCKET_FD);
+                place_inheritable(staged_boot, MOTHER_BOOT_FD);
+                if let Some((staged_ready, staged_done)) = staged_subid {
+                    place_inheritable(staged_ready, MOTHER_SUBID_READY_FD);
+                    place_inheritable(staged_done, MOTHER_SUBID_DONE_FD);
+                }
+
+                if nix::unistd::getppid().as_raw() == 1 {
                     kernel_rs::exit_raw(127);
                 }
-                let _ = nix::unistd::close(fd);
-                new_fd
-            };
-            let place_inheritable = |src: RawFd, dst: RawFd| {
-                // dup2 clears O_CLOEXEC on dst, so dst survives execve().
-                if unsafe { libc::dup2(src, dst) } < 0 {
-                    kernel_rs::exit_raw(127);
+
+                // SAFETY: exe_c, argv_ptrs, and envp_ptrs were built before fork()
+                // and remain valid NUL-terminated arrays in the child address space.
+                unsafe {
+                    libc::execve(exe_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
                 }
-                let _ = nix::unistd::close(src);
-            };
-
-            let staged_mother = stage_high(mother_fd);
-            let staged_boot = stage_high(boot_fd);
-            let staged_subid = subid_sync_pipes.map(|(ready_r, ready_w, done_r, done_w, _, _)| {
-                let ready_r_fd = ready_r.into_raw_fd();
-                let ready_w_fd = ready_w.into_raw_fd();
-                let done_r_fd = done_r.into_raw_fd();
-                let done_w_fd = done_w.into_raw_fd();
-                let _ = nix::unistd::close(ready_r_fd);
-                let _ = nix::unistd::close(done_w_fd);
-                (stage_high(ready_w_fd), stage_high(done_r_fd))
-            });
-
-            place_inheritable(staged_mother, MOTHER_SOCKET_FD);
-            place_inheritable(staged_boot, MOTHER_BOOT_FD);
-            if let Some((staged_ready, staged_done)) = staged_subid {
-                place_inheritable(staged_ready, MOTHER_SUBID_READY_FD);
-                place_inheritable(staged_done, MOTHER_SUBID_DONE_FD);
-            }
-
-            if nix::unistd::getppid().as_raw() == 1 {
                 kernel_rs::exit_raw(127);
             }
-
-            // SAFETY: exe_c, argv_ptrs, and envp_ptrs were built before fork()
-            // and remain valid NUL-terminated arrays in the child address space.
-            unsafe {
-                libc::execve(exe_c.as_ptr(), argv_ptrs.as_ptr(), envp_ptrs.as_ptr());
+            #[cfg(test)]
+            {
+                let _ = nix::unistd::close(daemon_fd);
+                if let Some(lfd) = listener_fd
+                    && lfd != MOTHER_SOCKET_FD
+                    && lfd != mother_fd
+                {
+                    let _ = nix::unistd::close(lfd);
+                }
+                let child_subid_sync =
+                    subid_sync_pipes.map(|(ready_r, ready_w, done_r, done_w, _, _)| {
+                        let ready_r_fd = ready_r.into_raw_fd();
+                        let ready_w_fd = ready_w.into_raw_fd();
+                        let done_r_fd = done_r.into_raw_fd();
+                        let done_w_fd = done_w.into_raw_fd();
+                        let _ = nix::unistd::close(ready_r_fd);
+                        let _ = nix::unistd::close(done_w_fd);
+                        let relocate = |fd: RawFd| -> RawFd {
+                            if fd > MOTHER_DEVNULL_FD {
+                                fd
+                            } else {
+                                let new_fd = unsafe {
+                                    libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, MOTHER_DEVNULL_FD + 1)
+                                };
+                                if new_fd < 0 {
+                                    kernel_rs::exit_raw(127);
+                                }
+                                let _ = nix::unistd::close(fd);
+                                new_fd
+                            }
+                        };
+                        (relocate(ready_w_fd), relocate(done_r_fd))
+                    });
+                if mother_fd != MOTHER_SOCKET_FD {
+                    if kernel_rs::dup_cloexec(mother_fd, MOTHER_SOCKET_FD).is_err() {
+                        kernel_rs::exit_raw(127);
+                    }
+                    let _ = nix::unistd::close(mother_fd);
+                } else {
+                    let _ = kernel_rs::set_cloexec(MOTHER_SOCKET_FD);
+                }
+                if child_subid_sync.is_none() {
+                    close_inherited_fds(MOTHER_SOCKET_FD);
+                }
+                if nix::unistd::getppid().as_raw() == 1 {
+                    kernel_rs::exit_raw(127);
+                }
+                sandbox_mother(&config.rootfs_path, &mother_setup, child_subid_sync)
             }
-            kernel_rs::exit_raw(127);
         }
         Ok(ForkResult::Parent { child }) => {
             let _ = nix::unistd::close(mother_fd);
+            #[cfg(not(test))]
             let _ = nix::unistd::close(boot_fd);
             if let Some((ready_r, ready_w, done_r, done_w, uid_map, gid_map)) = subid_sync_pipes {
                 drop(ready_w);
@@ -1464,6 +1531,7 @@ pub(super) fn spawn_mother_process_with_volumes(
         Err(e) => {
             let _ = nix::unistd::close(daemon_fd);
             let _ = nix::unistd::close(mother_fd);
+            #[cfg(not(test))]
             let _ = nix::unistd::close(boot_fd);
             if let Some(cgroup) = mother_cgroup {
                 let _ = cgroup.destroy();
