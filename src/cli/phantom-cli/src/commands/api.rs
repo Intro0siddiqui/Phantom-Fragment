@@ -34,7 +34,7 @@ type ApiBody = BoxBody<Bytes, Infallible>;
 use crate::commands::CommandContext;
 use crate::commands::images::{remove_cached_image, validate_image_name};
 use crate::commands::session::{self, SessionCreateOptions};
-use crate::io_utils::{get_log_path, strip_timestamp, tail_file};
+use crate::io_utils::{get_log_path, tail_file};
 use crate::session::{SessionLaunchSpec, SessionMeta, SessionState, FragmentStore, session_is_alive};
 
 const DOCKER_API_VERSION: &str = "1.45";
@@ -350,16 +350,26 @@ fn box_full(resp: Response<Full<Bytes>>) -> Response<ApiBody> {
     resp.map(|b| b.boxed())
 }
 
-fn format_log_line(line: &str, show_timestamps: bool, pty: bool) -> Bytes {
+fn format_log_line(
+    line: &str,
+    show_timestamps: bool,
+    pty: bool,
+    include_stdout: bool,
+    include_stderr: bool,
+) -> Option<Bytes> {
+    let (stream_id, body) = crate::io_utils::parse_log_stream(line);
+    if (stream_id == 1 && !include_stdout) || (stream_id == 2 && !include_stderr) {
+        return None;
+    }
     let formatted = if show_timestamps {
         format!("{line}\n")
     } else {
-        format!("{}\n", strip_timestamp(line))
+        format!("{body}\n")
     };
     if pty {
-        Bytes::from(formatted.into_bytes())
+        Some(Bytes::from(formatted.into_bytes()))
     } else {
-        Bytes::from(encode_docker_frame(1, formatted.as_bytes()))
+        Some(Bytes::from(encode_docker_frame(stream_id, formatted.as_bytes())))
     }
 }
 
@@ -553,37 +563,27 @@ async fn handle_exec_start(state: Arc<ApiState>, exec_id: String, body: &[u8]) -
 
     let socket_path = meta.socket.clone();
     if req.detach {
-        let res = tokio::task::spawn_blocking(move || {
-            crate::daemon::exec_oneshot_headless(&socket_path, &exec_req, |_, _| true)
-        })
-        .await;
-        return match res {
-            Ok(Ok(resp)) => {
-                if let Ok(mut map) = state.execs.lock()
-                    && let Some(entry) = map.get_mut(&exec_id)
-                {
-                    entry.running = false;
-                    entry.exit_code = Some(resp.exit_code);
-                }
-                box_full(empty_response(StatusCode::OK))
+        let mut bg_req = exec_req;
+        // Wait for the real exit status inside the background task while returning
+        // 200 OK immediately to the HTTP client, so GET /exec/{id}/json accurately
+        // reports Running=true in flight and the true ExitCode once finished.
+        bg_req.detach = false;
+        let state_clone = Arc::clone(&state);
+        let eid = exec_id.clone();
+        tokio::task::spawn_blocking(move || {
+            let code = match crate::daemon::exec_oneshot_headless(&socket_path, &bg_req, |_, _| true)
+            {
+                Ok(resp) => resp.exit_code,
+                Err(_) => 1,
+            };
+            if let Ok(mut map) = state_clone.execs.lock()
+                && let Some(entry) = map.get_mut(&eid)
+            {
+                entry.running = false;
+                entry.exit_code = Some(code);
             }
-            Ok(Err(e)) => {
-                if let Ok(mut map) = state.execs.lock()
-                    && let Some(entry) = map.get_mut(&exec_id)
-                {
-                    entry.running = false;
-                    entry.exit_code = Some(1);
-                }
-                box_full(json_error(
-                    StatusCode::INTERNAL_SERVER_ERROR,
-                    &format!("{e}"),
-                ))
-            }
-            Err(e) => box_full(json_error(
-                StatusCode::INTERNAL_SERVER_ERROR,
-                &format!("exec task join error: {e}"),
-            )),
-        };
+        });
+        return box_full(empty_response(StatusCode::OK));
     }
 
     let pty = rec.tty;
@@ -792,8 +792,14 @@ async fn handle_logs_follow(
                         None => &all_lines[..],
                     };
                     for line in initial_lines {
-                        let chunk = format_log_line(line, show_timestamps, pty);
-                        if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                        if let Some(chunk) = format_log_line(
+                            line,
+                            show_timestamps,
+                            pty,
+                            include_stdout,
+                            include_stderr,
+                        ) && tx.send(Ok(Frame::data(chunk))).await.is_err()
+                        {
                             return;
                         }
                     }
@@ -820,8 +826,14 @@ async fn handle_logs_follow(
                         Ok(n) if n > 0 => {
                             pos = pos.saturating_add(n as u64);
                             let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
-                            let chunk = format_log_line(trimmed, show_timestamps, pty);
-                            if tx.send(Ok(Frame::data(chunk))).await.is_err() {
+                            if let Some(chunk) = format_log_line(
+                                trimmed,
+                                show_timestamps,
+                                pty,
+                                include_stdout,
+                                include_stderr,
+                            ) && tx.send(Ok(Frame::data(chunk))).await.is_err()
+                            {
                                 break;
                             }
                             got_line = true;
@@ -2069,15 +2081,14 @@ pub(crate) fn route_request(
                         .unwrap_or_default(),
                 };
                 for line in raw_lines {
-                    let formatted = if show_timestamps {
-                        format!("{line}\n")
-                    } else {
-                        format!("{}\n", strip_timestamp(&line))
-                    };
-                    if meta.pty {
-                        body_bytes.extend_from_slice(formatted.as_bytes());
-                    } else {
-                        body_bytes.extend_from_slice(&encode_docker_frame(1, formatted.as_bytes()));
+                    if let Some(chunk) = format_log_line(
+                        &line,
+                        show_timestamps,
+                        meta.pty,
+                        include_stdout,
+                        include_stderr,
+                    ) {
+                        body_bytes.extend_from_slice(&chunk);
                     }
                 }
             }

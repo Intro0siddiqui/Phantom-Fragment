@@ -319,20 +319,12 @@ fn handle_session_exec(
         anyhow::bail!("Session '{}' already exists and is active", session_name);
     }
 
-    let pty =
-        crate::daemon::pty::PtySession::open_raw(None).context("Failed to allocate daemon PTY")?;
-    let (master_fd, slave_fd) = pty.into_raw_parts();
 
-    struct FdGuard(Option<RawFd>);
-    impl Drop for FdGuard {
-        fn drop(&mut self) {
-            if let Some(fd) = self.0.take()
-                && fd >= 0
-            {
-                let _ = nix::unistd::close(fd);
-            }
-        }
-    }
+    let session_pty = request
+        .env
+        .get(TTY_ENV)
+        .map(|v| !matches!(v.as_str(), "0" | "false" | "FALSE"))
+        .unwrap_or(true);
 
     struct MotherGuard {
         pid: Option<Pid>,
@@ -364,13 +356,49 @@ fn handle_session_exec(
         }
     }
 
-    let pty_master = Arc::new(unsafe { OwnedFd::from_raw_fd(master_fd) });
-    let slave_guard = FdGuard(Some(slave_fd));
+    let (pty_master, stderr_reader, child_stdio_owners, child_stdio_raw): (
+        Arc<OwnedFd>,
+        Option<OwnedFd>,
+        Vec<OwnedFd>,
+        [RawFd; 3],
+    ) = if session_pty {
+        let pty = crate::daemon::pty::PtySession::open_raw(None)
+            .context("Failed to allocate daemon PTY")?;
+        let (master_fd, slave_fd) = pty.into_raw_parts();
+        // SAFETY: `into_raw_parts` transfers sole ownership of both fds.
+        let master = Arc::new(unsafe { OwnedFd::from_raw_fd(master_fd) });
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+        let sraw = slave.as_raw_fd();
+        (master, None, vec![slave], [sraw, sraw, sraw])
+    } else {
+        let devnull = nix::fcntl::open(
+            c"/dev/null",
+            nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )
+        .context("open /dev/null for non-TTY session stdin")?;
+        let (stdout_r, stdout_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+            .context("create stdout pipe for non-TTY session")?;
+        let (stderr_r, stderr_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+            .context("create stderr pipe for non-TTY session")?;
+        let raw = [devnull.as_raw_fd(), stdout_w.as_raw_fd(), stderr_w.as_raw_fd()];
+        (
+            Arc::new(stdout_r),
+            Some(stderr_r),
+            vec![devnull, stdout_w, stderr_w],
+            raw,
+        )
+    };
 
-    if let Ok(flags) = nix::fcntl::fcntl(&pty_master, nix::fcntl::FcntlArg::F_GETFL) {
-        let mut oflags = nix::fcntl::OFlag::from_bits_truncate(flags);
-        oflags.insert(nix::fcntl::OFlag::O_NONBLOCK);
-        let _ = nix::fcntl::fcntl(&pty_master, nix::fcntl::FcntlArg::F_SETFL(oflags));
+    for rd in [pty_master.as_ref()]
+        .into_iter()
+        .chain(stderr_reader.as_ref())
+    {
+        if let Ok(flags) = nix::fcntl::fcntl(rd, nix::fcntl::FcntlArg::F_GETFL) {
+            let mut oflags = nix::fcntl::OFlag::from_bits_truncate(flags);
+            oflags.insert(nix::fcntl::OFlag::O_NONBLOCK);
+            let _ = nix::fcntl::fcntl(rd, nix::fcntl::FcntlArg::F_SETFL(oflags));
+        }
     }
 
     let req_cfg = resolve_request_config(state, request)?;
@@ -423,11 +451,6 @@ fn handle_session_exec(
     }
 
     let ports = parse_ports_env(request.env.get(PORTS_ENV).map(String::as_str))?;
-    let session_pty = request
-        .env
-        .get(TTY_ENV)
-        .map(|v| !matches!(v.as_str(), "0" | "false" | "FALSE"))
-        .unwrap_or(true);
 
     let service_ip = state
         .ipam
@@ -514,11 +537,11 @@ fn handle_session_exec(
     write_message_with_fds(
         &mother_stream,
         &Message::new(MessageType::Exec, payload),
-        &[slave_fd, slave_fd, slave_fd],
+        &child_stdio_raw,
     )
     .context("Failed to send request to warm mother")?;
 
-    drop(slave_guard);
+    drop(child_stdio_owners);
 
     let mut started_fds = FdVecGuard(Vec::new());
     let started_msg = read_message_with_fds(&mother_stream, &mut started_fds.0)
@@ -612,6 +635,7 @@ fn handle_session_exec(
         mother_pid,
         mother_cgroup,
         pty_master: Arc::clone(&pty_master),
+        pty: session_pty,
         ring_buffer: Arc::clone(&ring_buffer),
         is_attached: !request.detach,
         freeze_after: request.freeze_after,
@@ -695,6 +719,7 @@ fn handle_session_exec(
         session_name: session_name.to_string(),
         generation: 0,
         pty_master: Arc::clone(&pty_master),
+        stderr_reader,
         mother_stream,
         ring_buffer: Arc::clone(&ring_buffer),
         healthcheck: hc_config,
@@ -1400,7 +1425,7 @@ fn handle_session_sibling_exec(
         );
     }
 
-    match rx.recv_timeout(Duration::from_secs(60)) {
+    match rx.recv() {
         Ok(resp) => send_response(stream, MessageType::ExecResponse, &resp),
         Err(e) => {
             pending.lock().unwrap().remove(&req_id);

@@ -6,8 +6,8 @@
 //! `session_healthcheck_loop`) with one `epoll` event loop.
 
 use super::relay_loop::{
-    SessionLogWriter, drain_pty_nonblocking, finalize_dead_session, handle_mother_exit_blocking,
-    respawn_session_blocking, should_signal_mother_pid,
+    SessionLogWriter, drain_pty_nonblocking, drain_stream_nonblocking, finalize_dead_session,
+    handle_mother_exit_blocking, respawn_session_blocking, should_signal_mother_pid,
 };
 use super::*;
 use std::sync::Condvar;
@@ -19,6 +19,7 @@ const TOKEN_TIMERFD: u64 = 2;
 
 const KIND_PTY: u64 = 1;
 const KIND_MOTHER: u64 = 2;
+const KIND_STDERR: u64 = 3;
 
 const WORKER_POOL_SIZE: usize = 4;
 
@@ -172,6 +173,7 @@ pub enum ReactorCmd {
         session_name: String,
         generation: u32,
         pty_master: Arc<OwnedFd>,
+        stderr_reader: Option<OwnedFd>,
         mother_stream: UnixStream,
         ring_buffer: Arc<Mutex<RingBuffer>>,
         healthcheck: Option<crate::healthcheck::HealthcheckConfig>,
@@ -461,6 +463,7 @@ struct ReactorSession {
     name: String,
     generation: u32,
     pty_master: Option<Arc<OwnedFd>>,
+    stderr_reader: Option<OwnedFd>,
     mother_stream: UnixStream,
     frame_reader: FrameReader,
     ring_buffer: Arc<Mutex<RingBuffer>>,
@@ -570,6 +573,7 @@ impl SupervisorReactor {
                         let (slot_id, kind) = decode_token(token);
                         match kind {
                             KIND_PTY => self.handle_pty_event(slot_id, mask, &mut pty_buf),
+                            KIND_STDERR => self.handle_stderr_event(slot_id, mask, &mut pty_buf),
                             KIND_MOTHER => {
                                 self.handle_mother_event(slot_id, mask, &mut pty_buf);
                             }
@@ -594,6 +598,18 @@ impl SupervisorReactor {
                         &mut sess.log_writer,
                     );
                     self.epoll.del(pty.as_raw_fd());
+                }
+                if let Some(ref stderr_fd) = sess.stderr_reader {
+                    let _ = drain_stream_nonblocking(
+                        stderr_fd,
+                        &mut pty_buf,
+                        &sess.ring_buffer,
+                        &self.state,
+                        &sess.name,
+                        &mut sess.log_writer,
+                        true,
+                    );
+                    self.epoll.del(stderr_fd.as_raw_fd());
                 }
                 self.epoll.del(sess.mother_stream.as_raw_fd());
                 sess.log_writer.flush_remaining();
@@ -646,6 +662,7 @@ impl SupervisorReactor {
                     session_name,
                     generation,
                     pty_master,
+                    stderr_reader,
                     mother_stream,
                     ring_buffer,
                     healthcheck,
@@ -654,6 +671,7 @@ impl SupervisorReactor {
                         session_name,
                         generation,
                         pty_master,
+                        stderr_reader,
                         mother_stream,
                         ring_buffer,
                         healthcheck,
@@ -693,11 +711,13 @@ impl SupervisorReactor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn register_session(
         &mut self,
         session_name: String,
         generation: u32,
         pty_master: Arc<OwnedFd>,
+        stderr_reader: Option<OwnedFd>,
         mother_stream: UnixStream,
         ring_buffer: Arc<Mutex<RingBuffer>>,
         healthcheck: Option<crate::healthcheck::HealthcheckConfig>,
@@ -751,6 +771,28 @@ impl SupervisorReactor {
             return;
         }
 
+        if let Some(ref stderr_fd) = stderr_reader
+            && let Err(e) = self.epoll.add(
+                stderr_fd.as_raw_fd(),
+                encode_token(slot_id, KIND_STDERR),
+                (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLERR) as u32,
+            )
+        {
+            log::error!(
+                "Failed to add stderr_fd to epoll for session '{}': {:?}",
+                session_name,
+                e
+            );
+            self.epoll.del(pty_fd);
+            self.epoll.del(mother_fd);
+            let _ = mother_stream.shutdown(std::net::Shutdown::Both);
+            let state_clone = Arc::clone(&self.state);
+            self.workers.submit_bg(move || {
+                handle_mother_exit_blocking(&state_clone, &session_name, generation, 127);
+            });
+            return;
+        }
+
         let log_path = crate::io_utils::get_log_path(&session_name);
         let log_writer = SessionLogWriter::open(&log_path);
 
@@ -775,6 +817,7 @@ impl SupervisorReactor {
                 name: session_name,
                 generation,
                 pty_master: Some(pty_master),
+                stderr_reader,
                 mother_stream,
                 frame_reader: FrameReader::new(),
                 ring_buffer,
@@ -812,6 +855,77 @@ impl SupervisorReactor {
             sess.log_writer.flush_remaining();
             self.epoll.del(pty.as_raw_fd());
             sess.pty_master = None;
+        }
+    }
+
+    fn handle_stderr_event(&mut self, slot_id: u64, mask: u32, pty_buf: &mut [u8]) {
+        let Some(sess) = self.sessions.get_mut(&slot_id) else {
+            return;
+        };
+        let Some(ref stderr_fd) = sess.stderr_reader else {
+            return;
+        };
+
+        let eof = drain_stream_nonblocking(
+            stderr_fd,
+            pty_buf,
+            &sess.ring_buffer,
+            &self.state,
+            &sess.name,
+            &mut sess.log_writer,
+            true,
+        );
+        if eof || (mask & (libc::EPOLLHUP | libc::EPOLLERR) as u32) != 0 {
+            let _ = drain_stream_nonblocking(
+                stderr_fd,
+                pty_buf,
+                &sess.ring_buffer,
+                &self.state,
+                &sess.name,
+                &mut sess.log_writer,
+                true,
+            );
+            sess.log_writer.flush_remaining();
+            self.epoll.del(stderr_fd.as_raw_fd());
+            sess.stderr_reader = None;
+        }
+    }
+
+    /// Terminate an unhealthy session whose healthcheck exceeded its retry threshold.
+    ///
+    /// Signals the inner command process via `pidfd_send_signal` (or host PID) so
+    /// PID-namespace PID 1 (`mother_pid`) does not silently ignore `SIGTERM`, and
+    /// falls back to `SIGKILL` on `mother_pid` if no command handle is available.
+    fn terminate_unhealthy_session(&self, sess_name: &str, mother_pid: Pid) {
+        let guard = self.state.active_sessions.lock().unwrap();
+        let Some(active) = guard.get(sess_name) else {
+            return;
+        };
+        let current_mother_pid = Some(active.mother_pid);
+        let daemon_running = self.state.running.load(Ordering::SeqCst);
+        if !should_signal_mother_pid(daemon_running, current_mother_pid, mother_pid) {
+            return;
+        }
+        if active.pidfd.is_some() || (active.command_pid_is_host && active.command_pid > 0) {
+            log::warn!(
+                "session '{}' exceeded healthcheck retry threshold; signaling command pid={} (mother {:?})",
+                sess_name,
+                active.command_pid,
+                mother_pid
+            );
+            super::handlers::signal_session_process(
+                active.pidfd.as_ref(),
+                active.command_pid,
+                active.command_pid_is_host,
+                Signal::SIGTERM,
+            );
+        } else {
+            log::warn!(
+                "session '{}' exceeded healthcheck retry threshold; killing mother {:?}",
+                sess_name,
+                mother_pid
+            );
+            let _ = kill(mother_pid, Signal::SIGKILL);
         }
     }
 
@@ -879,23 +993,9 @@ impl SupervisorReactor {
                             hc.threshold
                         );
                         if hc.consecutive_failures >= hc.threshold {
-                            let guard = self.state.active_sessions.lock().unwrap();
-                            let current_mother_pid =
-                                guard.get(&sess.name).map(|s| s.mother_pid);
-                            let daemon_running = self.state.running.load(Ordering::SeqCst);
-                            if should_signal_mother_pid(
-                                daemon_running,
-                                current_mother_pid,
-                                mother_pid,
-                            ) {
-                                log::warn!(
-                                    "session '{}' exceeded healthcheck retry threshold; signaling mother {:?}",
-                                    sess.name,
-                                    mother_pid
-                                );
-                                let _ = kill(mother_pid, Signal::SIGTERM);
-                            }
+                            let name = sess.name.clone();
                             sess.healthcheck = None;
+                            self.terminate_unhealthy_session(&name, mother_pid);
                         }
                     }
                     return None;
@@ -944,8 +1044,21 @@ impl SupervisorReactor {
             );
             self.epoll.del(pty.as_raw_fd());
         }
+        if let Some(ref stderr_fd) = sess.stderr_reader {
+            let _ = drain_stream_nonblocking(
+                stderr_fd,
+                pty_buf,
+                &sess.ring_buffer,
+                &self.state,
+                &sess.name,
+                &mut sess.log_writer,
+                true,
+            );
+            self.epoll.del(stderr_fd.as_raw_fd());
+        }
         sess.log_writer.flush_remaining();
         sess.pty_master = None;
+        sess.stderr_reader = None;
 
         self.epoll.del(sess.mother_stream.as_raw_fd());
         let _ = sess.mother_stream.shutdown(std::net::Shutdown::Both);
@@ -1055,18 +1168,9 @@ impl SupervisorReactor {
                     hc.threshold
                 );
                 if hc.consecutive_failures >= hc.threshold {
-                    let guard = self.state.active_sessions.lock().unwrap();
-                    let current_mother_pid = guard.get(&sess.name).map(|s| s.mother_pid);
-                    let daemon_running = self.state.running.load(Ordering::SeqCst);
-                    if should_signal_mother_pid(daemon_running, current_mother_pid, mother_pid) {
-                        log::warn!(
-                            "session '{}' exceeded healthcheck retry threshold; signaling mother {:?}",
-                            sess.name,
-                            mother_pid
-                        );
-                        let _ = kill(mother_pid, Signal::SIGTERM);
-                    }
+                    let name = sess.name.clone();
                     sess.healthcheck = None;
+                    self.terminate_unhealthy_session(&name, mother_pid);
                 }
             }
             return;
@@ -1146,13 +1250,9 @@ impl SupervisorReactor {
                 hc.threshold
             );
             if hc.consecutive_failures >= hc.threshold {
-                let guard = self.state.active_sessions.lock().unwrap();
-                let current_mother_pid = guard.get(&sess.name).map(|s| s.mother_pid);
-                let daemon_running = self.state.running.load(Ordering::SeqCst);
-                if should_signal_mother_pid(daemon_running, current_mother_pid, mother_pid) {
-                    let _ = kill(mother_pid, Signal::SIGTERM);
-                }
+                let name = sess.name.clone();
                 sess.healthcheck = None;
+                self.terminate_unhealthy_session(&name, mother_pid);
             }
         }
     }

@@ -258,12 +258,21 @@ where
         nix::sys::stat::Mode::empty(),
     )
     .context("open /dev/null for headless exec stdin")?;
-    let (stdout_r, stdout_w) =
-        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NONBLOCK)
-            .context("create stdout pipe for headless exec")?;
-    let (stderr_r, stderr_w) =
-        nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC | nix::fcntl::OFlag::O_NONBLOCK)
-            .context("create stderr pipe for headless exec")?;
+    // Create blocking pipes so the child's inherited write ends block cleanly
+    // on backpressure instead of failing with EAGAIN past the 64 KiB pipe buffer.
+    // Set O_NONBLOCK only on the parent's read ends used by poll/drain_pipe.
+    let (stdout_r, stdout_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+        .context("create stdout pipe for headless exec")?;
+    let (stderr_r, stderr_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+        .context("create stderr pipe for headless exec")?;
+    for rd in [&stdout_r, &stderr_r] {
+        let flags = nix::fcntl::fcntl(rd, nix::fcntl::FcntlArg::F_GETFL)
+            .context("F_GETFL on headless exec read pipe")?;
+        let mut oflags = nix::fcntl::OFlag::from_bits_truncate(flags);
+        oflags.insert(nix::fcntl::OFlag::O_NONBLOCK);
+        nix::fcntl::fcntl(rd, nix::fcntl::FcntlArg::F_SETFL(oflags))
+            .context("F_SETFL O_NONBLOCK on headless exec read pipe")?;
+    }
 
     let msg = Message::new(msg_type, payload);
     let stdio = [
@@ -909,4 +918,17 @@ fn supervisor_main(args: &[String]) -> anyhow::Result<()> {
     let mut daemon = WarmDaemon::new_unified(config, Duration::from_secs(args.idle_grace_secs))?;
     daemon.run()?;
     Ok(())
+}
+
+pub fn list_sessions_in_daemon(socket_path: &Path) -> Result<Vec<String>> {
+    let mut stream = UnixStream::connect(socket_path)
+        .with_context(|| format!("Failed to connect to daemon socket: {:?}", socket_path))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    write_message(&mut stream, &Message::new(MessageType::SessionList, Vec::new()))?;
+    let resp = read_message(&mut stream)?;
+    if resp.msg_type != MessageType::SessionListResponse {
+        anyhow::bail!("Unexpected response to SessionList: {:?}", resp.msg_type);
+    }
+    serde_json::from_slice(&resp.payload).context("Invalid SessionListResponse JSON")
 }

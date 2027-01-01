@@ -817,6 +817,9 @@ fn mother_exec_child(request: &ExecRequest, stdio: &[RawFd]) -> ! {
     // SAFETY: prctl with PR_SET_PDEATHSIG takes a signal number as arg2.
     unsafe {
         libc::prctl(PR_SET_PDEATHSIG, libc::SIGKILL, 0, 0, 0);
+        // Rust's runtime ignores SIGPIPE; restore SIG_DFL so child pipelines
+        // (e.g. `yes | head`) terminate cleanly on broken pipes instead of spinning.
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
         for fd in 0..3i32 {
             let source = stdio.get(fd as usize).copied().unwrap_or(MOTHER_DEVNULL_FD);
             libc::dup2(source, fd);

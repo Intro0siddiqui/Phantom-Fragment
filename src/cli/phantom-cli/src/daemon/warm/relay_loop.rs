@@ -10,7 +10,8 @@ const MAX_PENDING_LOG_LINE: usize = 64 * 1024;
 /// and the Docker API `/containers/{id}/logs` endpoint work during and after exit.
 pub(super) struct SessionLogWriter {
     file: Option<std::fs::File>,
-    pending: Vec<u8>,
+    pending_stdout: Vec<u8>,
+    pending_stderr: Vec<u8>,
 }
 
 impl SessionLogWriter {
@@ -33,45 +34,69 @@ impl SessionLogWriter {
         .ok();
         Self {
             file,
-            pending: Vec::new(),
+            pending_stdout: Vec::new(),
+            pending_stderr: Vec::new(),
         }
     }
 
+    #[cfg(test)]
     pub(super) fn write_chunk(&mut self, data: &[u8]) {
+        self.write_chunk_stream(data, false);
+    }
+
+    pub(super) fn write_chunk_stream(&mut self, data: &[u8], is_stderr: bool) {
         if self.file.is_none() || data.is_empty() {
             return;
         }
-        self.pending.extend_from_slice(data);
-        while let Some(nl) = self.pending.iter().position(|&b| b == b'\n') {
-            let mut line: Vec<u8> = self.pending.drain(..=nl).collect();
+        let pending = if is_stderr {
+            &mut self.pending_stderr
+        } else {
+            &mut self.pending_stdout
+        };
+        pending.extend_from_slice(data);
+        let mut ready_lines: Vec<Vec<u8>> = Vec::new();
+        while let Some(nl) = pending.iter().position(|&b| b == b'\n') {
+            let mut line: Vec<u8> = pending.drain(..=nl).collect();
             line.pop(); // drop '\n'
             if line.last() == Some(&b'\r') {
                 line.pop();
             }
-            self.write_line(&line);
+            ready_lines.push(line);
         }
-        if self.pending.len() >= MAX_PENDING_LOG_LINE {
-            let chunk = std::mem::take(&mut self.pending);
-            self.write_line(&chunk);
+        if pending.len() >= MAX_PENDING_LOG_LINE {
+            ready_lines.push(std::mem::take(pending));
+        }
+        for line in ready_lines {
+            self.write_line(&line, is_stderr);
         }
     }
 
     pub(super) fn flush_remaining(&mut self) {
-        if self.file.is_none() || self.pending.is_empty() {
+        if self.file.is_none() {
             return;
         }
-        let mut line = std::mem::take(&mut self.pending);
-        if line.last() == Some(&b'\r') {
-            line.pop();
+        if !self.pending_stdout.is_empty() {
+            let mut line = std::mem::take(&mut self.pending_stdout);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            self.write_line(&line, false);
         }
-        self.write_line(&line);
+        if !self.pending_stderr.is_empty() {
+            let mut line = std::mem::take(&mut self.pending_stderr);
+            if line.last() == Some(&b'\r') {
+                line.pop();
+            }
+            self.write_line(&line, true);
+        }
     }
 
-    fn write_line(&mut self, line: &[u8]) {
+    fn write_line(&mut self, line: &[u8], is_stderr: bool) {
         if let Some(ref mut f) = self.file {
             let ts = crate::io_utils::chrono_lite_timestamp();
             let text = String::from_utf8_lossy(line);
-            let _ = writeln!(f, "{ts} │ {text}");
+            let sep = if is_stderr { '┆' } else { '│' };
+            let _ = writeln!(f, "{ts} {sep} {text}");
             let _ = f.flush();
         }
     }
@@ -85,13 +110,25 @@ pub(super) fn drain_pty_nonblocking(
     session_name: &str,
     log_writer: &mut SessionLogWriter,
 ) -> bool {
+    drain_stream_nonblocking(pty_master, buf, ring_buffer, state, session_name, log_writer, false)
+}
+
+pub(super) fn drain_stream_nonblocking(
+    fd: &OwnedFd,
+    buf: &mut [u8],
+    ring_buffer: &Arc<Mutex<RingBuffer>>,
+    state: &Arc<DaemonState>,
+    session_name: &str,
+    log_writer: &mut SessionLogWriter,
+    is_stderr: bool,
+) -> bool {
     loop {
-        match nix::unistd::read(pty_master, buf) {
+        match nix::unistd::read(fd, buf) {
             Ok(0) => return true,
             Ok(n) => {
                 let data = &buf[..n];
                 ring_buffer.lock().unwrap().push(data);
-                log_writer.write_chunk(data);
+                log_writer.write_chunk_stream(data, is_stderr);
 
                 let mut session_guard = state.active_sessions.lock().unwrap();
                 if let Some(session) = session_guard.get_mut(session_name)
@@ -155,11 +192,13 @@ struct RespawnedSession {
     mother_stream: UnixStream,
     mother_cgroup: Option<CgroupManager>,
     pty_master: Arc<OwnedFd>,
+    stderr_reader: Option<OwnedFd>,
     command_pid: u32,
     command_pid_is_host: bool,
     pidfd: Option<OwnedFd>,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_session_instance(
     state: &Arc<DaemonState>,
     session_cfg: &DaemonConfig,
@@ -168,22 +207,8 @@ fn spawn_session_instance(
     volumes: &[crate::volume_spec::VolumeMount],
     cap_add_mask: u64,
     generation: u32,
+    session_pty: bool,
 ) -> Result<RespawnedSession> {
-    let pty =
-        crate::daemon::pty::PtySession::open_raw(None).context("Failed to allocate daemon PTY")?;
-    let (master_fd, slave_fd) = pty.into_raw_parts();
-
-    struct FdGuard(Option<RawFd>);
-    impl Drop for FdGuard {
-        fn drop(&mut self) {
-            if let Some(fd) = self.0.take()
-                && fd >= 0
-            {
-                let _ = nix::unistd::close(fd);
-            }
-        }
-    }
-
     struct MotherGuard {
         pid: Option<Pid>,
         cgroup: Option<CgroupManager>,
@@ -210,13 +235,48 @@ fn spawn_session_instance(
         }
     }
 
-    let pty_master = Arc::new(unsafe { OwnedFd::from_raw_fd(master_fd) });
-    let slave_guard = FdGuard(Some(slave_fd));
+    let (pty_master, stderr_reader, child_stdio_owners, child_stdio_raw): (
+        Arc<OwnedFd>,
+        Option<OwnedFd>,
+        Vec<OwnedFd>,
+        [RawFd; 3],
+    ) = if session_pty {
+        let pty = crate::daemon::pty::PtySession::open_raw(None)
+            .context("Failed to allocate daemon PTY")?;
+        let (master_fd, slave_fd) = pty.into_raw_parts();
+        let master = Arc::new(unsafe { OwnedFd::from_raw_fd(master_fd) });
+        let slave = unsafe { OwnedFd::from_raw_fd(slave_fd) };
+        let sraw = slave.as_raw_fd();
+        (master, None, vec![slave], [sraw, sraw, sraw])
+    } else {
+        let devnull = nix::fcntl::open(
+            c"/dev/null",
+            nix::fcntl::OFlag::O_RDONLY | nix::fcntl::OFlag::O_CLOEXEC,
+            nix::sys::stat::Mode::empty(),
+        )
+        .context("open /dev/null for restarted non-TTY session stdin")?;
+        let (stdout_r, stdout_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+            .context("create stdout pipe for restarted non-TTY session")?;
+        let (stderr_r, stderr_w) = nix::unistd::pipe2(nix::fcntl::OFlag::O_CLOEXEC)
+            .context("create stderr pipe for restarted non-TTY session")?;
+        let raw = [devnull.as_raw_fd(), stdout_w.as_raw_fd(), stderr_w.as_raw_fd()];
+        (
+            Arc::new(stdout_r),
+            Some(stderr_r),
+            vec![devnull, stdout_w, stderr_w],
+            raw,
+        )
+    };
 
-    if let Ok(flags) = nix::fcntl::fcntl(&pty_master, nix::fcntl::FcntlArg::F_GETFL) {
-        let mut oflags = nix::fcntl::OFlag::from_bits_truncate(flags);
-        oflags.insert(nix::fcntl::OFlag::O_NONBLOCK);
-        let _ = nix::fcntl::fcntl(&pty_master, nix::fcntl::FcntlArg::F_SETFL(oflags));
+    for rd in [pty_master.as_ref()]
+        .into_iter()
+        .chain(stderr_reader.as_ref())
+    {
+        if let Ok(flags) = nix::fcntl::fcntl(rd, nix::fcntl::FcntlArg::F_GETFL) {
+            let mut oflags = nix::fcntl::OFlag::from_bits_truncate(flags);
+            oflags.insert(nix::fcntl::OFlag::O_NONBLOCK);
+            let _ = nix::fcntl::fcntl(rd, nix::fcntl::FcntlArg::F_SETFL(oflags));
+        }
     }
 
     let mut env = launch_spec.env.clone();
@@ -269,11 +329,11 @@ fn spawn_session_instance(
     write_message_with_fds(
         &mother_stream,
         &Message::new(MessageType::Exec, payload),
-        &[slave_fd, slave_fd, slave_fd],
+        &child_stdio_raw,
     )
     .context("Failed to send restart request to warm mother")?;
 
-    drop(slave_guard);
+    drop(child_stdio_owners);
 
     let mut started_fds = FdVecGuard(Vec::new());
     let started_msg = read_message_with_fds(&mother_stream, &mut started_fds.0)
@@ -311,6 +371,7 @@ fn spawn_session_instance(
         mother_stream,
         mother_cgroup,
         pty_master,
+        stderr_reader,
         command_pid,
         command_pid_is_host,
         pidfd: command_pidfd,
@@ -488,10 +549,12 @@ pub(super) fn respawn_session_blocking(
         }
     };
 
-    let session_cfg = {
+    let (session_cfg, session_pty) = {
         let sessions = state.active_sessions.lock().unwrap();
         let mut cfg = state.config.clone();
+        let mut pty = true;
         if let Some(s) = sessions.get(session_name) {
+            pty = s.pty;
             if !s.image.is_empty() {
                 cfg.image = s.image.clone();
             }
@@ -503,7 +566,7 @@ pub(super) fn respawn_session_blocking(
                 cfg.mother_name = prof.clone();
             }
         }
-        cfg
+        (cfg, pty)
     };
 
     let mut respawned = match spawn_session_instance(
@@ -514,6 +577,7 @@ pub(super) fn respawn_session_blocking(
         session_volumes,
         cap_add_mask,
         generation,
+        session_pty,
     ) {
         Ok(r) => r,
         Err(e) => {
@@ -586,6 +650,7 @@ pub(super) fn respawn_session_blocking(
         session_name: session_name.to_string(),
         generation,
         pty_master: new_pty_master,
+        stderr_reader: respawned.stderr_reader,
         mother_stream: respawned.mother_stream,
         ring_buffer: Arc::clone(ring_buffer),
         healthcheck,

@@ -137,6 +137,7 @@ pub struct ActiveSession {
     pub mother_pid: nix::unistd::Pid,
     pub mother_cgroup: Option<CgroupManager>,
     pub pty_master: Arc<OwnedFd>,
+    pub pty: bool,
     pub ring_buffer: Arc<Mutex<RingBuffer>>,
     pub is_attached: bool,
     pub freeze_after: Option<u64>,

@@ -449,6 +449,12 @@ impl AdaptiveEngine {
     fn exec_command(&self, program: &std::ffi::CString, args: &[std::ffi::CString]) -> ! {
         use nix::unistd::execvp;
 
+        // Restore SIGPIPE to SIG_DFL (Rust sets SIG_IGN at startup, which
+        // otherwise survives fork/exec and breaks standard shell pipelines).
+        unsafe {
+            libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+        }
+
         match execvp(program, args) {
             Err(_) => {
                 let _ = nix::unistd::write(

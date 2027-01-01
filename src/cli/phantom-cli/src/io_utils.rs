@@ -78,11 +78,22 @@ pub fn is_image_name(s: &str) -> bool {
     false
 }
 
-pub fn strip_timestamp(line: &str) -> String {
-    if let Some((_prefix, rest)) = line.split_once(" │ ") {
-        return rest.to_string();
+/// Parse a persisted session log line into `(docker_stream_id, body)`.
+///
+/// Stdout (and legacy/PTY) lines use `" │ "` (stream 1); non-TTY stderr lines
+/// use `" ┆ "` (stream 2).
+pub fn parse_log_stream(line: &str) -> (u8, &str) {
+    if let Some((_prefix, rest)) = line.split_once(" ┆ ") {
+        return (2, rest);
     }
-    line.to_string()
+    if let Some((_prefix, rest)) = line.split_once(" │ ") {
+        return (1, rest);
+    }
+    (1, line)
+}
+
+pub fn strip_timestamp(line: &str) -> String {
+    parse_log_stream(line).1.to_string()
 }
 
 pub fn tail_file(path: PathBuf, n: usize) -> anyhow::Result<Vec<String>> {
