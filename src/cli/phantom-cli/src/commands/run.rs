@@ -598,26 +598,7 @@ pub async fn exec(ctx: CommandContext<'_>, args: RunArgs) -> anyhow::Result<()> 
                     {
                         match FragmentPool::load(image_ref) {
                             Ok(mut pool) => {
-                                let mut acquired = pool.acquire_pid();
-                                if acquired.is_none() {
-                                    // A dead daemon's slot is purged, never replaced,
-                                    // so a pool that loses its daemons (crash, reboot)
-                                    // would silently run cold forever. Rebuild one slot
-                                    // and retry once; the first run pays the build, the
-                                    // rest are warm again.
-                                    if let Some(slot) = pool.missing_slots().first().copied() {
-                                        match crate::commands::warm::refill_slot(&pool, slot) {
-                                            Ok(pid) => {
-                                                let _ = pool.register_pid(pid);
-                                                acquired = pool.acquire_pid();
-                                            }
-                                            Err(e) => ui::warn(&format!(
-                                                "Failed to rebuild warm fragment: {:#}",
-                                                e
-                                            )),
-                                        }
-                                    }
-                                }
+                                let acquired = pool.acquire_pid();
                                 if let Some(pid) = acquired {
                                     ui::info(
                                         "Using warm fragment:",

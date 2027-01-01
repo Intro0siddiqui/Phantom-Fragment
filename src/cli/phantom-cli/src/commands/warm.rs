@@ -6,11 +6,8 @@ use nix::unistd::Pid;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use crate::daemon::{DaemonConfig, start_daemon_background};
-use crate::daemon::{DaemonSupervisor, SupervisorConfig};
 use crate::fragment_pool::{FragmentPool, pool_dir};
 use crate::ui::{info, print_divider_full, print_header, success};
-use execution_rs::HardwareProfile;
 
 #[derive(clap::Subcommand, Clone, Debug)]
 pub enum WarmCommands {
@@ -117,17 +114,6 @@ fn kill_existing_daemons(pid_file_dir: &Path) -> Result<usize> {
     Ok(killed_pids.len())
 }
 
-/// Write a file atomically (temp file + rename) so readers never observe a
-/// partially written PID or socket path.
-fn write_file_atomic(path: &Path, contents: &str) -> Result<()> {
-    let temp_path = path.with_extension("tmp");
-    std::fs::write(&temp_path, contents)
-        .with_context(|| format!("Failed to write {:?}", temp_path))?;
-    std::fs::rename(&temp_path, path)
-        .with_context(|| format!("Failed to rename {:?} -> {:?}", temp_path, path))?;
-    Ok(())
-}
-
 pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
     // Warn that warm fragments are beta/experimental
     println!(
@@ -218,7 +204,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                     println!("  Image: {}", entry.image.yellow());
                     println!("  Profile: {}", entry.security_profile);
                     println!(
-                        "  Target: {} | Ready: {} | Warming: {}",
+                        "  Target: {} | Ready: {} | In-flight: {}",
                         entry.target_size,
                         entry.ready.to_string().green(),
                         entry.in_flight.to_string().yellow()
@@ -321,90 +307,40 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
             Ok(())
         }
         WarmCommands::Supervise { image } => {
-            print_header("Start Daemon Supervision");
+            print_header("Unified Supervisor");
             print_divider_full();
-            println!("\n{} Starting supervision for: {}", "→".yellow(), image);
-
-            // Load the pool
-            let pool = FragmentPool::load(&image)?;
-            let pool_meta = pool.get_pool();
-
-            // Read socket path from socket.path file
-            let pool_path = pool_dir(&image);
-            let socket_path_file = pool_path.join("socket.path");
-
-            let socket_path = if socket_path_file.exists() {
-                let socket_path_str = std::fs::read_to_string(&socket_path_file)?;
-                std::path::PathBuf::from(socket_path_str.trim())
-            } else {
-                // Fallback to the first daemon's per-daemon socket
-                pool_path.join("daemon_0.sock")
-            };
-
-            // Create supervisor config
-            let profile = pool_meta
-                .profile
-                .clone()
-                .unwrap_or_else(|| "sandbox".to_string());
-            let daemon_config = DaemonConfig {
-                socket_path: socket_path.clone(),
-                rootfs_path: PathBuf::from(&pool_meta.rootfs_path),
-                hardware_profile: Some(HardwareProfile {
-                    cpu_affinity: None,
-                    numa_node: None,
-                    cpu_count: 2,
-                    memory_mb: 512,
-                }),
-                metrics_port: 9090,
-                security_profile: profile.clone(),
-                mother_name: profile,
-                image: image.clone(),
-                max_sessions: pool_meta.max_sessions,
-                layers_path: crate::config::PhantomPaths::new().layers(),
-                pool_size: 1,
-            };
-
-            let supervisor_config = SupervisorConfig {
-                daemon_config,
-                auto_restart: true,
-                max_restart_attempts: 10,
-                max_backoff_ms: 30000,
-                health_check_interval_ms: 5000,
-                verbose: true,
-            };
-
-            let mut supervisor = DaemonSupervisor::new(supervisor_config);
-
-            println!("{} Starting supervisor...", "→".yellow());
-            let handle = supervisor.start_background()?;
-
-            println!("{} Supervisor started successfully", "✓".green());
-            println!("{} Monitoring daemon at: {:?}", "→".cyan(), socket_path);
+            let sup_sock = crate::daemon::ensure_supervisor()?;
             println!(
-                "\n{} The supervisor will automatically restart the daemon if it crashes.",
+                "\n{} Unified supervisor is active at {:?}",
+                "✓".green(),
+                sup_sock
+            );
+            let entries = crate::daemon::pool_list(&sup_sock).unwrap_or_default();
+            let matching: Vec<_> = entries.into_iter().filter(|e| e.image == image).collect();
+            if matching.is_empty() {
+                println!(
+                    "{} No warm pool currently registered for '{}'. Create one with `phantom warm create {} [size]`.",
+                    "ℹ".cyan(),
+                    image,
+                    image
+                );
+            } else {
+                for entry in matching {
+                    println!(
+                        "  Pool '{}' (profile '{}'): {} ready / {} target ({} in-flight)",
+                        entry.image,
+                        entry.security_profile,
+                        entry.ready,
+                        entry.target_size,
+                        entry.in_flight
+                    );
+                }
+            }
+            println!(
+                "{} Separate per-image daemon supervision is no longer needed; the unified supervisor manages all pools automatically.",
                 "ℹ".cyan()
             );
-            println!("{} Press Ctrl+C to stop supervision.", "ℹ".cyan());
-
-            // Keep running until interrupted. Read the shared state/stats from
-            // the handle: the foreground supervisor object is never run, so
-            // querying it reported "Stopped" and zeroed counters forever.
-            loop {
-                tokio::time::sleep(tokio::time::Duration::from_secs(1)).await;
-
-                let stats = handle.get_stats();
-                let state = handle.state();
-
-                print!(
-                    "\r{} State: {:?} | Restarts: {} | Health checks: {} succeeded, {} failed",
-                    "→".cyan(),
-                    state,
-                    stats.total_restarts,
-                    stats.health_check_successes,
-                    stats.health_check_failures
-                );
-                std::io::Write::flush(&mut std::io::stdout()).ok();
-            }
+            Ok(())
         }
         WarmCommands::Status { image } => {
             print_header("Daemon Status");
@@ -422,7 +358,7 @@ pub async fn exec(_ctx: CommandContext<'_>, args: WarmCommands) -> Result<()> {
                     println!("{} Socket: {:?}", "→".cyan(), sup_sock);
                     for entry in &matching {
                         println!(
-                            "  Pool '{}' (profile '{}'): {} ready / {} target ({} warming)",
+                            "  Pool '{}' (profile '{}'): {} ready / {} target ({} in-flight)",
                             entry.image, entry.security_profile, entry.ready, entry.target_size, entry.in_flight
                         );
                     }
@@ -742,116 +678,6 @@ async fn run_benchmark(iterations: usize, _size: usize, image: Option<&str>) -> 
     }
 
     Ok(())
-}
-
-/// Rebuild one pool slot whose daemon is gone.
-///
-/// Purging a dead slot only removes it from the pool; nothing replaced it, so a
-/// pool that lost its daemons (crash, reboot) silently degraded to cold runs
-/// for the rest of the machine's uptime. This starts a replacement with the
-/// profile the pool was created with.
-pub(crate) fn refill_slot(pool: &FragmentPool, slot: usize) -> Result<u32> {
-    let meta = pool.get_pool();
-    let Some(profile) = meta.profile.as_deref() else {
-        anyhow::bail!(
-            "pool for '{}' predates profile recording; recreate it with `phantom warm create {} -p <profile>`",
-            meta.image,
-            meta.image
-        );
-    };
-    let pool_path = pool_dir(&meta.image);
-    let pid_file = pool_path.join(format!("daemon_{}.pid", slot));
-    let rootfs = PathBuf::from(&meta.rootfs_path);
-
-    let max_sessions = meta.max_sessions;
-    let pid = start_daemon_in_rootfs(&rootfs, &pid_file, profile, max_sessions)?;
-
-    // Two clients can race to rebuild the same slot. The pid file records the
-    // winner, so the loser must not leave a second daemon running.
-    let winner = std::fs::read_to_string(&pid_file)
-        .ok()
-        .and_then(|text| text.trim().parse::<u32>().ok());
-    if winner != Some(pid) {
-        let _ = nix::sys::signal::kill(
-            nix::unistd::Pid::from_raw(pid as i32),
-            nix::sys::signal::Signal::SIGKILL,
-        );
-        anyhow::bail!("another client rebuilt warm slot {} first", slot);
-    }
-
-    Ok(pid)
-}
-
-/// Start a socket-based warm fragment daemon in the rootfs
-///
-/// This replaces the insecure shell-script daemon with a proper:
-/// - Unix socket IPC (event-driven, no polling)
-/// - Safe command execution (no eval, uses Command::new directly)
-/// - Cgroup integration (applied before exec)
-/// - Proper cleanup on exit
-pub(crate) fn start_daemon_in_rootfs(
-    rootfs_path: &Path,
-    pid_file: &Path,
-    profile: &str,
-    max_sessions: usize,
-) -> Result<u32> {
-    let pool_path = pid_file
-        .parent()
-        .context("Daemon PID file has no parent directory")?;
-    std::fs::create_dir_all(pool_path).ok();
-
-    // Give every daemon its own socket. Sharing a single path meant each new
-    // daemon unlinked the previous daemon's socket, so all but the last were
-    // unreachable while still being listed as available in the pool.
-    let daemon_name = pid_file
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("daemon");
-    let socket_path = pool_path.join(format!("{}.sock", daemon_name));
-
-    // Create hardware profile with default limits
-    let hardware_profile = Some(HardwareProfile {
-        cpu_affinity: None,
-        numa_node: None,
-        cpu_count: 2,
-        memory_mb: 512,
-    });
-
-    let image_name = pool_path
-        .file_name()
-        .and_then(|s| s.to_str())
-        .unwrap_or("default");
-
-    let config = DaemonConfig {
-        socket_path: socket_path.clone(),
-        rootfs_path: rootfs_path.to_path_buf(),
-        hardware_profile,
-        metrics_port: 9090,
-        security_profile: profile.to_string(),
-        mother_name: profile.to_string(),
-        image: image_name.to_string(),
-        max_sessions,
-        layers_path: crate::config::PhantomPaths::new().layers(),
-        pool_size: 1,
-    };
-
-    // Start the daemon in background
-    let daemon_pid =
-        start_daemon_background(config).context("Failed to start warm fragment daemon")?;
-
-    // Write PID file atomically so a concurrent reader never sees a partial PID
-    write_file_atomic(pid_file, &daemon_pid.to_string())
-        .context("Failed to write daemon PID file")?;
-
-    // Keep a legacy default socket pointer for `warm status`/`warm supervise`.
-    // Only the first daemon writes it so it keeps pointing at a stable socket.
-    let socket_path_file = pool_path.join("socket.path");
-    if !socket_path_file.exists() {
-        write_file_atomic(&socket_path_file, &socket_path.to_string_lossy())
-            .context("Failed to write socket path")?;
-    }
-
-    Ok(daemon_pid)
 }
 
 #[cfg(test)]

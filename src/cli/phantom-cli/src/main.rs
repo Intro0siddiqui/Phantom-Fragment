@@ -53,26 +53,6 @@ fn init_logging() {
 #[command(version = env!("CARGO_PKG_VERSION"))]
 #[command(about = "Phantom Fragment Runtime", long_about = None)]
 struct Cli {
-    /// Internal: Run as warm daemon (hidden)
-    #[arg(long, hide = true)]
-    internal_warm_daemon: bool,
-
-    /// Internal: Socket path for daemon (hidden)
-    #[arg(long, hide = true)]
-    socket: Option<String>,
-
-    /// Internal: Rootfs path for daemon (hidden)
-    #[arg(long, hide = true)]
-    rootfs: Option<String>,
-
-    /// Internal: CPU count for daemon (hidden)
-    #[arg(long, hide = true)]
-    cpu_count: Option<usize>,
-
-    /// Internal: Memory MB for daemon (hidden)
-    #[arg(long, hide = true)]
-    memory_mb: Option<usize>,
-
     #[command(subcommand)]
     command: Commands,
 }
@@ -243,10 +223,7 @@ fn main() -> anyhow::Result<()> {
     // Initialize structured logging
     init_logging();
 
-    // Check for internal daemon mode BEFORE CLI parsing
-    if args.iter().any(|a| a == "--internal-warm-daemon") {
-        return daemon::run_daemon_mode(&args);
-    }
+    // Check for internal supervisor/relay mode BEFORE CLI parsing
     if args.iter().any(|a| a == "--internal-supervisor") {
         return daemon::run_supervisor_mode(&args);
     }

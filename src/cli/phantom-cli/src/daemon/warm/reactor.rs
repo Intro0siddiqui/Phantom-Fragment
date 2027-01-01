@@ -278,29 +278,7 @@ impl FrameReader {
         }
     }
 
-    pub(super) fn read_nonblocking(&mut self, stream: &UnixStream) -> Result<FrameReadStatus> {
-        let mut tmp = [0u8; 4096];
-        let mut eof = false;
-
-        loop {
-            match nix::unistd::read(stream, &mut tmp) {
-                Ok(0) => {
-                    eof = true;
-                    break;
-                }
-                Ok(n) => {
-                    self.buf.extend_from_slice(&tmp[..n]);
-                    if self.buf.len() > MAX_MESSAGE_SIZE + HEADER_SIZE {
-                        anyhow::bail!("mother stream buffer exceeded maximum frame size");
-                    }
-                }
-                Err(nix::errno::Errno::EINTR) => continue,
-                Err(nix::errno::Errno::EAGAIN) => break,
-                Err(e) => return Err(anyhow::anyhow!("mother stream read error: {}", e)),
-            }
-        }
-
-        let mut msgs = Vec::new();
+    fn drain_complete_frames(&mut self, msgs: &mut Vec<Message>) -> Result<()> {
         while self.buf.len() >= HEADER_SIZE {
             let magic = u32::from_le_bytes([self.buf[0], self.buf[1], self.buf[2], self.buf[3]]);
             if magic != PROTOCOL_MAGIC {
@@ -327,6 +305,32 @@ impl FrameReader {
             let payload = self.buf[HEADER_SIZE..total].to_vec();
             self.buf.drain(..total);
             msgs.push(Message { msg_type, payload });
+        }
+        Ok(())
+    }
+
+    pub(super) fn read_nonblocking(&mut self, stream: &UnixStream) -> Result<FrameReadStatus> {
+        let mut tmp = [0u8; 4096];
+        let mut msgs = Vec::new();
+        let mut eof = false;
+
+        loop {
+            match nix::unistd::read(stream, &mut tmp) {
+                Ok(0) => {
+                    eof = true;
+                    break;
+                }
+                Ok(n) => {
+                    self.buf.extend_from_slice(&tmp[..n]);
+                    self.drain_complete_frames(&mut msgs)?;
+                    if self.buf.len() > MAX_MESSAGE_SIZE + HEADER_SIZE {
+                        anyhow::bail!("mother stream buffer exceeded maximum frame size");
+                    }
+                }
+                Err(nix::errno::Errno::EINTR) => continue,
+                Err(nix::errno::Errno::EAGAIN) => break,
+                Err(e) => return Err(anyhow::anyhow!("mother stream read error: {}", e)),
+            }
         }
 
         if eof {
@@ -711,16 +715,41 @@ impl SupervisorReactor {
 
         let pty_fd = pty_master.as_raw_fd();
         let mother_fd = mother_stream.as_raw_fd();
-        let _ = self.epoll.add(
+        if let Err(e) = self.epoll.add(
             pty_fd,
             encode_token(slot_id, KIND_PTY),
             (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLERR) as u32,
-        );
-        let _ = self.epoll.add(
+        ) {
+            log::error!(
+                "Failed to add pty_fd to epoll for session '{}': {:?}",
+                session_name,
+                e
+            );
+            let _ = mother_stream.shutdown(std::net::Shutdown::Both);
+            let state_clone = Arc::clone(&self.state);
+            self.workers.submit_bg(move || {
+                handle_mother_exit_blocking(&state_clone, &session_name, generation, 127);
+            });
+            return;
+        }
+        if let Err(e) = self.epoll.add(
             mother_fd,
             encode_token(slot_id, KIND_MOTHER),
             (libc::EPOLLIN | libc::EPOLLHUP | libc::EPOLLERR) as u32,
-        );
+        ) {
+            log::error!(
+                "Failed to add mother_fd to epoll for session '{}': {:?}",
+                session_name,
+                e
+            );
+            self.epoll.del(pty_fd);
+            let _ = mother_stream.shutdown(std::net::Shutdown::Both);
+            let state_clone = Arc::clone(&self.state);
+            self.workers.submit_bg(move || {
+                handle_mother_exit_blocking(&state_clone, &session_name, generation, 127);
+            });
+            return;
+        }
 
         let log_path = crate::io_utils::get_log_path(&session_name);
         let log_writer = SessionLogWriter::open(&log_path);

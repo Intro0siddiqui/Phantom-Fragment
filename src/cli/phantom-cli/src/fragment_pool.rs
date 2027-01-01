@@ -509,6 +509,7 @@ impl FragmentPool {
     /// A slot is named by its `daemon_<n>.pid` file. A missing file, an
     /// unreadable pid or a dead process all mean the pool can no longer serve
     /// from that slot, which is exactly what has to be rebuilt.
+    #[cfg(test)]
     pub fn missing_slots(&self) -> Vec<usize> {
         (0..self.meta.pool_size)
             .filter(|slot| {
@@ -525,6 +526,7 @@ impl FragmentPool {
     }
 
     /// Record a daemon that was just started for a slot the pool had lost.
+    #[cfg(test)]
     pub fn register_pid(&mut self, pid: u32) -> Result<()> {
         let lock_path = pool_lock_path(&self.pool_path);
         let _lock = PoolLock::acquire(&lock_path)?;

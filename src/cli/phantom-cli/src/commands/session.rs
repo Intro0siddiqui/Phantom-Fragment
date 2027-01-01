@@ -253,22 +253,7 @@ pub fn create_with_options_and_cwd(opts: &SessionCreateOptions<'_>, cwd: Option<
     let mut unified_rootfs: Option<std::path::PathBuf> = None;
 
     let socket_path = if let Ok(mut pool) = FragmentPool::load(image) {
-        let mut acquired = pool.acquire_session_pid(name);
-        if acquired.is_err() {
-            let mut refilled = false;
-            while let Some(slot) = pool.missing_slots().first().copied() {
-                if let Ok(pid) = crate::commands::warm::refill_slot(&pool, slot) {
-                    let _ = pool.register_pid(pid);
-                    refilled = true;
-                } else {
-                    break;
-                }
-            }
-            if refilled {
-                acquired = pool.acquire_session_pid(name);
-            }
-        }
-        let pid = acquired?;
+        let pid = pool.acquire_session_pid(name)?;
         let sock = match pool.socket_path_for_pid(pid) {
             Some(s) => s,
             None => {

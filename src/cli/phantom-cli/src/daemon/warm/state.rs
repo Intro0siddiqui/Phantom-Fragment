@@ -459,6 +459,8 @@ pub struct DaemonState {
     pub pending_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
     pub ipam: Arc<Mutex<network_rs::SubnetAllocator>>,
     pub reactor: ReactorHandle,
+    /// Number of currently executing client/oneshot requests (prevents idle-exit mid-command).
+    pub active_execs: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 impl DaemonState {
@@ -509,7 +511,8 @@ impl DaemonState {
                 })
             })
             .unwrap_or(false);
-        no_sessions && no_pending && no_children && no_warm_pools
+        let no_active_execs = self.active_execs.load(Ordering::Acquire) == 0;
+        no_sessions && no_pending && no_children && no_warm_pools && no_active_execs
     }
 
     pub fn get_health_status(&self) -> HealthStatus {
@@ -647,6 +650,7 @@ pub struct WarmDaemon {
 }
 
 impl WarmDaemon {
+    #[cfg(test)]
     pub fn new(config: DaemonConfig) -> Result<Self> {
         Self::new_with_options(config, false, Duration::from_secs(0))
     }
@@ -760,6 +764,7 @@ impl WarmDaemon {
                 network_rs::SubnetAllocator::default_stack_subnet(),
             )),
             reactor: ReactorHandle::new().context("Failed to initialize supervisor eventfd")?,
+            active_execs: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
         });
 
         let mut daemon = Self {

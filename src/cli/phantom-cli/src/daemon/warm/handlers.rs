@@ -2,7 +2,23 @@
 
 use super::*;
 
+struct ActiveExecGuard(Arc<std::sync::atomic::AtomicUsize>);
+
+impl ActiveExecGuard {
+    fn new(counter: &Arc<std::sync::atomic::AtomicUsize>) -> Self {
+        counter.fetch_add(1, Ordering::AcqRel);
+        Self(Arc::clone(counter))
+    }
+}
+
+impl Drop for ActiveExecGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 pub(super) fn handle_client(state: &Arc<DaemonState>, stream: &mut UnixStream) -> Result<()> {
+    let _active_guard = ActiveExecGuard::new(&state.active_execs);
     stream
         .set_read_timeout(Some(std::time::Duration::from_secs(5)))
         .ok();
@@ -1369,6 +1385,19 @@ fn handle_session_sibling_exec(
     if let Err(e) = send_res {
         pending.lock().unwrap().remove(&req_id);
         return send_error(stream, &format!("Failed to forward SessionExec: {}", e));
+    }
+
+    if request.detach {
+        pending.lock().unwrap().remove(&req_id);
+        return send_response(
+            stream,
+            MessageType::ExecResponse,
+            &ExecResponse {
+                exit_code: 0,
+                pid: 0,
+                error: None,
+            },
+        );
     }
 
     match rx.recv_timeout(Duration::from_secs(60)) {

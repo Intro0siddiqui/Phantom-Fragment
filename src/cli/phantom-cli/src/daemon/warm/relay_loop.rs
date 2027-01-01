@@ -324,7 +324,9 @@ pub(super) fn should_signal_mother_pid(
     current_mother_pid: Option<Pid>,
     expected_mother_pid: Pid,
 ) -> bool {
-    daemon_running && current_mother_pid == Some(expected_mother_pid)
+    daemon_running
+        && expected_mother_pid.as_raw() > 0
+        && current_mother_pid == Some(expected_mother_pid)
 }
 
 /// Blocking teardown and restart decision executed on the bounded worker pool
@@ -339,6 +341,7 @@ pub(super) fn handle_mother_exit_blocking(
         let mut session_guard = state.active_sessions.lock().unwrap();
         session_guard.get_mut(session_name).map(|session| {
             let old_pid = session.mother_pid;
+            session.mother_pid = Pid::from_raw(0);
             let old_cgroup = session.mother_cgroup.take();
             let old_writer = session.mother_writer.take();
             let old_pidfd = session.pidfd.take();
@@ -846,6 +849,11 @@ mod tests {
         assert!(!should_signal_mother_pid(false, Some(p1), p1));
         assert!(!should_signal_mother_pid(true, None, p1));
         assert!(!should_signal_mother_pid(true, Some(p2), p1));
+        assert!(!should_signal_mother_pid(
+            true,
+            Some(Pid::from_raw(0)),
+            Pid::from_raw(0)
+        ));
     }
 
     #[test]
