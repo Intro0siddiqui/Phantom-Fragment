@@ -83,6 +83,7 @@ pub(super) fn handle_client(state: &Arc<DaemonState>, stream: &mut UnixStream) -
         MessageType::Shutdown => {
             close_fds(&fds);
             state.running.store(false, Ordering::SeqCst);
+            state.reactor.wake();
             send_response(
                 stream,
                 MessageType::ExecResponse,
@@ -674,26 +675,13 @@ fn handle_session_exec(
     mother_guard.session_layer = None;
     ipam_guard.name = None;
 
-    let state_drain = Arc::clone(state);
-    let rb_drain = Arc::clone(&ring_buffer);
-    let drain_name = session_name.to_string();
-    let drain_master = Arc::clone(&pty_master);
-    std::thread::spawn(move || {
-        pty_drainer_loop(state_drain, drain_name, drain_master, rb_drain);
-    });
-
-    if let Some(hc) = hc_config {
-        let state_hc = Arc::clone(state);
-        let hc_name = session_name.to_string();
-        std::thread::spawn(move || {
-            relay_loop::session_healthcheck_loop(state_hc, hc_name, hc);
-        });
-    }
-
-    let state_waiter = Arc::clone(state);
-    let waiter_name = session_name.to_string();
-    std::thread::spawn(move || {
-        mother_waiter_loop(state_waiter, waiter_name, mother_stream);
+    state.reactor.send(ReactorCmd::RegisterSession {
+        session_name: session_name.to_string(),
+        generation: 0,
+        pty_master: Arc::clone(&pty_master),
+        mother_stream,
+        ring_buffer: Arc::clone(&ring_buffer),
+        healthcheck: hc_config,
     });
 
     if request.detach {
@@ -923,7 +911,7 @@ fn execute_command(
     parse_exec_response(&response.payload)
 }
 
-use super::relay_loop::{mother_waiter_loop, pty_drainer_loop, run_attached_client_relay};
+use super::relay_loop::run_attached_client_relay;
 
 fn handle_attach(state: &Arc<DaemonState>, stream: &mut UnixStream, payload: &[u8]) -> Result<()> {
     let session_name = String::from_utf8_lossy(payload).trim().to_string();

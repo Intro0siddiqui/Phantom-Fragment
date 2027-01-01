@@ -458,6 +458,7 @@ pub struct DaemonState {
     pub active_sessions: Arc<Mutex<HashMap<String, ActiveSession>>>,
     pub pending_sessions: Arc<Mutex<std::collections::HashSet<String>>>,
     pub ipam: Arc<Mutex<network_rs::SubnetAllocator>>,
+    pub reactor: ReactorHandle,
 }
 
 impl DaemonState {
@@ -758,6 +759,7 @@ impl WarmDaemon {
             ipam: Arc::new(Mutex::new(
                 network_rs::SubnetAllocator::default_stack_subnet(),
             )),
+            reactor: ReactorHandle::new().context("Failed to initialize supervisor eventfd")?,
         });
 
         let mut daemon = Self {
@@ -950,9 +952,11 @@ impl WarmDaemon {
         }
 
         let running = Arc::clone(&self.state.running);
+        let reactor = self.state.reactor.clone();
         ctrlc_handler(move || {
             log::info!("Received shutdown signal");
             running.store(false, Ordering::SeqCst);
+            reactor.wake();
         })?;
 
         self.run_inner(false)
@@ -977,83 +981,13 @@ impl WarmDaemon {
     }
 
     fn run_inner(&mut self, is_test: bool) -> Result<()> {
-        let rt = tokio::runtime::Builder::new_multi_thread()
-            .enable_all()
-            .build()?;
-
-        rt.block_on(async {
-            let listener = self
-                .listener
-                .try_clone()
-                .context("Failed to clone daemon listener")?;
-            let async_listener = tokio::net::UnixListener::from_std(listener)
-                .context("Failed to register daemon listener with tokio")?;
-            let mut prune_interval = tokio::time::interval(if is_test {
-                Duration::from_millis(100)
-            } else {
-                Duration::from_secs(1)
-            });
-
-            loop {
-                tokio::select! {
-                    accept_result = async_listener.accept() => {
-                        match accept_result {
-                            Ok((stream, _addr)) => {
-                                if !self.state.running.load(Ordering::SeqCst) {
-                                    break;
-                                }
-                                self.state.touch_activity();
-
-                                let std_stream = match stream.into_std() {
-                                    Ok(s) => s,
-                                    Err(e) => {
-                                        log::error!("Failed to convert client stream: {:?}", e);
-                                        continue;
-                                    }
-                                };
-                                if let Err(e) = std_stream.set_nonblocking(false) {
-                                    log::error!("Failed to set client stream to blocking: {:?}", e);
-                                    continue;
-                                }
-
-                                let state = Arc::clone(&self.state);
-                                std::thread::spawn(move || {
-                                    let mut s = std_stream;
-                                    if let Err(e) = handle_client(&state, &mut s) {
-                                        if is_client_gone(&e) {
-                                            log::debug!("Client disconnected mid-request: {:?}", e);
-                                        } else {
-                                            log::error!("Client handler error: {:?}", e);
-                                            let _ = send_error(&mut s, &e.to_string());
-                                        }
-                                    }
-                                });
-                            }
-                            Err(e) => {
-                                log::error!("Accept error: {:?}", e);
-                            }
-                        }
-                    }
-                    _ = prune_interval.tick() => {
-                        let pruned = self.state.prune_dead_children();
-                        if pruned > 0 {
-                            log::debug!("Pruned {} dead children", pruned);
-                        }
-                        self.state.check_idle_freeze();
-                        if self.state.is_completely_idle() {
-                            log::info!("Unified supervisor idle grace elapsed; shutting down cleanly");
-                            self.state.running.store(false, Ordering::SeqCst);
-                        }
-                    }
-                }
-                if !self.state.running.load(Ordering::SeqCst) {
-                    break;
-                }
-            }
-
-            Ok::<(), anyhow::Error>(())
-        })?;
-
+        let listener = self
+            .listener
+            .try_clone()
+            .context("Failed to clone daemon listener")?;
+        let mut reactor =
+            reactor::SupervisorReactor::new(Arc::clone(&self.state), listener, is_test)?;
+        reactor.run()?;
         self.cleanup()?;
         Ok(())
     }

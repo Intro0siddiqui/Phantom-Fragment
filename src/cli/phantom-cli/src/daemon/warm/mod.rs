@@ -56,6 +56,7 @@ mod handlers;
 mod mother;
 #[deny(unsafe_code)]
 mod protocol;
+mod reactor;
 mod relay_loop;
 mod state;
 
@@ -63,6 +64,7 @@ pub use client::*;
 pub use handlers::*;
 pub use mother::run_warm_mother_from_args;
 pub use protocol::*;
+pub use reactor::{ReactorCmd, ReactorHandle};
 pub use state::*;
 
 use client::{ctrlc_handler, detach_daemon_session, is_client_gone};

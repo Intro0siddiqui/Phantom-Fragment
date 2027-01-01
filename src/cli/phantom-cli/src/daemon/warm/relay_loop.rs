@@ -8,13 +8,13 @@ const MAX_PENDING_LOG_LINE: usize = 64 * 1024;
 /// Appends timestamped lines from a warm session's PTY stream into the session's
 /// persistent log file (`$HOME/.phantom/logs/<session>.log`) so both `phantom logs`
 /// and the Docker API `/containers/{id}/logs` endpoint work during and after exit.
-struct SessionLogWriter {
+pub(super) struct SessionLogWriter {
     file: Option<std::fs::File>,
     pending: Vec<u8>,
 }
 
 impl SessionLogWriter {
-    fn open(path: &Path) -> Self {
+    pub(super) fn open(path: &Path) -> Self {
         use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 
         let file = (|| -> std::io::Result<std::fs::File> {
@@ -37,7 +37,7 @@ impl SessionLogWriter {
         }
     }
 
-    fn write_chunk(&mut self, data: &[u8]) {
+    pub(super) fn write_chunk(&mut self, data: &[u8]) {
         if self.file.is_none() || data.is_empty() {
             return;
         }
@@ -56,7 +56,7 @@ impl SessionLogWriter {
         }
     }
 
-    fn flush_remaining(&mut self) {
+    pub(super) fn flush_remaining(&mut self) {
         if self.file.is_none() || self.pending.is_empty() {
             return;
         }
@@ -77,7 +77,7 @@ impl SessionLogWriter {
     }
 }
 
-fn drain_pty_nonblocking(
+pub(super) fn drain_pty_nonblocking(
     pty_master: &OwnedFd,
     buf: &mut [u8],
     ring_buffer: &Arc<Mutex<RingBuffer>>,
@@ -106,85 +106,6 @@ fn drain_pty_nonblocking(
             Err(_) => return true,
         }
     }
-}
-
-pub(super) fn pty_drainer_loop(
-    state: Arc<DaemonState>,
-    session_name: String,
-    pty_master: Arc<OwnedFd>,
-    ring_buffer: Arc<Mutex<RingBuffer>>,
-) {
-    use nix::poll::{PollFd, PollFlags, PollTimeout, poll};
-    use std::os::unix::io::AsFd;
-
-    let log_path = crate::io_utils::get_log_path(&session_name);
-    let mut log_writer = SessionLogWriter::open(&log_path);
-    let mut buf = [0u8; 4096];
-
-    loop {
-        if !state.running.load(Ordering::SeqCst) {
-            break;
-        }
-        let mut pfds = [PollFd::new(pty_master.as_fd(), PollFlags::POLLIN)];
-        let ret = match poll(&mut pfds, PollTimeout::from(100u16)) {
-            Ok(n) => n,
-            Err(nix::errno::Errno::EINTR) => continue,
-            Err(_) => break,
-        };
-
-        // Drain any buffered PTY bytes before checking session membership so
-        // fast-exiting commands never lose tail output.
-        if ret > 0
-            && pfds[0]
-                .revents()
-                .is_some_and(|r| r.contains(PollFlags::POLLIN))
-            && drain_pty_nonblocking(
-                pty_master.as_ref(),
-                &mut buf,
-                &ring_buffer,
-                &state,
-                &session_name,
-                &mut log_writer,
-            )
-        {
-            break;
-        }
-
-        if ret > 0
-            && pfds[0]
-                .revents()
-                .is_some_and(|r| r.intersects(PollFlags::POLLHUP | PollFlags::POLLERR))
-        {
-            let _ = drain_pty_nonblocking(
-                pty_master.as_ref(),
-                &mut buf,
-                &ring_buffer,
-                &state,
-                &session_name,
-                &mut log_writer,
-            );
-            break;
-        }
-
-        let still_active = state
-            .active_sessions
-            .lock()
-            .unwrap()
-            .contains_key(&session_name);
-        if !still_active {
-            let _ = drain_pty_nonblocking(
-                pty_master.as_ref(),
-                &mut buf,
-                &ring_buffer,
-                &state,
-                &session_name,
-                &mut log_writer,
-            );
-            break;
-        }
-    }
-
-    log_writer.flush_remaining();
 }
 
 /// Reap a session mother, killing it only if it ignores the closed channel.
@@ -406,472 +327,290 @@ pub(super) fn should_signal_mother_pid(
     daemon_running && current_mother_pid == Some(expected_mother_pid)
 }
 
-/// Dispatch a healthcheck probe inside the target session's sandboxed mother
-/// via `MessageType::SessionExec` (never executing on the host).
-fn run_sandboxed_session_probe(
+/// Blocking teardown and restart decision executed on the bounded worker pool
+/// after the reactor observes a session's primary mother exiting.
+pub(super) fn handle_mother_exit_blocking(
     state: &Arc<DaemonState>,
     session_name: &str,
-    test: &[String],
-    timeout: Duration,
-) -> bool {
-    let Some((prog, args)) = crate::healthcheck::split_probe_command(test) else {
-        return false;
+    generation: u32,
+    exit_code: i32,
+) {
+    let snapshot = {
+        let mut session_guard = state.active_sessions.lock().unwrap();
+        session_guard.get_mut(session_name).map(|session| {
+            let old_pid = session.mother_pid;
+            let old_cgroup = session.mother_cgroup.take();
+            let old_writer = session.mother_writer.take();
+            let old_pidfd = session.pidfd.take();
+            (
+                old_pid,
+                old_cgroup,
+                old_writer,
+                old_pidfd,
+                session.restart_policy,
+                session.restart_count,
+                session.launch_spec.clone(),
+                Arc::clone(&session.stop_requested),
+                session.started_at,
+                Arc::clone(&session.ring_buffer),
+                session.healthcheck.clone(),
+                session.volumes.clone(),
+                session.cap_add.clone(),
+            )
+        })
     };
 
-    let (writer, pending, req_id) = {
-        let sessions = state.active_sessions.lock().unwrap();
-        let Some(session) = sessions.get(session_name) else {
-            return false;
-        };
-        let Some(ref writer) = session.mother_writer else {
-            return false;
-        };
-        let req_id = session.session_exec_next_id.fetch_add(1, Ordering::Relaxed);
-        (
-            Arc::clone(writer),
-            Arc::clone(&session.session_exec_pending),
-            req_id,
-        )
+    let Some((
+        old_pid,
+        old_cgroup,
+        old_writer,
+        old_pidfd,
+        in_mem_policy,
+        restart_count,
+        launch_spec_opt,
+        stop_flag,
+        started_at,
+        ring_buffer,
+        healthcheck,
+        session_volumes,
+        session_cap_add,
+    )) = snapshot
+    else {
+        return;
     };
 
-    let (tx, rx) = std::sync::mpsc::sync_channel::<ExecResponse>(1);
-    pending.lock().unwrap().insert(req_id, tx);
+    drop(old_pidfd);
+    drop(old_writer);
+    if let Some(cgroup) = old_cgroup {
+        let _ = cgroup.destroy();
+    }
+    reap_mother(old_pid);
 
-    let request = ExecRequest {
-        command: prog.to_string(),
-        args: args.to_vec(),
-        env: std::collections::HashMap::new(),
-        cwd: None,
-        hardware_profile: None,
-        session: Some(session_name.to_string()),
-        freeze_after: None,
-        detach: false,
-    };
-    let Ok(mut tagged_payload) = serialize_exec_request(&request) else {
-        pending.lock().unwrap().remove(&req_id);
-        return false;
-    };
-    tagged_payload.extend_from_slice(&req_id.to_le_bytes());
+    let disk_meta = FragmentStore::load_meta(session_name).ok().flatten();
+    let effective_policy = disk_meta
+        .as_ref()
+        .map(|m| m.restart_policy)
+        .unwrap_or(in_mem_policy);
+    let disk_stop_requested = disk_meta.as_ref().is_none_or(|m| m.stop_requested);
+    let stop_requested = stop_flag.load(Ordering::SeqCst) || disk_stop_requested;
+    let launch_spec = launch_spec_opt.or_else(|| disk_meta.and_then(|m| m.launch_spec));
 
-    let send_res = {
-        let guard = writer.lock().unwrap();
-        write_message_with_fds(
-            &guard,
-            &Message::new(MessageType::SessionExec, tagged_payload),
-            &[],
-        )
+    let decision = should_restart_session(
+        effective_policy,
+        exit_code,
+        state.running.load(Ordering::SeqCst),
+        stop_requested,
+        restart_count,
+        started_at.elapsed(),
+    );
+
+    let (Some((delay, next_count)), Some(spec)) = (decision, launch_spec) else {
+        finalize_dead_session(state, session_name, exit_code);
+        return;
     };
-    if send_res.is_err() {
-        pending.lock().unwrap().remove(&req_id);
-        return false;
+
+    {
+        let mut session_guard = state.active_sessions.lock().unwrap();
+        if let Some(session) = session_guard.get_mut(session_name) {
+            session.restarting = true;
+            session.restart_count = next_count;
+        } else {
+            return;
+        }
     }
 
-    match rx.recv_timeout(timeout) {
-        Ok(resp) => resp.exit_code == 0 && resp.error.is_none(),
-        Err(_) => {
-            pending.lock().unwrap().remove(&req_id);
+    log::info!(
+        "session '{}' exited with {}; restarting in {:?} (attempt {}/{})",
+        session_name,
+        exit_code,
+        delay,
+        next_count,
+        crate::healthcheck::MAX_RESTART_ATTEMPTS
+    );
+
+    state.reactor.send(ReactorCmd::ScheduleRestart {
+        session_name: session_name.to_string(),
+        generation: generation.wrapping_add(1),
+        restart_at: Instant::now() + delay,
+        next_count,
+        exit_code,
+        launch_spec: Box::new(spec),
+        volumes: session_volumes,
+        cap_add: session_cap_add,
+        ring_buffer,
+        healthcheck,
+        stop_flag,
+    });
+}
+
+/// Blocking session respawn executed on the bounded worker pool once the
+/// reactor's backoff deadline expires.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn respawn_session_blocking(
+    state: &Arc<DaemonState>,
+    session_name: &str,
+    generation: u32,
+    next_count: u32,
+    exit_code: i32,
+    spec: &crate::session::SessionLaunchSpec,
+    session_volumes: &[crate::volume_spec::VolumeMount],
+    session_cap_add: &[String],
+    ring_buffer: &Arc<Mutex<RingBuffer>>,
+    healthcheck: Option<crate::healthcheck::HealthcheckConfig>,
+    stop_flag: &Arc<AtomicBool>,
+) {
+    if !state.running.load(Ordering::SeqCst)
+        || stop_flag.load(Ordering::SeqCst)
+        || FragmentStore::load_meta(session_name)
+            .ok()
+            .flatten()
+            .is_none_or(|m| m.stop_requested)
+    {
+        finalize_dead_session(state, session_name, exit_code);
+        return;
+    }
+
+    let cap_add_mask = match capabilities_rs::cap_spec::parse_cap_list(session_cap_add)
+        .and_then(|caps| capabilities_rs::cap_spec::caps_to_mask(&caps))
+    {
+        Ok(mask) => mask,
+        Err(e) => {
+            log::warn!(
+                "session '{}' has invalid cap_add on respawn: {}; marking dead",
+                session_name,
+                e
+            );
+            finalize_dead_session(state, session_name, exit_code);
+            return;
+        }
+    };
+
+    let session_cfg = {
+        let sessions = state.active_sessions.lock().unwrap();
+        let mut cfg = state.config.clone();
+        if let Some(s) = sessions.get(session_name) {
+            if !s.image.is_empty() {
+                cfg.image = s.image.clone();
+            }
+            if !s.rootfs_path.as_os_str().is_empty() {
+                cfg.rootfs_path = s.rootfs_path.clone();
+            }
+            if let Some(ref prof) = s.profile {
+                cfg.security_profile = prof.clone();
+                cfg.mother_name = prof.clone();
+            }
+        }
+        cfg
+    };
+
+    let mut respawned = match spawn_session_instance(
+        state,
+        &session_cfg,
+        session_name,
+        spec,
+        session_volumes,
+        cap_add_mask,
+        generation,
+    ) {
+        Ok(r) => r,
+        Err(e) => {
+            log::warn!(
+                "session '{}' respawn attempt {} failed: {:#}; marking dead",
+                session_name,
+                next_count,
+                e
+            );
+            finalize_dead_session(state, session_name, exit_code);
+            return;
+        }
+    };
+
+    let banner = format!(
+        "\n[phantom] session restarted (attempt #{}, previous exit={})\n",
+        next_count, exit_code
+    );
+    ring_buffer.lock().unwrap().push(banner.as_bytes());
+
+    let new_writer = respawned.mother_stream.try_clone().ok().map(|s| {
+        let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
+        Arc::new(Mutex::new(s))
+    });
+    let new_pty_master = Arc::clone(&respawned.pty_master);
+    let new_cmd_pid = respawned.command_pid;
+    let new_mother_pid = respawned.mother_pid;
+
+    let committed = {
+        let mut session_guard = state.active_sessions.lock().unwrap();
+        if !state.running.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst) {
+            false
+        } else if let Some(session) = session_guard.get_mut(session_name) {
+            session.mother_pid = respawned.mother_pid;
+            session.mother_cgroup = respawned.mother_cgroup.take();
+            session.mother_writer = new_writer;
+            session.pty_master = respawned.pty_master;
+            session.command_pid = respawned.command_pid;
+            session.command_pid_is_host = respawned.command_pid_is_host;
+            session.pidfd = respawned.pidfd.take();
+            session.restart_count = next_count;
+            session.started_at = Instant::now();
+            session.restarting = false;
+            session.exit_code = None;
+            session.is_frozen = false;
+            true
+        } else {
             false
         }
-    }
-}
-
-/// Active healthcheck supervisor thread for a running session.
-///
-/// Checks both host PID liveness (when available) and the configured probe
-/// command inside the session's sandboxed mother via `SessionExec`. After
-/// `retries` consecutive failures, signals the session mother with SIGTERM.
-pub(super) fn session_healthcheck_loop(
-    state: Arc<DaemonState>,
-    session_name: String,
-    cfg: crate::healthcheck::HealthcheckConfig,
-) {
-    let interval = Duration::from_secs(cfg.interval_secs.max(1));
-    let timeout = Duration::from_secs(cfg.timeout_secs.max(1));
-    let threshold = cfg.retries.max(1);
-    let mut consecutive_failures: u32 = 0;
-
-    loop {
-        let mut waited = Duration::ZERO;
-        let step = Duration::from_millis(250);
-        while waited < interval {
-            if !state.running.load(Ordering::SeqCst) {
-                return;
-            }
-            let alive = state
-                .active_sessions
-                .lock()
-                .unwrap()
-                .contains_key(&session_name);
-            if !alive {
-                return;
-            }
-            let sleep_for = (interval - waited).min(step);
-            std::thread::sleep(sleep_for);
-            waited += sleep_for;
-        }
-
-        let (command_pid, command_pid_is_host, mother_pid, is_frozen) = {
-            let guard = state.active_sessions.lock().unwrap();
-            let Some(session) = guard.get(&session_name) else {
-                return;
-            };
-            (
-                session.command_pid,
-                session.command_pid_is_host,
-                session.mother_pid,
-                session.is_frozen,
-            )
-        };
-        if is_frozen {
-            continue;
-        }
-
-        let pid_ok = !command_pid_is_host || crate::healthcheck::is_pid_alive(command_pid);
-        let probe_ok =
-            pid_ok && run_sandboxed_session_probe(&state, &session_name, &cfg.test, timeout);
-
-        if probe_ok {
-            consecutive_failures = 0;
-        } else {
-            consecutive_failures = consecutive_failures.saturating_add(1);
-            log::warn!(
-                "session '{}' healthcheck failed ({}/{})",
-                session_name,
-                consecutive_failures,
-                threshold
-            );
-            if consecutive_failures >= threshold {
-                let guard = state.active_sessions.lock().unwrap();
-                let current_mother_pid = guard.get(&session_name).map(|s| s.mother_pid);
-                let daemon_running = state.running.load(Ordering::SeqCst);
-                if should_signal_mother_pid(daemon_running, current_mother_pid, mother_pid) {
-                    log::warn!(
-                        "session '{}' exceeded healthcheck retry threshold; signaling mother {:?}",
-                        session_name,
-                        mother_pid
-                    );
-                    let _ = kill(mother_pid, Signal::SIGTERM);
-                } else {
-                    log::debug!(
-                        "session '{}' healthcheck skipped stale SIGTERM for mother {:?} (running={}, current={:?})",
-                        session_name,
-                        mother_pid,
-                        daemon_running,
-                        current_mother_pid
-                    );
-                }
-                return;
-            }
-        }
-    }
-}
-
-pub(super) fn mother_waiter_loop(
-    state: Arc<DaemonState>,
-    session_name: String,
-    mut mother_stream: UnixStream,
-) {
-    let mut generation: u32 = 0;
-
-    let final_exit_code = loop {
-        let pending_map = state
-            .active_sessions
-            .lock()
-            .unwrap()
-            .get(&session_name)
-            .map(|s| Arc::clone(&s.session_exec_pending));
-
-        let final_resp = loop {
-            match read_message(&mut mother_stream) {
-                Ok(msg) => match parse_exec_response_with_id(&msg.payload) {
-                    Ok((resp, Some(req_id))) => {
-                        if let Some(ref map) = pending_map
-                            && let Some(tx) = map.lock().unwrap().remove(&req_id)
-                        {
-                            let _ = tx.try_send(resp);
-                        } else {
-                            log::warn!(
-                                "session '{}' received stale/unmatched SessionExec response for req_id={}; ignoring",
-                                session_name,
-                                req_id
-                            );
-                        }
-                        continue;
-                    }
-                    Ok((resp, None)) => break Some(resp),
-                    Err(_) => break None,
-                },
-                Err(_) => break None,
-            }
-        };
-
-        // Fail any in-flight sibling SessionExec callers if the mother exited.
-        if let Some(ref map) = pending_map {
-            map.lock().unwrap().clear();
-        }
-
-        let exit_code = final_resp.map(|r| r.exit_code).unwrap_or(127);
-
-        // Snapshot supervision state and detach old mother handles under lock.
-        let snapshot = {
-            let mut session_guard = state.active_sessions.lock().unwrap();
-            session_guard.get_mut(&session_name).map(|session| {
-                let old_pid = session.mother_pid;
-                let old_cgroup = session.mother_cgroup.take();
-                let old_writer = session.mother_writer.take();
-                let old_pidfd = session.pidfd.take();
-                (
-                    old_pid,
-                    old_cgroup,
-                    old_writer,
-                    old_pidfd,
-                    session.restart_policy,
-                    session.restart_count,
-                    session.launch_spec.clone(),
-                    Arc::clone(&session.stop_requested),
-                    session.started_at,
-                    Arc::clone(&session.ring_buffer),
-                    session.healthcheck.clone(),
-                    session.volumes.clone(),
-                    session.cap_add.clone(),
-                )
-            })
-        };
-
-        // Tear down old mother & cgroup outside the lock before deciding/respawning.
-        let _ = mother_stream.shutdown(std::net::Shutdown::Both);
-        drop(mother_stream);
-
-        let Some((
-            old_pid,
-            old_cgroup,
-            old_writer,
-            old_pidfd,
-            in_mem_policy,
-            restart_count,
-            launch_spec_opt,
-            stop_flag,
-            started_at,
-            ring_buffer,
-            healthcheck,
-            session_volumes,
-            session_cap_add,
-        )) = snapshot
-        else {
-            break exit_code;
-        };
-
-        drop(old_pidfd);
-        drop(old_writer);
-        if let Some(cgroup) = old_cgroup {
-            let _ = cgroup.destroy();
-        }
-        reap_mother(old_pid);
-
-        let disk_meta = FragmentStore::load_meta(&session_name).ok().flatten();
-        let effective_policy = disk_meta
-            .as_ref()
-            .map(|m| m.restart_policy)
-            .unwrap_or(in_mem_policy);
-        let disk_stop_requested = disk_meta.as_ref().is_none_or(|m| m.stop_requested);
-        let stop_requested = stop_flag.load(Ordering::SeqCst) || disk_stop_requested;
-        let launch_spec = launch_spec_opt.or_else(|| disk_meta.and_then(|m| m.launch_spec));
-
-        let decision = should_restart_session(
-            effective_policy,
-            exit_code,
-            state.running.load(Ordering::SeqCst),
-            stop_requested,
-            restart_count,
-            started_at.elapsed(),
-        );
-
-        let (Some((delay, next_count)), Some(spec)) = (decision, launch_spec) else {
-            break exit_code;
-        };
-
-        // Mark session as restarting so attach clients wait instead of seeing Dead.
-        {
-            let mut session_guard = state.active_sessions.lock().unwrap();
-            if let Some(session) = session_guard.get_mut(&session_name) {
-                session.restarting = true;
-                session.restart_count = next_count;
-            } else {
-                break exit_code;
-            }
-        }
-
-        log::info!(
-            "session '{}' exited with {}; restarting in {:?} (attempt {}/{})",
-            session_name,
-            exit_code,
-            delay,
-            next_count,
-            crate::healthcheck::MAX_RESTART_ATTEMPTS
-        );
-
-        // Interruptible backoff sleep with no locks held.
-        let mut waited = Duration::ZERO;
-        let step = Duration::from_millis(100);
-        while waited < delay {
-            if !state.running.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst) {
-                break;
-            }
-            std::thread::sleep((delay - waited).min(step));
-            waited += step;
-        }
-
-        if !state.running.load(Ordering::SeqCst)
-            || stop_flag.load(Ordering::SeqCst)
-            || FragmentStore::load_meta(&session_name)
-                .ok()
-                .flatten()
-                .is_none_or(|m| m.stop_requested)
-        {
-            break exit_code;
-        }
-
-        generation = generation.wrapping_add(1);
-        let cap_add_mask = match capabilities_rs::cap_spec::parse_cap_list(&session_cap_add)
-            .and_then(|caps| capabilities_rs::cap_spec::caps_to_mask(&caps))
-        {
-            Ok(mask) => mask,
-            Err(e) => {
-                log::warn!(
-                    "session '{}' has invalid cap_add on respawn: {}; marking dead",
-                    session_name,
-                    e
-                );
-                break exit_code;
-            }
-        };
-        let session_cfg = {
-            let sessions = state.active_sessions.lock().unwrap();
-            let mut cfg = state.config.clone();
-            if let Some(s) = sessions.get(&session_name) {
-                if !s.image.is_empty() {
-                    cfg.image = s.image.clone();
-                }
-                if !s.rootfs_path.as_os_str().is_empty() {
-                    cfg.rootfs_path = s.rootfs_path.clone();
-                }
-                if let Some(ref prof) = s.profile {
-                    cfg.security_profile = prof.clone();
-                    cfg.mother_name = prof.clone();
-                }
-            }
-            cfg
-        };
-        let mut respawned = match spawn_session_instance(
-            &state,
-            &session_cfg,
-            &session_name,
-            &spec,
-            &session_volumes,
-            cap_add_mask,
-            generation,
-        ) {
-            Ok(r) => r,
-            Err(e) => {
-                log::warn!(
-                    "session '{}' respawn attempt {} failed: {:#}; marking dead",
-                    session_name,
-                    next_count,
-                    e
-                );
-                break exit_code;
-            }
-        };
-
-        let banner = format!(
-            "
-[phantom] session restarted (attempt #{}, previous exit={})
-",
-            next_count, exit_code
-        );
-        ring_buffer.lock().unwrap().push(banner.as_bytes());
-
-        let new_writer = respawned.mother_stream.try_clone().ok().map(|s| {
-            let _ = s.set_write_timeout(Some(Duration::from_secs(5)));
-            Arc::new(Mutex::new(s))
-        });
-        let new_pty_master = Arc::clone(&respawned.pty_master);
-        let new_cmd_pid = respawned.command_pid;
-        let new_mother_pid = respawned.mother_pid;
-
-        let committed = {
-            let mut session_guard = state.active_sessions.lock().unwrap();
-            if !state.running.load(Ordering::SeqCst) || stop_flag.load(Ordering::SeqCst) {
-                false
-            } else if let Some(session) = session_guard.get_mut(&session_name) {
-                session.mother_pid = respawned.mother_pid;
-                session.mother_cgroup = respawned.mother_cgroup.take();
-                session.mother_writer = new_writer;
-                session.pty_master = respawned.pty_master;
-                session.command_pid = respawned.command_pid;
-                session.command_pid_is_host = respawned.command_pid_is_host;
-                session.pidfd = respawned.pidfd.take();
-                session.restart_count = next_count;
-                session.started_at = Instant::now();
-                session.restarting = false;
-                session.exit_code = None;
-                session.is_frozen = false;
-                true
-            } else {
-                false
-            }
-        };
-
-        if !committed {
-            let _ = respawned.mother_stream.shutdown(std::net::Shutdown::Both);
-            drop(respawned.mother_stream);
-            if let Some(cgroup) = respawned.mother_cgroup.take() {
-                let _ = cgroup.destroy();
-            }
-            reap_mother(new_mother_pid);
-            break exit_code;
-        }
-
-        let now = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_secs())
-            .unwrap_or(0);
-        let _ = FragmentStore::record_restart(&session_name, new_cmd_pid, next_count, now);
-
-        let drain_state = Arc::clone(&state);
-        let drain_name = session_name.clone();
-        let drain_rb = Arc::clone(&ring_buffer);
-        std::thread::spawn(move || {
-            pty_drainer_loop(drain_state, drain_name, new_pty_master, drain_rb);
-        });
-
-        if let Some(hc) = healthcheck {
-            let hc_state = Arc::clone(&state);
-            let hc_name = session_name.clone();
-            std::thread::spawn(move || {
-                session_healthcheck_loop(hc_state, hc_name, hc);
-            });
-        }
-
-        mother_stream = respawned.mother_stream;
     };
 
-    // Final termination cleanup.
+    if !committed {
+        let _ = respawned.mother_stream.shutdown(std::net::Shutdown::Both);
+        drop(respawned.mother_stream);
+        if let Some(cgroup) = respawned.mother_cgroup.take() {
+            let _ = cgroup.destroy();
+        }
+        reap_mother(new_mother_pid);
+        finalize_dead_session(state, session_name, exit_code);
+        return;
+    }
+
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let _ = FragmentStore::record_restart(session_name, new_cmd_pid, next_count, now);
+
+    state.reactor.send(ReactorCmd::RegisterSession {
+        session_name: session_name.to_string(),
+        generation,
+        pty_master: new_pty_master,
+        mother_stream: respawned.mother_stream,
+        ring_buffer: Arc::clone(ring_buffer),
+        healthcheck,
+    });
+}
+
+/// Final session termination cleanup: notifies any attached client, releases
+/// IPAM/cgroup/overlay layer, and marks the fragment Dead in `FragmentStore`.
+pub(super) fn finalize_dead_session(
+    state: &Arc<DaemonState>,
+    session_name: &str,
+    final_exit_code: i32,
+) {
     let session_opt = {
         let mut session_guard = state.active_sessions.lock().unwrap();
-        if let Some(session) = session_guard.get_mut(&session_name) {
+        if let Some(session) = session_guard.get_mut(session_name) {
             session.restarting = false;
             session.exit_code = Some(final_exit_code);
             if let Some(tx) = session.exit_tx.take() {
                 let _ = tx.try_send(final_exit_code);
             }
         }
-        session_guard.remove(&session_name)
+        session_guard.remove(session_name)
     };
 
     if let Some(mut session) = session_opt {
         if session.service_ip.is_some() {
-            state.ipam.lock().unwrap().release(&session_name);
+            state.ipam.lock().unwrap().release(session_name);
         }
         session.mother_writer.take();
         if let Some(cgroup) = session.mother_cgroup.take() {
@@ -880,25 +619,24 @@ pub(super) fn mother_waiter_loop(
     }
 
     let is_checkpointed = FragmentStore::new()
-        .load(&session_name)
+        .load(session_name)
         .ok()
         .flatten()
         .map(|m| m.state == crate::session::SessionState::Checkpointed)
         .unwrap_or(false);
     if !is_checkpointed {
-        let _ = FragmentStore::set_dead(&session_name, final_exit_code);
+        let _ = FragmentStore::set_dead(session_name, final_exit_code);
     }
 
-    // The command is gone, so is the reason to keep its writable layer.
     crate::layer::remove(&crate::layer::session_layer_dir(
         &state.config.layers_path,
-        &session_name,
+        session_name,
     ));
 
     if !state.config.image.is_empty() {
         let pool_path = crate::fragment_pool::pool_dir(&state.config.image);
         if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
-            let _ = pool.release_session_pid(std::process::id(), &session_name);
+            let _ = pool.release_session_pid(std::process::id(), session_name);
         }
     }
 }

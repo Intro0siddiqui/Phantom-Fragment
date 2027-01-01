@@ -819,20 +819,10 @@ pub fn get_metrics_from_daemon(socket_path: &Path) -> Result<MetricsResponse> {
     })
 }
 
-/// Entry point for running as a warm daemon
-/// Called when --internal-warm-daemon flag is detected in main()
-///
-/// `WarmDaemon::run` builds its own Tokio runtime and blocks on it, which
-/// panics with "Cannot start a runtime from within a runtime" when called from
-/// `#[tokio::main]`. Run it on a dedicated OS thread so it owns a fresh runtime.
+/// Entry point for running as a warm daemon (`--internal-warm-daemon`).
+/// Runs the single-threaded epoll reactor directly on the calling thread.
 pub fn run_daemon_mode(args: &[String]) -> anyhow::Result<()> {
-    let args = args.to_vec();
-    std::thread::Builder::new()
-        .name("warm-daemon".to_string())
-        .spawn(move || daemon_main(&args))
-        .context("Failed to spawn warm daemon thread")?
-        .join()
-        .map_err(|_| anyhow::anyhow!("Warm daemon thread panicked"))?
+    daemon_main(args)
 }
 
 fn daemon_main(args: &[String]) -> anyhow::Result<()> {
@@ -1044,14 +1034,9 @@ pub fn pool_list(socket_path: &Path) -> Result<Vec<PoolStatusEntry>> {
 }
 
 /// Entry point for running as the unified on-demand supervisor (`--internal-supervisor`).
+/// Runs the single-threaded epoll reactor directly on the main thread (zero Tokio runtime).
 pub fn run_supervisor_mode(args: &[String]) -> anyhow::Result<()> {
-    let args = args.to_vec();
-    std::thread::Builder::new()
-        .name("phantom-supervisor".to_string())
-        .spawn(move || supervisor_main(&args))
-        .context("Failed to spawn supervisor thread")?
-        .join()
-        .map_err(|_| anyhow::anyhow!("Unified supervisor thread panicked"))?
+    supervisor_main(args)
 }
 
 fn supervisor_main(args: &[String]) -> anyhow::Result<()> {
