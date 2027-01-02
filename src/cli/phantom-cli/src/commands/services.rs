@@ -8,7 +8,6 @@ use tokio_stream::StreamExt;
 use crate::commands::CommandContext;
 use crate::commands::session::{self, SessionCreateOptions};
 use crate::config::{Config, ServiceConfig};
-use crate::fragment_pool::FragmentPool;
 use crate::healthcheck::RestartPolicy;
 use crate::io_utils::{follow_file_from, get_log_path, strip_timestamp, tail_file};
 use crate::session::{SessionState, FragmentStore, session_is_alive};
@@ -724,9 +723,8 @@ async fn up(
             svc.restart
         };
 
-        // Sessions auto-use the unified on-demand supervisor when no legacy
-        // per-image pool exists; only ensure the image rootfs is pulled locally.
-        if FragmentPool::load(&svc.image).is_err() {
+        // Ensure the image rootfs is cached locally before spawning on the unified supervisor.
+        {
             let puller = image_puller::ImagePuller::new()
                 .context("failed to initialize ImagePuller for service")?;
             let is_cached = puller
@@ -936,7 +934,10 @@ fn down(file: &Path, project_arg: Option<&str>) -> Result<()> {
         };
         match store.load(&sess_name) {
             Ok(Some(_)) => match session::kill(&sess_name) {
-                Ok(()) => stopped += 1,
+                Ok(()) => {
+                    stopped += 1;
+                    ui::info("Stopped", &format!("{} ({})", svc_name, sess_name));
+                }
                 Err(e) => {
                     errors.push(format!(
                         "failed to stop service '{}' (session '{}'): {}",
@@ -989,8 +990,13 @@ fn status(file: &Path, project_arg: Option<&str>, check: bool) -> Result<()> {
             Some(meta) => {
                 let alive = session_is_alive(&meta);
                 let state_str = match meta.state {
-                    SessionState::Running => "running",
-                    SessionState::Detached => "detached",
+                    SessionState::Running | SessionState::Detached => {
+                        if alive {
+                            "running"
+                        } else {
+                            "dead"
+                        }
+                    }
                     SessionState::Frozen => "frozen",
                     SessionState::Checkpointed => "checkpointed",
                     SessionState::Dead => "dead",

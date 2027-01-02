@@ -382,10 +382,10 @@ impl WorkerPool {
                     loop {
                         let job = {
                             let (lock, cvar) = &*q;
-                            let mut guard = lock.lock().unwrap();
+                            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                             idle.fetch_add(1, Ordering::AcqRel);
                             while guard.jobs.is_empty() && !guard.shutdown {
-                                guard = cvar.wait(guard).unwrap();
+                                guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
                             }
                             idle.fetch_sub(1, Ordering::AcqRel);
                             if let Some(j) = guard.jobs.pop_front() {
@@ -396,7 +396,11 @@ impl WorkerPool {
                                 continue;
                             }
                         };
-                        job();
+                        if let Err(payload) =
+                            std::panic::catch_unwind(std::panic::AssertUnwindSafe(job))
+                        {
+                            log::error!("supervisor worker job panicked: {:?}", payload);
+                        }
                     }
                 })
             {
@@ -414,7 +418,7 @@ impl WorkerPool {
     /// Queue a blocking background job strictly onto the bounded worker pool.
     pub(super) fn submit_bg<F: FnOnce() + Send + 'static>(&self, job: F) {
         let (lock, cvar) = &*self.queue;
-        let mut guard = lock.lock().unwrap();
+        let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         if !guard.shutdown {
             guard.jobs.push_back(Box::new(job));
             cvar.notify_one();
@@ -439,7 +443,7 @@ impl Drop for WorkerPool {
     fn drop(&mut self) {
         {
             let (lock, cvar) = &*self.queue;
-            let mut guard = lock.lock().unwrap();
+            let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
             guard.shutdown = true;
             cvar.notify_all();
         }

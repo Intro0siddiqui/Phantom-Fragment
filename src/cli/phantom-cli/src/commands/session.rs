@@ -6,7 +6,6 @@ use crate::daemon::{
     CAP_ADD_ENV, ExecRequest, HEALTHCHECK_ENV, PORTS_ENV, PROFILE_ENV, RESTART_POLICY_ENV,
     TTY_ENV, VOLUMES_ENV, attach_session, exec_session_in_daemon,
 };
-use crate::fragment_pool::{FragmentPool, pool_dir};
 use crate::session::{SessionState, FragmentStore, session_is_alive};
 
 #[derive(clap::Subcommand, Clone, Debug)]
@@ -185,34 +184,6 @@ pub struct SessionCreateOptions<'a> {
     pub tty: bool,
 }
 
-#[cfg(test)]
-pub fn create(
-    image: &str,
-    cmd: &[String],
-    name: &str,
-    profile: &str,
-    freeze_after: Option<u64>,
-    detach: bool,
-    restart: crate::healthcheck::RestartPolicy,
-) -> Result<()> {
-    let empty_env = HashMap::new();
-    create_with_options(&SessionCreateOptions {
-        image,
-        cmd,
-        name,
-        profile,
-        freeze_after,
-        detach,
-        restart,
-        env: &empty_env,
-        healthcheck: None,
-        volumes: &[],
-        cap_add: &[],
-        ports: &[],
-        tty: true,
-    })
-}
-
 pub fn create_with_options(opts: &SessionCreateOptions<'_>) -> Result<()> {
     create_with_options_and_cwd(opts, None)
 }
@@ -247,37 +218,17 @@ pub fn create_with_options_and_cwd(opts: &SessionCreateOptions<'_>, cwd: Option<
         }
     }
 
-    // Prefer an existing per-image warm pool if one was explicitly created;
-    // otherwise auto-start and reuse the single unified on-demand supervisor.
-    let mut warm_lease: Option<(FragmentPool, u32)> = None;
-    let mut unified_rootfs: Option<std::path::PathBuf> = None;
-
-    let socket_path = if let Ok(mut pool) = FragmentPool::load(image) {
-        let pid = pool.acquire_session_pid(name)?;
-        let sock = match pool.socket_path_for_pid(pid) {
-            Some(s) => s,
-            None => {
-                let _ = pool.release_session_pid(pid, name);
-                anyhow::bail!("No socket found for warm daemon PID {}", pid);
-            }
-        };
-        warm_lease = Some((pool, pid));
-        sock
-    } else {
-        let puller = image_puller::ImagePuller::new()
-            .context("Failed to initialize ImagePuller for on-demand session")?;
-        let rootfs = puller
-            .cached_rootfs_path(image)?
-            .ok_or_else(|| {
-                anyhow::anyhow!(
-                    "image '{}' is not cached locally; pull it first with `phantom pull {}`",
-                    image,
-                    image
-                )
-            })?;
-        unified_rootfs = Some(rootfs);
-        crate::daemon::ensure_supervisor()?
-    };
+    let puller = image_puller::ImagePuller::new()
+        .context("Failed to initialize ImagePuller for on-demand session")?;
+    let rootfs = puller.cached_rootfs_path(image)?.ok_or_else(|| {
+        anyhow::anyhow!(
+            "image '{}' is not cached locally; pull it first with `phantom pull {}`",
+            image,
+            image
+        )
+    })?;
+    let unified_rootfs = Some(rootfs);
+    let socket_path = crate::daemon::ensure_supervisor()?;
 
     let command_name = cmd
         .first()
@@ -359,15 +310,7 @@ pub fn create_with_options_and_cwd(opts: &SessionCreateOptions<'_>, cwd: Option<
         detach,
     };
 
-    let resp = match exec_session_in_daemon(&socket_path, &request) {
-        Ok(r) => r,
-        Err(e) => {
-            if let Some((mut pool, pid)) = warm_lease {
-                let _ = pool.release_session_pid(pid, name);
-            }
-            return Err(e);
-        }
-    };
+    let resp = exec_session_in_daemon(&socket_path, &request)?;
 
     if detach {
         println!("Session '{}' created (detached)", name);
@@ -484,11 +427,6 @@ fn terminate_session(name: &str, remove_metadata: bool) -> Result<()> {
         let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGTERM);
         std::thread::sleep(std::time::Duration::from_millis(10));
         let _ = nix::sys::signal::kill(pid, nix::sys::signal::Signal::SIGKILL);
-    }
-
-    let pool_path = pool_dir(&meta.image);
-    if let Ok(mut pool) = FragmentPool::load_from_path(&pool_path) {
-        let _ = pool.release_session_pid(meta.daemon_pid, name);
     }
 
     if remove_metadata {
@@ -663,12 +601,6 @@ pub fn checkpoint(
             leave_running,
         )
         .with_context(|| format!("checkpoint process tree for session '{}'", name))?;
-        if !leave_running {
-            let pool_path = pool_dir(&meta.image);
-            if let Ok(mut pool) = FragmentPool::load_from_path(&pool_path) {
-                let _ = pool.release_session_pid(meta.daemon_pid, name);
-            }
-        }
         store
             .update(name, |m| {
                 m.checkpoint_dir = Some(ckpt_dir.clone());
@@ -696,12 +628,6 @@ pub fn checkpoint(
     )
     .with_context(|| format!("checkpoint session '{}' (pid {})", name, meta.command_pid))?;
 
-    if !leave_running {
-        let pool_path = pool_dir(&meta.image);
-        if let Ok(mut pool) = FragmentPool::load_from_path(&pool_path) {
-            let _ = pool.release_session_pid(meta.daemon_pid, name);
-        }
-    }
     store
         .update(name, |m| {
             m.checkpoint_dir = Some(ckpt_dir.clone());

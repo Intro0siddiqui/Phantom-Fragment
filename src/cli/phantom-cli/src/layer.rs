@@ -131,7 +131,17 @@ pub fn remove(root: &Path) {
 }
 
 fn sanitize_layer_name(raw: &str) -> String {
-    let sanitized = crate::fragment_pool::sanitize_image_name(raw).replace("..", "_");
+    let sanitized = raw
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || c == '-' || c == '_' || c == '.' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>()
+        .replace("..", "_");
     if sanitized.is_empty() {
         "_".to_string()
     } else {

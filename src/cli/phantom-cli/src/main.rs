@@ -8,7 +8,6 @@ mod daemon;
 #[deny(unsafe_code)]
 mod device_spec;
 mod engine;
-mod fragment_pool;
 #[deny(unsafe_code)]
 mod healthcheck;
 mod io_utils;

@@ -66,10 +66,6 @@ impl PhantomPaths {
         self.base.join("rootfs")
     }
 
-    pub fn fragment_pools(&self) -> PathBuf {
-        self.base.join("fragment-pools")
-    }
-
     /// Legacy session metadata directory (`~/.phantom/sessions/`), read as a
     /// backward-compatible fallback by `FragmentStore`.
     pub fn sessions(&self) -> PathBuf {

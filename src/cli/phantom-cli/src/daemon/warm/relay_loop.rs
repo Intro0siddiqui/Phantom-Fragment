@@ -134,7 +134,46 @@ pub(super) fn drain_stream_nonblocking(
                 if let Some(session) = session_guard.get_mut(session_name)
                     && let Some(ref mut relay) = session.client_relay
                 {
-                    let _ = relay.write_all(data);
+                    let mut written = 0usize;
+                    let mut retries = 0u8;
+                    let mut disconnected = false;
+                    while written < data.len() {
+                        match relay.write(&data[written..]) {
+                            Ok(0) => {
+                                disconnected = true;
+                                break;
+                            }
+                            Ok(w) => {
+                                written += w;
+                                retries = 0;
+                            }
+                            Err(ref e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                                retries += 1;
+                                if retries >= 4 {
+                                    // Avoid stalling the single-threaded epoll reactor on a
+                                    // slow attached client; ring buffer & log file retain all bytes.
+                                    break;
+                                }
+                                std::thread::yield_now();
+                            }
+                            Err(ref e)
+                                if matches!(
+                                    e.kind(),
+                                    std::io::ErrorKind::BrokenPipe
+                                        | std::io::ErrorKind::ConnectionReset
+                                ) =>
+                            {
+                                disconnected = true;
+                                break;
+                            }
+                            Err(_) => break,
+                        }
+                    }
+                    if disconnected {
+                        session.client_relay = None;
+                        session.is_attached = false;
+                    }
                 }
             }
             Err(nix::errno::Errno::EAGAIN) => return false,
@@ -701,12 +740,6 @@ pub(super) fn finalize_dead_session(
         session_name,
     ));
 
-    if !state.config.image.is_empty() {
-        let pool_path = crate::fragment_pool::pool_dir(&state.config.image);
-        if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
-            let _ = pool.release_session_pid(std::process::id(), session_name);
-        }
-    }
 }
 
 pub(super) fn run_attached_client_relay(

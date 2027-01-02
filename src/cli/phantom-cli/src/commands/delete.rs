@@ -242,13 +242,6 @@ pub fn exec(ctx: CommandContext, args: DeleteArgs) -> anyhow::Result<()> {
         }
     }
 
-    if !fragment.image.is_empty() {
-        let pool_path = crate::fragment_pool::pool_dir(&fragment.image);
-        if let Ok(mut pool) = crate::fragment_pool::FragmentPool::load_from_path(&pool_path) {
-            let _ = pool.release_session_pid(fragment.daemon_pid, &name);
-        }
-    }
-
     store.remove(&name)?;
     success("Removed from fragment store");
 
