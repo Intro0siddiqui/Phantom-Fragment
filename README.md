@@ -5,7 +5,7 @@ A low-latency, rootless Linux container runtime written in **Rust** (with **Zig*
 ## Highlights
 
 - **Measured Startup**: **0.82 ms** `--version` startup; **~9–11 ms** cold container start (cached `alpine`, command `true`, median of 40) vs **~366 ms** for a single rootless Podman run on the same host.
-- **Small Footprint**: **5.91 MiB** default stripped release binary (`opt-level = "z"`, `rustls`, zero OpenSSL, zero `regex`, zero `aya`), **0 MB** daemon RSS for cold runs.
+- **Small Footprint**: **8.03 MiB** default stripped release binary (**8.48 MiB** with `--features docker-api`; `opt-level = 3` on `phantom`, `opt-level = "z"` on deps, `lto = "fat"`, `strip = "symbols"`, `rustls`, zero OpenSSL, zero `regex`, zero `aya`), **0 MB** daemon RSS for cold runs, and ~5 flat threads for the unified `epoll` supervisor.
 - **Layered Security**: Native Linux namespaces + `pivot_root`/`chroot` + **Seccomp** + **Landlock** + **Cgroups v2** + capability dropping. Rootless by default.
 - **Optional Zig/C eBPF-LSM Helper**: Standalone, zero-`libbpf`/zero-`vmlinux.h` helper in [`src/security/bpf-lsm/bpf-lsm-zig/`](src/security/bpf-lsm/bpf-lsm-zig/README.md) (requires `CAP_BPF` + `CAP_SYS_ADMIN` / root).
 
@@ -19,7 +19,7 @@ A low-latency, rootless Linux container runtime written in **Rust** (with **Zig*
 | Cold start | **~9–11 ms** (2026-12-23; samples 9.2/9.8/10.8 ms) | Native overlayfs + namespaces + Seccomp + Landlock + caps; single rootless Podman run measured **~366 ms** |
 | Warm start | **~6.4–7.1 ms** (measured) | Fork+exec from single-use pre-sandboxed mother via socket (replenished asynchronously); 16-way burst ~21–33 ms (cold burst ~20 ms) |
 | Overlay mount+umount | **0.17 ms** tmpfs upper / **0.11 ms** disk upper | 100 iters in user+mount namespace |
-| Default binary size | **5.91 MiB** | Stripped release (`opt-level = "z"`, `rustls`, no OpenSSL, no `regex`, no `aya`) |
+| Default binary size | **8.03 MiB** | Stripped release (`opt-level = 3` on `phantom`, `opt-level = "z"` on deps, `strip = "symbols"`, `rustls`, no OpenSSL, no `regex`, no `aya`; **8.48 MiB** with `--features docker-api`) |
 | Daemon RSS | **0 MB** cold / **~16 MB RSS (~7.5 MB PSS)** idle warm pool | Listener + supervisor + mother, 1 slot |
 
 Peer runtimes, same host (2026-12-24, n=40 medians, `true` on cached `alpine`):
@@ -39,7 +39,7 @@ Peer runtimes, same host (2026-12-24, n=40 medians, `true` on cached `alpine`):
 git clone https://github.com/Intro0siddiqui/Phantom-Fragment.git
 cd Phantom-Fragment
 
-# Default minimal build (5.91 MiB): core runtime, build, run, warm, session
+# Default minimal build (8.03 MiB stripped): core runtime, build, run, warm, session
 cargo build --release
 
 # All optional CLI tools (debug + migrate + scanner)
@@ -179,7 +179,7 @@ Wired endpoints (`src/cli/phantom-cli/src/commands/api.rs`):
 - **Partial**:
   - **Checkpoint/Restore** (`phantom session checkpoint` / `restore`): rootless zero-CRIU checkpoint/restore (`src/core/checkpoint-rs`) currently supports Linux x86_64 (kernel 5.6+) only.
 - **Working (Services & Compose Migration)**: TOML-native **`phantom services up|down|status|validate`** (launches `[services.*]` in `depends_on` topological order as supervised sessions with env, healthchecks, and `--restart`, tearing down in reverse order) and **`phantom migrate compose docker-compose.yml -o phantom.toml`** (`--features migrate`).
-- **Not Implemented**: Direct YAML Compose execution (migrate to `phantom.toml` instead), warm-session volumes/port publishing, custom bridge/DNS networking, and image-less semi-mother warm pools.
+- **Not Implemented**: Direct YAML Compose execution (migrate to `phantom.toml` instead), custom host bridge networking (stack IPAM + `*.phantom.local` UDP DNS exist), and image-less semi-mother warm pools.
 
 ## Documentation
 

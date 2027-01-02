@@ -10,6 +10,21 @@ claim could not be verified it is marked `unmeasured` rather than repeated.
 
 ## [Unreleased]
 
+### Added & Changed
+- **Unified on-demand supervisor, pure-`epoll` reactor, and `FragmentStore` unification** (`88f66108`..`c0869dc8`, 2027-01-02):
+  - **Unified `FragmentStore`** (`88f66108`): retired legacy `FragmentRegistry` and unified fragment/session metadata under `~/.phantom/fragments/`.
+  - **Single unified on-demand supervisor** (`49e52b1e`, `e1248130`, `6d6d6af5`, `278863dd`): replaced per-image `--internal-warm-daemon` processes, `DaemonSupervisor`, and `FragmentPool` (`fragment_pool.rs`) with a single on-demand `--internal-supervisor` listening on `supervisor.sock` (`PoolEnsure`/`PoolRemove`/`PoolList`, multi-image warm pools, idle auto-exit, and `ActiveExecGuard` protecting long oneshots). Wired `warm`, `run`, `services`, `session`, and Docker API `/exec/{id}/start` (`SessionExec`) onto the unified supervisor.
+  - **Pure-`epoll` reactor** (`78803c23`, `278863dd`): replaced the supervisor's Tokio multi-thread runtime and per-session OS threads (`pty_drainer_loop`, `mother_waiter_loop`, `session_healthcheck_loop`) with a single-threaded Linux `epoll` + `timerfd` + `eventfd` event loop (`daemon/warm/reactor.rs`) and a bounded 4-thread `WorkerPool` (`catch_unwind` + poison-safe recovery), keeping supervisor thread count flat (~5 threads) regardless of session count.
+  - **Runtime, API, and CLI fixes** (`1fc494bf`, `c0869dc8`):
+    - Set `strip = "symbols"` in `[profile.release.package.phantom]` so Cargo emits `-C strip=symbols` (**8.03 MiB** default, **8.48 MiB** `--features docker-api`, both stripped).
+    - Signaled unhealthy sessions via `pidfd_send_signal` (with `SIGKILL` mother fallback) so PID-namespace PID 1 does not ignore healthcheck `SIGTERM`.
+    - Fixed live `phantom restart` to wait for supervisor teardown (with `SIGKILL` escalation) before recreating the session and to preserve metadata on failure.
+    - Added separate stdout/stderr pipes and `KIND_STDERR` epoll draining for non-TTY sessions (`tty = false`) with Docker stream-1/2 frame demuxing and `stdout`/`stderr` filtering in `/containers/{id}/logs` (static and `follow=1`).
+    - Fixed Docker API detached `/exec/{id}/start` to track real `Running` state and `ExitCode` in a background task while returning `200 OK` immediately, and switched headless exec pipes to blocking write ends (non-blocking read ends only) so >64 KiB exec output never fails with `EAGAIN`.
+    - Restored `SIGPIPE` to `SIG_DFL` before exec across warm mother, `execution-rs`, `engine/native.rs`, and `phantom-build` so shell pipelines (`yes | head`) terminate cleanly.
+    - Updated `phantom services status` to display `running` for live detached services and `phantom services down` to log per-service reverse-order teardown.
+  - Verified end-to-end on Void Linux (`c0869dc8`): **151/151 PASS** (`FAIL=0, WARN=0`).
+
 ### Added
 - **OCI image archives, multi-stage builds, rootless multi-UID mapping, and stack IPAM/DNS** (2026-12-26):
   - Added `phantom save <image> -o <file.tar[.gz]>` and `phantom load -i <file.tar[.gz]> [-t <tag>]` backed by `image_puller::oci_archive` (standard OCI Image Layout archives with SHA256 digest verification, atomic writes, and symlink/traversal rejection).

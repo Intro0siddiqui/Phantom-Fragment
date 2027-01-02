@@ -1,6 +1,6 @@
 # Technical Overview
 
-Status: index. Last verified against `f5acbace` (2026-12-25). License: `GPL-2.0-or-later`.
+Status: index. Last verified against `c0869dc8` (2027-01-02). License: `GPL-2.0-or-later`.
 
 This page is a map, not a specification. Each claim below has a document behind it; if
 the two disagree, the component document is correct and this page is stale.
@@ -33,7 +33,7 @@ seccomp, `execve`); the image puller and store are built only inside `pull()`.
 ```text
 phantom run <image> <cmd>
 ├── --wasm / *.wasm   -> Wasmtime via execution-rs (optional Cargo feature `wasm`)
-├── --warm            -> warm daemon -> single-use mother fragment (replenished async) -> fork + exec
+├── --warm            -> unified epoll supervisor (supervisor.sock) -> single-use mother fragment (replenished async) -> fork + exec
 ├── --root            -> native engine as true host root (needs sudo; skips CLONE_NEWUSER)
 └── default           -> native engine (sole container engine: namespaces + overlayfs
                          + Landlock + caps + seccomp + optional delegated cgroup v2)
@@ -42,7 +42,7 @@ phantom build
 └── RUN instructions  -> native Linux namespaces via src/tools/phantom-build/src/sandbox.rs
 
 phantom session <subcommand>
-├── create|attach|pause|unpause|kill -> warm daemon -> dedicated session mother (pty + cgroup + optional --restart)
+├── create|attach|pause|unpause|kill -> unified epoll supervisor (supervisor.sock) -> dedicated session mother (pty/pipes + cgroup + optional --restart)
 └── checkpoint|restore|compact       -> rootless zero-CRIU bundle in ~/.phantom/checkpoints/<name>/
 ```
 
@@ -59,6 +59,7 @@ In `src/cli/phantom-cli/Cargo.toml`, `default = []`:
 - `migrate` — enables `phantom-migrate` (`src/tools/phantom-migrate`)
 - `scanner` — enables `security-scanner` (`src/storage/security-scanner`)
 - `full` — enables `debug`, `migrate`, and `scanner`
+- `docker-api` — enables the optional Docker-compatible HTTP/UDS API (`phantom api`)
 - `wasm` — enables `execution-rs/wasm` (`src/core/wasm-rs`)
 
 `bpf-lsm` (`bpf-lsm-rs`/Aya) is optional in `execution-rs` and `security-rs` and is
@@ -88,8 +89,7 @@ Stated here so no other page has to imply otherwise:
 - There is no top-level `phantom exec`/`attach`; exec/attach exist as session operations (`phantom session attach`, daemon SessionExec sibling fork).
 - Warm serves one command per fragment at a time; interactive runs use a client-owned pty.
 - BPF-LSM is not attached to image runs (`bpf-lsm-rs` is not linked into `phantom-cli`; `bpf-lsm-zig` is standalone and optional).
-- Pulled images carry no `ENTRYPOINT`/`CMD`/`USER`; only `phantom build` images do.
-- Volumes (`-v/--volume`, not with `--warm`) and rootless zero-CRIU checkpoint/restore (`phantom session checkpoint|restore`, Linux `x86_64`, kernel 5.6+) exist; no image export/import, and no compose up/down command for `[services.*]` (validation + `depends_on` ordering only).
+- Volumes (`-v/--volume` on cold `run`, `session`, and `services`), OCI `ImageConfig` persistence (`ENTRYPOINT`/`CMD`/`Env`/`WorkingDir`/`USER`), OCI tarball `save`/`load`, `phantom services up|down|status|logs|validate`, and rootless zero-CRIU checkpoint/restore (`phantom session checkpoint|restore`, Linux `x86_64`, kernel 5.6+) are all implemented.
 
 Future directions (planned, not built): io_uring/Zig proactor I/O (today:
 `std::fs`/`tokio::fs`), a KVM backend (today: process isolation), semi-mother warm

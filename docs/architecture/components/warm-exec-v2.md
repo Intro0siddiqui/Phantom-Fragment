@@ -2,8 +2,17 @@
 
 > **Status: implemented.** This document describes the current warm daemon, session, and
 > storage architecture as implemented in `src/cli/phantom-cli/src/daemon/warm/`
-> (verified at commit `f5acbace`). Earlier pre-Phase-1 defect prose and superseded
+> (verified at commit `c0869dc8`, 2027-01-02). Earlier pre-Phase-1 defect prose and superseded
 > roadmaps have been condensed into the historical defect table at the end.
+>
+> **Unified supervisor & pure-`epoll` reactor (`c0869dc8`):** Per-image `--internal-warm-daemon`
+> processes, `DaemonSupervisor`, and on-disk `FragmentPool` shims have been retired. A single
+> on-demand `--internal-supervisor` process (listening on `supervisor.sock`, auto-exiting when
+> idle) manages all multi-image warm pools (`PoolEnsure`/`PoolRemove`/`PoolList`) and active
+> sessions (`FragmentStore` in `~/.phantom/fragments/`). Its runtime is a single-threaded Linux
+> `epoll` + `timerfd` + `eventfd` reactor (`daemon/warm/reactor.rs`) backed by a bounded 4-thread
+> `WorkerPool` (~5 flat OS threads regardless of session count), supporting both PTY sessions and
+> separate stdout/stderr pipes for non-TTY (`tty = false`) Docker API containers.
 
 ## What warm is
 
