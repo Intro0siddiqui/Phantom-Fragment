@@ -100,6 +100,7 @@ opt-level = 3
 # stays at opt-z for size. Measured: -8% cold vs all-z, +57% binary size.
 [profile.release.package.phantom]
 opt-level = 3
+strip = "symbols"
 
 [profile.dev]
 opt-level = 0

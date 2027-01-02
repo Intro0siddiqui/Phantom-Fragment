@@ -510,8 +510,9 @@ fn reaper_main(report_fd: BorrowedFd<'_>, setup: &Setup, exec: &ExecData) -> ! {
     }
 
     // SAFETY: `exec.path` and the pointer arrays were built before `fork` and
-    // outlive this call.
+    // outlive this call; restoring SIGPIPE to SIG_DFL is async-signal-safe.
     unsafe {
+        nix::libc::signal(nix::libc::SIGPIPE, nix::libc::SIG_DFL);
         nix::libc::execve(
             exec.path.as_ptr(),
             exec.argv_ptrs.as_ptr(),

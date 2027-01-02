@@ -1001,6 +1001,12 @@ fn write_errno(fd: RawFd, errno: i32) {
 
 /// Body of the command child: the security stack, then `execve`.
 fn run_command(report_fd: RawFd, ctx: &SandboxCtx<'_>) -> ! {
+    // Restore SIGPIPE to SIG_DFL before seccomp/exec (Rust's runtime sets
+    // SIG_IGN, which otherwise survives fork/exec and breaks shell pipelines).
+    unsafe {
+        libc::signal(libc::SIGPIPE, libc::SIG_DFL);
+    }
+
     let command = ctx.command;
     let policy = ctx.spec.policy;
     let last_cap = ctx.last_cap;
